@@ -18,13 +18,16 @@ Run the bundled read-only reporter from this skill directory:
 python3 scripts/gemini_usage.py --period 7d
 ```
 
-Choose the period from the user's wording.
+Choose the period from the user's wording:
 
 - `today` for today
 - `7d` for the last seven local calendar days
 - `30d` for the last thirty local calendar days
 - `all` for every readable local transcript
+- `--period custom --start YYYY-MM-DD --end YYYY-MM-DD` for an explicit local date range
 
-Present the command output in the current conversation. The report includes a summary, model totals, daily totals, and recent requests. Keep the report's note that the cost is an estimate and that Google server-side remaining quota is not queried.
+Optional filters: `--source all|app|cli`, `--model <served-model>`, `--q <search-term>`, `--limit <n>`, and `--json`.
+
+Present the command output in the current conversation. The report includes a summary, model totals, daily totals, and recent requests (including context compaction `CHECKPOINT` calls). Keep the report's note that the cost is a local estimate (using standard and >200K long-context tiers) and that Google server-side remaining quota is not queried. Tool-only buffered calls keep end-to-end throughput in request details only and are excluded from aggregate average speed and speed charts.
 
 The script reads only `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-insiders/brain`, `~/.gemini/antigravity-cli/brain`, and `~/.gemini/antigravity-acp/brain` transcript files and the matching conversation database files for model/timing fields. Never open OAuth files, API keys, settings credentials, or perform a sign-in for this skill.

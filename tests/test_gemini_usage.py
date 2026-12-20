@@ -601,6 +601,145 @@ class UsageTests(unittest.TestCase):
         md = module.markdown(agg, 1, 0, 0)
         self.assertIn("| gemini-4-helium | 1 | 150 | 0.00% | — |", md)
 
+    def test_round2_buffered_thinking_tool_streaming_merge_served_alias_and_cache_cleanup(self):
+        import sqlite3
+
+        def varint(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                out.append(b | 0x80 if n else b)
+                if not n:
+                    return bytes(out)
+
+        fb = lambda num, payload: varint((num << 3) | 2) + varint(len(payload)) + payload
+        fv = lambda num, val: varint((num << 3) | 0) + varint(val)
+        ts_pb = lambda sec, nanos=0: fv(1, sec) + (fv(2, nanos) if nanos else b"")
+
+        def step_blob(t0, t1, t2, inp, out, cr, resp, gen_idx):
+            usage = fv(2, inp) + fv(3, out) + fv(5, cr) + fb(11, resp.encode("utf-8"))
+            return fb(1, ts_pb(*t0)) + fb(6, ts_pb(*t1)) + fb(7, ts_pb(*t2)) + fb(9, usage) + fb(20, fv(3, gen_idx))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = "round2-conv"
+            jf = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            jf.parent.mkdir(parents=True)
+            t_base = 1700010000
+            entries = [
+                # 1. Tool call with short buffered thinking (dec=200ms < 400ms) -> speed_e2e=True
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t_base, timezone.utc).isoformat(),
+                    "model": "gemini-4-argon-medium",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 500,
+                    "thinking": "brief plan",
+                    "tool_calls": [{"name": "read_file"}],
+                },
+                # 2. Rolled-back call with same raw_model -> inherits gemini-4-argon-trial (no model split!)
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t_base + 120, timezone.utc).isoformat(),
+                    "model": "gemini-4-argon-medium",
+                    "input_tokens": 1100,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 400,
+                },
+                # 3. Streaming partial update with empty raw_model followed 1s later by DB-matched final line -> merged to 1!
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t_base + 300, timezone.utc).isoformat(),
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 200,
+                    "content": "partial",
+                },
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t_base + 301, timezone.utc).isoformat(),
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 400,
+                    "content": "final answer",
+                },
+            ]
+            jf.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+
+            db = root / "conversations" / f"{conv_id}.db"
+            db.parent.mkdir(parents=True)
+            con = sqlite3.connect(db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+            con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
+            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (fb(1, fb(19, b"gemini-4-argon-trial")),))
+            # Step 1: ttft=9.8s, dur=10.0s (dec=200ms)
+            con.execute("INSERT INTO steps VALUES (1, 15, ?)", (step_blob((t_base, 0), (t_base + 9, 800_000_000), (t_base + 10, 0), 1000, 500, 5000, "r-tool-think", 0),))
+            # Step 3: normal streamed call (ttft=2s, dur=4s -> dec=2s -> 200 tok/s)
+            con.execute("INSERT INTO steps VALUES (3, 15, ?)", (step_blob((t_base + 301, 0), (t_base + 303, 0), (t_base + 305, 0), 1200, 400, 5000, "r-stream", 0),))
+            con.commit()
+
+            # Test A: LIVE WAL DB (con still open, -wal/-shm present) reads cleanly via mode=ro!
+            recs_live, ok_live = module._parse_file_checked(jf, conv_id, "Antigravity", "app")
+            self.assertTrue(ok_live)
+            self.assertEqual(len(recs_live), 3)
+
+            # Test B: CLEANLY CLOSED/CHECKPOINTED WAL DB (-wal/-shm absent) reads cleanly via immutable=1 with ZERO files created!
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            for suf in ("-wal", "-shm"):
+                p = Path(f"{db}{suf}")
+                if p.exists():
+                    p.unlink()
+            before_names = sorted(p.name for p in db.parent.iterdir())
+            recs, ok = module._parse_file_checked(jf, conv_id, "Antigravity", "app")
+            after_names = sorted(p.name for p in db.parent.iterdir())
+            self.assertTrue(ok)
+            self.assertEqual(before_names, after_names)
+
+            recs.sort(key=lambda r: r["ts"])
+            # Expect exactly 3 records (step 3 streaming partial was cleanly deduplicated!)
+            self.assertEqual(len(recs), 3)
+            # Step 1 (short thinking + tool_calls + dec=200ms) classified as speed_e2e
+            self.assertTrue(recs[0]["speed_e2e"])
+            self.assertEqual(recs[0]["ttft_ms"], 0)
+            self.assertAlmostEqual(recs[0]["speed"], 50.0, places=1)
+            # Step 2 (rolled-back gemini-4-argon-medium) reused same-conversation served model gemini-4-argon-trial!
+            self.assertEqual(recs[1]["model"], "gemini-4-argon-trial")
+            # Step 3 (normal streamed) kept 200 tok/s and speed_e2e=False
+            self.assertFalse(recs[2]["speed_e2e"])
+            self.assertAlmostEqual(recs[2]["speed"], 200.0, places=1)
+            self.assertEqual(recs[2]["model"], "gemini-4-argon-trial")
+
+            # Deterministic global dedup keeps earliest-started conversation regardless of list order!
+            t1 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+            t2 = datetime(2026, 12, 20, 11, 0, tzinfo=timezone.utc)
+            later_fork = {"time": t2, "ts": t2.timestamp(), "conversation": "z-fork", "response": "shared-x", "model": "gemini-4-neon", "input": 10, "output": 5, "cache_read": 0, "cache_write": 0}
+            earlier_main = {"time": t1, "ts": t1.timestamp(), "conversation": "a-main", "response": "shared-x", "model": "gemini-4-neon", "input": 10, "output": 5, "cache_read": 0, "cache_write": 0}
+            kept, removed = module.deduplicate_side_questions([later_fork, earlier_main], {})
+            self.assertEqual(removed, 1)
+            self.assertEqual(kept[0]["conversation"], "a-main")
+
+            # Stale cache version cleanup
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+            old_v2 = cache_dir / "records-cache-v2.json"
+            old_v5 = cache_dir / "records-cache-v5.json"
+            cur_cache = cache_dir / f"records-cache-v{module.CACHE_VERSION}.json"
+            old_v2.write_text("{}", encoding="utf-8")
+            old_v5.write_text("{}", encoding="utf-8")
+            store = module.UsageStore(async_save=False)
+            store._write_cache_bytes(cur_cache, '{"version":8,"files":{}}')
+            self.assertTrue(cur_cache.exists())
+            self.assertFalse(old_v2.exists())
+            self.assertFalse(old_v5.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

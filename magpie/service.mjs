@@ -14,7 +14,13 @@ const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function cleanDate(value) {
-  return typeof value === "string" && DATE_RE.test(value.trim()) ? value.trim() : "";
+  if (typeof value !== "string") return "";
+  const s = value.trim();
+  if (!DATE_RE.test(s)) return "";
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return "";
+  return s;
 }
 
 // --- Persistent async Python worker (Node & Bun compatible) ---
@@ -98,7 +104,14 @@ function ensureWorker() {
     stderrBuf = (stderrBuf + String(chunk)).slice(-2048);
   });
 
+  proc.stdin.on("error", (err) => {
+    err.workerProc = proc;
+    if (workerProc === proc) workerProc = null;
+    rejectPendingFor(proc, err);
+  });
+
   proc.on("error", (err) => {
+    err.workerProc = proc;
     if (workerProc === proc) workerProc = null;
     rejectPendingFor(proc, err);
   });
@@ -200,19 +213,23 @@ function readCachedFile(filePath) {
   return body;
 }
 
-function sendJson(res, status, value, allowedOrigin = "") {
+function sendJson(res, status, value, allowedOrigin = "", headOnly = false, extraHeaders = null) {
   const body = JSON.stringify(value);
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
     "Content-Length": Buffer.byteLength(body),
   };
   if (allowedOrigin) {
     headers["Access-Control-Allow-Origin"] = allowedOrigin;
     headers["Vary"] = "Origin";
   }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
+  }
   res.writeHead(status, headers);
-  res.end(body);
+  res.end(headOnly ? undefined : body);
 }
 
 function safeInlineJson(value) {
@@ -223,21 +240,22 @@ function safeInlineJson(value) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-function sendStatic(res, filePath, type) {
+function sendStatic(res, filePath, type, headOnly = false) {
   try {
     const body = readCachedFile(filePath);
     res.writeHead(200, {
       "Content-Type": type,
       "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
       "Content-Length": body.length,
     });
-    res.end(body);
+    res.end(headOnly ? undefined : body);
   } catch {
-    sendJson(res, 404, { error: "not found" });
+    sendJson(res, 404, { error: "not found" }, "", headOnly);
   }
 }
 
-async function sendHydratedIndex(res, url) {
+async function sendHydratedIndex(res, url, headOnly = false) {
   try {
     const css = readCachedFile(path.join(STATIC, "style.css")).toString("utf8").replace(/<\/style>/gi, "<\\/style>");
     const js = readCachedFile(path.join(STATIC, "app.js")).toString("utf8").replace(/<\/script>/gi, "<\\/script>");
@@ -271,11 +289,12 @@ async function sendHydratedIndex(res, url) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
       "Content-Length": buf.length,
     });
-    res.end(buf);
+    res.end(headOnly ? undefined : buf);
   } catch {
-    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8");
+    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8", headOnly);
   }
 }
 
@@ -285,19 +304,26 @@ export async function startServer({ port = 3498 } = {}) {
     void queryReport({ period: "7d", source: "all", limit: 400 }).catch(() => {});
   });
 
-  const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+  let actualPort = port;
+  const isAllowedOrigin = (origin) =>
+    typeof origin === "string" &&
+    (origin === `http://127.0.0.1:${actualPort}` || origin === `http://localhost:${actualPort}`);
 
   const server = createServer(async (req, res) => {
-    let url;
-    try {
-      url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${port}`}`);
-    } catch {
-      sendJson(res, 400, { error: "invalid request url" });
+    const method = (req.method || "GET").toUpperCase();
+    const headOnly = method === "HEAD";
+    const reqOrigin = isAllowedOrigin(req.headers.origin) ? req.headers.origin : "";
+    if (method !== "GET" && method !== "HEAD") {
+      sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "GET, HEAD" });
       return;
     }
-    const reqOrigin = typeof req.headers.origin === "string" && allowedOrigins.has(req.headers.origin)
-      ? req.headers.origin
-      : "";
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
+    } catch {
+      sendJson(res, 400, { error: "invalid request url" }, reqOrigin, headOnly);
+      return;
+    }
     if (url.pathname === "/api/data") {
       try {
         const data = await queryReport({
@@ -309,29 +335,29 @@ export async function startServer({ port = 3498 } = {}) {
           q: url.searchParams.get("q") || "",
           limit: url.searchParams.get("limit") || 400,
         });
-        sendJson(res, 200, data, reqOrigin);
+        sendJson(res, 200, data, reqOrigin, headOnly);
       } catch (error) {
-        sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+        sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
       }
       return;
     }
     if (url.pathname === "/api/health") {
-      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true }, reqOrigin);
+      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true }, reqOrigin, headOnly);
       return;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      return sendHydratedIndex(res, url);
+      return sendHydratedIndex(res, url, headOnly);
     }
     if (url.pathname === "/app.js") {
-      return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8");
+      return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8", headOnly);
     }
     if (url.pathname === "/style.css") {
-      return sendStatic(res, path.join(STATIC, "style.css"), "text/css; charset=utf-8");
+      return sendStatic(res, path.join(STATIC, "style.css"), "text/css; charset=utf-8", headOnly);
     }
     if (url.pathname === "/icon.svg") {
-      return sendStatic(res, PAGE_ICON, "image/svg+xml");
+      return sendStatic(res, PAGE_ICON, "image/svg+xml", headOnly);
     }
-    sendJson(res, 404, { error: "not found" }, reqOrigin);
+    sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
 
   const onProcessExit = () => { stopWorker(); };
@@ -345,6 +371,10 @@ export async function startServer({ port = 3498 } = {}) {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => {
       server.removeListener("error", reject);
+      const addr = server.address();
+      if (addr && typeof addr === "object" && addr.port) {
+        actualPort = addr.port;
+      }
       resolve();
     });
   });
@@ -354,5 +384,5 @@ export async function startServer({ port = 3498 } = {}) {
     server.close(() => resolve());
   });
 
-  return { port, url: `http://127.0.0.1:${port}/`, server, stop };
+  return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, server, stop };
 }

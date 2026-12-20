@@ -111,7 +111,7 @@ html, body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-.num, .kpi-value, .breakdown-val, td.num, .source-tab-count {
+.num, .kpi-value, .breakdown-val, td.num {
   font-variant-numeric: tabular-nums;
 }
 
@@ -654,12 +654,6 @@ button {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.toolbar-label {
-  font-size: 12px;
-  color: var(--text-muted);
-  font-weight: 500;
 }
 
 .analytics-body {

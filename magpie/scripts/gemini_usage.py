@@ -96,7 +96,8 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "orchestrator-(hydrogen)": "gemini-4-hydrogen",
 }
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
-CACHE_VERSION = 7
+OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
+CACHE_VERSION = 8
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 
@@ -693,6 +694,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
 
     latest: dict[str, dict[str, Any]] = {}
     step_slots: dict[int, list[str]] = {}
+    raw_to_served_counts: dict[str, dict[str, int]] = {}
     for item, at, step, is_checkpoint in candidates:
         raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
         if not raw_model and is_checkpoint:
@@ -720,18 +722,23 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                 from_database = candidate_db
         if from_database and from_database.get("model"):
             model = from_database["model"]
+            if raw_model and raw_model != "checkpoint":
+                counts = raw_to_served_counts.setdefault(raw_model, {})
+                counts[model] = counts.get(model, 0) + 1
         if from_database and from_database.get("time"):
             at = from_database["time"]
 
-        # Pure tool_calls turns buffer function-call JSON arguments server-side until completion,
-        # so field 6 (first) arrives at the very end and decode_ms = dur - ttft becomes ~100-300ms.
-        # Measure those turns by end-to-end throughput (output / duration_ms) and omit distorted TTFT.
-        is_pure_tool = (
+        # Tool-only turns (no visible content, with tool_calls) buffer function-call JSON arguments
+        # server-side until completion (including turns with only a tiny thinking summary flushed at
+        # the end). Measure those turns by end-to-end throughput (output / duration_ms), omit
+        # distorted TTFT, and flag speed_e2e so they stay in Requests without skewing speed stats.
+        has_tool_no_content = (
             not is_checkpoint
             and bool(item.get("tool_calls"))
             and not item.get("content")
-            and not item.get("thinking")
         )
+        is_pure_tool = has_tool_no_content and not item.get("thinking")
+        is_e2e_tool = is_pure_tool
         ttft_ms = 0
         duration_ms = 0
         speed = 0.0
@@ -740,12 +747,16 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             ended = from_database.get("end")
             if ended and ended >= at:
                 duration_ms = round((ended - at).total_seconds() * 1000)
-            if is_pure_tool:
+            raw_ttft_ms = round((first - at).total_seconds() * 1000) if (first and first >= at) else 0
+            if not is_e2e_tool and has_tool_no_content and duration_ms > 0 and raw_ttft_ms > 0:
+                raw_decode_ms = duration_ms - raw_ttft_ms
+                if raw_decode_ms < 400 or (raw_ttft_ms / duration_ms) > 0.90:
+                    is_e2e_tool = True
+            if is_e2e_tool:
                 if duration_ms >= 100 and out > 0:
                     speed = out / (duration_ms / 1000)
             else:
-                if first and first >= at:
-                    ttft_ms = round((first - at).total_seconds() * 1000)
+                ttft_ms = raw_ttft_ms
                 if duration_ms > 0:
                     decode_ms = duration_ms - ttft_ms
                     if decode_ms >= 100 and out > 0:
@@ -770,7 +781,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "ttft_ms": ttft_ms,
             "duration_ms": duration_ms,
             "speed": speed,
-            "speed_e2e": bool(is_pure_tool and speed > 0),
+            "speed_e2e": bool(is_e2e_tool and speed > 0),
             "response": response,
         }
         if response:
@@ -782,7 +793,11 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                     if (
                         prev is not None
                         and abs(prev["ts"] - record["ts"]) <= 5
-                        and prev["model"] == record["model"]
+                        and (
+                            prev["model"] == record["model"]
+                            or prev["model"] == "unknown"
+                            or record["model"] == "unknown"
+                        )
                         and record["output"] >= prev["output"]
                     ):
                         latest.pop(existing_key, None)
@@ -792,7 +807,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             key = f"{conversation}:response:{response}"
             latest[key] = record
         elif isinstance(step, int):
-            # Merge streaming progress updates for the same step (<= 5s apart, same model, monotonic output),
+            # Merge streaming progress updates for the same step (<= 5s apart, compatible model, monotonic output),
             # while keeping distinct rolled-back/retried calls that reuse the same step_index later.
             matched_key = None
             for existing_key in step_slots.get(step, ()):
@@ -800,7 +815,11 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                 if (
                     prev is not None
                     and abs(prev["ts"] - record["ts"]) <= 5
-                    and prev["model"] == record["model"]
+                    and (
+                        prev["model"] == record["model"]
+                        or prev["model"] == "unknown"
+                        or record["model"] == "unknown"
+                    )
                     and record["output"] >= prev["output"]
                 ):
                     matched_key = existing_key
@@ -817,6 +836,19 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             latest[key] = record
 
     parsed_list = list(latest.values())
+    # Reuse the same conversation's observed raw_model -> served_model mapping for rolled-back calls
+    # that missed DB enrichment (prevents splitting e.g. gemini-4-argon vs gemini-4-argon-trial).
+    if raw_to_served_counts:
+        raw_to_served = {
+            rm: max(counts.items(), key=lambda kv: kv[1])[0]
+            for rm, counts in raw_to_served_counts.items()
+        }
+        for r in parsed_list:
+            if not r["response"] and r["duration_ms"] == 0 and r["raw_model"] in raw_to_served:
+                mapped = raw_to_served[r["raw_model"]]
+                if mapped != r["model"]:
+                    r["model"] = mapped
+                    r["cost"] = record_cost(r["model"], r["input"], r["output"], r["cache_read"], r["cache_write"])
     # If any record had empty raw_model (or checkpoint) and missed DB enrichment (e.g. rollback),
     # inherit the model from the nearest chronologically resolved record in the same conversation.
     if any(r["model"] == "unknown" for r in parsed_list):
@@ -982,14 +1014,31 @@ class UsageStore:
         self._gemini_sorted: list[dict[str, Any]] = []
         self._gemini_ts: list[float] = []
         self._data_bounds: dict[str, str] | None = None
+        self._data_bounds_by_source: dict[str, dict[str, str]] = {}
         self._heatmap_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _cleanup_old_caches(self, cache_path: Path) -> None:
+        try:
+            with os.scandir(cache_path.parent) as entries:
+                for entry in entries:
+                    if entry.name != cache_path.name and OLD_CACHE_RE.match(entry.name):
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
 
     def _load_disk_cache(self) -> None:
         if self._disk_loaded:
             return
         self._disk_loaded = True
         cache_path = _cache_file_path()
-        if cache_path is None or not cache_path.is_file():
+        if cache_path is None:
+            return
+        if cache_path.is_file():
+            self._cleanup_old_caches(cache_path)
+        else:
             return
         try:
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1023,6 +1072,7 @@ class UsageStore:
                     with os.fdopen(fd, "w", encoding="utf-8") as handle:
                         handle.write(data)
                     os.replace(tmp_name, cache_path)
+                    self._cleanup_old_caches(cache_path)
                 except Exception:
                     try:
                         os.unlink(tmp_name)
@@ -1197,13 +1247,24 @@ class UsageStore:
         gemini_recs.sort(key=lambda r: r["ts"])
         self._gemini_sorted = gemini_recs
         self._gemini_ts = [r["ts"] for r in gemini_recs]
+        bounds_by_source: dict[str, dict[str, str]] = {}
         if gemini_recs:
-            self._data_bounds = {
+            bounds_by_source["all"] = {
                 "min_day": gemini_recs[0]["day"],
                 "max_day": gemini_recs[-1]["day"],
             }
-        else:
-            self._data_bounds = None
+            for kind_key in ("app", "cli"):
+                first_day = None
+                last_day = None
+                for r in gemini_recs:
+                    if r["kind"] == kind_key:
+                        if first_day is None:
+                            first_day = r["day"]
+                        last_day = r["day"]
+                if first_day is not None and last_day is not None:
+                    bounds_by_source[kind_key] = {"min_day": first_day, "max_day": last_day}
+        self._data_bounds_by_source = bounds_by_source
+        self._data_bounds = bounds_by_source.get("all")
         self._heatmap_cache.clear()
         return result
 
@@ -1229,7 +1290,7 @@ class UsageStore:
         data = aggregate_indexed(
             self._gemini_sorted,
             self._gemini_ts,
-            self._data_bounds,
+            self._data_bounds_by_source.get(source),
             heatmap,
             now,
             period,
@@ -1292,14 +1353,31 @@ def deduplicate_side_questions(
                     if duplicate:
                         removed.add(id(record))
 
-    # Global cross-conversation response_id deduplication (guards unlinked forks/branches too)
-    seen_responses: dict[str, str] = {}
+    # Deterministic global cross-conversation response_id deduplication (guards unlinked forks/branches too):
+    # always prefer non-child conversations, then earliest-started conversation, then lexical conversation id.
+    all_children = {child for children in links.values() for child in children} if links else set()
+    conv_first_ts: dict[str, float] = {}
     for record in records:
-        if id(record) in removed:
-            continue
-        resp = record.get("response")
-        if not resp:
-            continue
+        conv = record["conversation"]
+        ts = record.get("ts")
+        if ts is None:
+            ts = record["time"].timestamp()
+        prev_ts = conv_first_ts.get(conv)
+        if prev_ts is None or ts < prev_ts:
+            conv_first_ts[conv] = ts
+
+    ordered_for_global = sorted(
+        (r for r in records if id(r) not in removed and r.get("response")),
+        key=lambda r: (
+            1 if r["conversation"] in all_children else 0,
+            conv_first_ts.get(r["conversation"], float("inf")),
+            r["conversation"],
+            r.get("ts") if r.get("ts") is not None else r["time"].timestamp(),
+        ),
+    )
+    seen_responses: dict[str, str] = {}
+    for record in ordered_for_global:
+        resp = record["response"]
         conv = record["conversation"]
         owner = seen_responses.get(resp)
         if owner is None:
@@ -1960,6 +2038,8 @@ def main() -> int:
     parser.add_argument("--start", default=None, help="Custom inclusive start date (YYYY-MM-DD)")
     parser.add_argument("--end", default=None, help="Custom inclusive end date (YYYY-MM-DD)")
     parser.add_argument("--source", choices=("all", "app", "cli"), default="all")
+    parser.add_argument("--model", default=None, help="Optional served model filter for requests")
+    parser.add_argument("--q", default=None, help="Optional search query filter for requests")
     parser.add_argument("--limit", type=int, default=0, help="Max recent requests in JSON output (0 = all)")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--worker", action="store_true", help="Run persistent stdin/stdout JSON worker")
@@ -1975,6 +2055,8 @@ def main() -> int:
                     start_date=args.start,
                     end_date=args.end,
                     limit=args.limit,
+                    req_model=args.model,
+                    req_query=args.q,
                 ),
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -1983,6 +2065,19 @@ def main() -> int:
     else:
         records, files, errors, side_duplicates = load_records()
         data = aggregate(records, args.period, args.source, start_date=args.start, end_date=args.end)
+        if args.model or args.q:
+            mf = (args.model or "").strip()
+            qf = (args.q or "").strip().lower()
+            reqs = data["requests"]
+            if mf:
+                reqs = [r for r in reqs if r["model"] == mf]
+            if qf:
+                reqs = [
+                    r
+                    for r in reqs
+                    if qf in f"{r['model']} {r.get('raw_model', '')} {r.get('agent', '')} {r.get('effort', '')} {r.get('conversation', '')}".lower()
+                ]
+            data = {**data, "requests": reqs}
         print(markdown(data, files, errors, side_duplicates))
     return 0
 

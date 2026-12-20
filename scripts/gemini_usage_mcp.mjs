@@ -16,7 +16,17 @@ const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function cleanDate(value) {
-  return typeof value === "string" && DATE_RE.test(value.trim()) ? value.trim() : "";
+  if (typeof value !== "string") return "";
+  const s = value.trim();
+  if (!DATE_RE.test(s)) return "";
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return "";
+  return s;
+}
+
+function escHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 // --- Persistent async Python worker with coalescing & bounded micro-cache ---
@@ -102,7 +112,14 @@ function ensureWorker() {
     stderrBuf = (stderrBuf + String(chunk)).slice(-2048);
   });
 
+  proc.stdin.on("error", (err) => {
+    err.workerProc = proc;
+    if (workerProc === proc) workerProc = null;
+    rejectPendingFor(proc, err);
+  });
+
   proc.on("error", (err) => {
+    err.workerProc = proc;
     if (workerProc === proc) workerProc = null;
     rejectPendingFor(proc, err);
   });
@@ -215,7 +232,7 @@ function loadAppHtml() {
     cachedHtmlMtime = st.mtimeMs;
     return cachedHtml;
   } catch (err) {
-    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Antigravity Gemini 用量</title></head><body style="font-family:system-ui;padding:24px">UI asset missing: ${String(err?.message || err)}</body></html>`;
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Antigravity Gemini 用量</title></head><body style="font-family:system-ui;padding:24px">UI asset missing: ${escHtml(err?.message || err)}</body></html>`;
   }
 }
 
@@ -377,21 +394,25 @@ async function handle(message) {
           source: args.source || "all",
           limit: 250,
         });
+        const mdText = reportMarkdown(data);
+        const mdBytes = Buffer.byteLength(mdText, "utf8");
         let structured = data;
-        if (Buffer.byteLength(JSON.stringify(structured), "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
-          structured = { ...data, requests: (data.requests || []).slice(0, 50) };
-          if (Buffer.byteLength(JSON.stringify(structured), "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
-            structured = undefined;
-          }
-        }
-        const payload = {
-          content: [{ type: "text", text: reportMarkdown(data) }],
+        let payload = {
+          content: [{ type: "text", text: mdText }],
+          structuredContent: structured,
           _meta: { ui: { resourceUri: RESOURCE_URI } },
         };
-        if (structured !== undefined) {
+        let encoded = `${JSON.stringify(result(message.id, payload))}\n`;
+        if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
+          structured = { ...data, requests: (data.requests || []).slice(0, 50) };
           payload.structuredContent = structured;
+          encoded = `${JSON.stringify(result(message.id, payload))}\n`;
+          if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES || mdBytes > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
+            delete payload.structuredContent;
+            encoded = `${JSON.stringify(result(message.id, payload))}\n`;
+          }
         }
-        send(result(message.id, payload));
+        process.stdout.write(encoded);
         return;
       }
       if (name === appDataTool.name) {

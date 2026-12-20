@@ -123,8 +123,10 @@ const I18N = {
     },
     loadMore: (rem) => `显示更多（还有 ${rem} 条）`,
     filtering: "正在从全部记录中筛选…",
+    loadFailed: "数据加载失败，请点击重试",
     noData: "当前筛选条件下暂无记录",
     noChartData: "该时间范围内暂无数据",
+    emptySlot: "该时段无请求",
     summaryLine: (reqs, inp, out, cw, cr) =>
       `${reqs} 个请求 · 输入 ${inp} · 输出 ${out} · 缓存写入 ${cw} · 缓存读取 ${cr}`,
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
@@ -234,8 +236,10 @@ const I18N = {
     },
     loadMore: (rem) => `Load more (${rem} remaining)`,
     filtering: "Filtering all matching requests…",
+    loadFailed: "Failed to load data — please retry",
     noData: "No matching requests",
     noChartData: "No usage data in this period",
+    emptySlot: "No requests in this slot",
     summaryLine: (reqs, inp, out, cw, cr) =>
       `${reqs} requests · In ${inp} · Out ${out} · Cache write ${cw} · Cache read ${cr}`,
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
@@ -546,9 +550,9 @@ export function createUsageDashboard(mount, adapter) {
     xScale: "active", // "active" (compressed idle gaps) | "linear" (wall clock)
     chartType: "area",
     heatmapMetric: "tokens",
-    selectedSeries: null,
+    selectedSeries: adapter.initialModel || null,
     selectedDay: null,
-    search: "",
+    search: adapter.initialSearch || "",
     visibleLimit: 50,
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
@@ -719,6 +723,13 @@ export function createUsageDashboard(mount, adapter) {
         if (data.start_date) state.customStart = data.start_date;
         if (data.end_date) state.customEnd = data.end_date;
       }
+      if (state.selectedSeries && !(data.models || []).some((m) => m.model === state.selectedSeries)) {
+        state.selectedSeries = null;
+        if (data.requests_filter && data.requests_filter.model && (data.requests_total || 0) > 0) {
+          void refresh({ keepScroll });
+          return;
+        }
+      }
       state.lastLatencyMs = Math.max(1, Math.round(performance.now() - start));
       state.loading = false;
       state.error = null;
@@ -743,6 +754,9 @@ export function createUsageDashboard(mount, adapter) {
       if (data.start_date) state.customStart = data.start_date;
       if (data.end_date) state.customEnd = data.end_date;
       state.rangeOpen = true;
+    }
+    if (state.selectedSeries && !(data.models || []).some((m) => m.model === state.selectedSeries)) {
+      state.selectedSeries = null;
     }
     state.loading = false;
     state.error = null;
@@ -1225,7 +1239,11 @@ export function createUsageDashboard(mount, adapter) {
         }
       }
       const maxTotalBreakPx = innerW * 0.12;
-      const breakPx = breakCount > 0 ? Math.min(14, Math.max(2.5, maxTotalBreakPx / breakCount)) : 0;
+      const breakPx = breakCount > 0
+        ? (activeWeightSum > 0
+            ? Math.min(14, Math.max(2.5, maxTotalBreakPx / breakCount))
+            : innerW / breakCount)
+        : 0;
       const totalBreakPx = breakCount * breakPx;
       const activePxBudget = Math.max(20, innerW - totalBreakPx);
       const weightScale = activeWeightSum > 0 ? activePxBudget / activeWeightSum : 0;
@@ -1862,7 +1880,7 @@ export function createUsageDashboard(mount, adapter) {
           ? rows
               .map((r) => `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(formatMetricVal(metric, r.val, state.lang))}</span></div>`)
               .join("")
-          : `<div class="tip-row"><span class="tip-name">${esc(tr.noChartData)}</span></div>`;
+          : `<div class="tip-row"><span class="tip-name">${esc(tr.emptySlot)}</span></div>`;
         showTooltip(`<div class="tip-title"><span>${esc(title)}</span>${totalTag}</div>${rowsHtml}`, clientX, clientY);
         return;
       }
@@ -2079,7 +2097,7 @@ export function createUsageDashboard(mount, adapter) {
               </tr>${detailHtml}`;
           })
           .join("")
-      : `<tr><td class="empty-row" colspan="10">${esc(pendingRefetch ? tr.filtering : tr.noData)}</td></tr>`;
+      : `<tr><td class="empty-row" colspan="10">${esc(pendingRefetch ? tr.filtering : state.error ? tr.loadFailed : tr.noData)}</td></tr>`;
 
     const moreBar = remaining > 0
       ? `<div class="table-more-bar"><button class="more-btn" data-action="more">${esc(tr.loadMore(remaining))}</button></div>`
@@ -2527,6 +2545,10 @@ export function createUsageDashboard(mount, adapter) {
     ["#custom-start", "#custom-end"].forEach((sel) => {
       const el = mount.querySelector(sel);
       if (el) {
+        el.addEventListener("change", () => {
+          if (sel === "#custom-start") state.customStart = el.value.trim();
+          else state.customEnd = el.value.trim();
+        });
         el.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") applyCustomRange();
         });

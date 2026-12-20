@@ -7,6 +7,8 @@ const periodParam = params.get("period") || "7d";
 const sourceParam = params.get("source") || "all";
 const startParam = params.get("start") || "";
 const endParam = params.get("end") || "";
+const modelParam = params.get("model") || "";
+const qParam = params.get("q") || "";
 
 const mount = document.getElementById("app");
 const dashboard = createUsageDashboard(mount, {
@@ -16,6 +18,8 @@ const dashboard = createUsageDashboard(mount, {
   initialSource: ["all", "app", "cli"].includes(sourceParam) ? sourceParam : "all",
   initialStart: startParam,
   initialEnd: endParam,
+  initialModel: modelParam,
+  initialSearch: qParam,
   defaultLimit: 400,
   showThemeToggle: true,
   fetchData: async ({ period, start, end, source, limit, model, q }) => {

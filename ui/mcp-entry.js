@@ -131,7 +131,16 @@ async function boot() {
     if (window.__INITIAL_DATA__) {
       dashboard.setData(window.__INITIAL_DATA__, 1);
     } else {
-      mount.innerHTML = `<div class="shell"><div class="error-banner"><span>${String(err?.message || err)}</span></div></div>`;
+      mount.textContent = "";
+      const shell = document.createElement("div");
+      shell.className = "shell";
+      const banner = document.createElement("div");
+      banner.className = "error-banner";
+      const msg = document.createElement("span");
+      msg.textContent = String(err?.message || err);
+      banner.appendChild(msg);
+      shell.appendChild(banner);
+      mount.appendChild(shell);
     }
   }
 }
