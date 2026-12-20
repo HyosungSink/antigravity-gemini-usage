@@ -47,10 +47,12 @@ async function boot() {
     initialPeriod: "7d",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, limit }) => {
+    fetchData: async ({ period, start, end, limit, model, q }) => {
       const args = { period, limit };
       if (start) args.start = start;
       if (end) args.end = end;
+      if (model) args.model = model;
+      if (q) args.q = q;
       const res = await app.callServerTool({
         name: "get_gemini_usage_data",
         arguments: args,

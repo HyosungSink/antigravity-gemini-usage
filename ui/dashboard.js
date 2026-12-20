@@ -119,6 +119,7 @@ const I18N = {
       decodeTime: "解码耗时",
     },
     loadMore: (rem) => `显示更多（还有 ${rem} 条）`,
+    filtering: "正在从全部记录中筛选…",
     noData: "当前筛选条件下暂无记录",
     noChartData: "该时间范围内暂无数据",
     summaryLine: (reqs, inp, out, cw, cr) =>
@@ -222,6 +223,7 @@ const I18N = {
       decodeTime: "Decode Time",
     },
     loadMore: (rem) => `Load more (${rem} remaining)`,
+    filtering: "Filtering all matching requests…",
     noData: "No matching requests",
     noChartData: "No usage data in this period",
     summaryLine: (reqs, inp, out, cw, cr) =>
@@ -511,6 +513,8 @@ const ICONS = {
 export function createUsageDashboard(mount, adapter) {
   const initialLang = (adapter.initialLang || (navigator.language || "zh")).toLowerCase().startsWith("zh") ? "zh" : "en";
 
+  const defaultFetchLimit = adapter.defaultLimit || 250;
+
   const state = {
     lang: initialLang,
     activeTab: "overview", // "overview" | "requests"
@@ -527,7 +531,7 @@ export function createUsageDashboard(mount, adapter) {
     selectedDay: null,
     search: "",
     visibleLimit: 50,
-    fetchLimit: adapter.defaultLimit || 250,
+    fetchLimit: defaultFetchLimit,
     expandedKey: null,
     data: null,
     decodedSeries: null,
@@ -546,6 +550,7 @@ export function createUsageDashboard(mount, adapter) {
   let tooltipEl = null;
   let resizeObserver = null;
   let chartRenderTimer = null;
+  let searchTimer = null;
   let hoverRafId = 0;
 
   if (typeof window !== "undefined" && window.matchMedia) {
@@ -635,18 +640,58 @@ export function createUsageDashboard(mount, adapter) {
     render();
   }
 
+  function getDesiredRequestFilter() {
+    return {
+      model: state.selectedSeries || "",
+      q: state.search.trim(),
+    };
+  }
+
+  function isServerFilterSynced(data) {
+    if (!data) return false;
+    const rf = data.requests_filter || { model: "", q: "" };
+    const want = getDesiredRequestFilter();
+    return (rf.model || "") === want.model && (rf.q || "") === want.q;
+  }
+
+  function needsServerRefetch(data) {
+    if (!data) return true;
+    const rf = data.requests_filter || { model: "", q: "" };
+    const loadedModel = rf.model || "";
+    const loadedQ = rf.q || "";
+    const want = getDesiredRequestFilter();
+    if (loadedModel === want.model && loadedQ === want.q) return false;
+
+    const loadedCount = (data.requests || []).length;
+    const totalCount = data.requests_total ?? loadedCount;
+    const matchedCount = data.requests_matched ?? totalCount;
+
+    if (!loadedModel && !loadedQ && loadedCount >= totalCount) {
+      return false;
+    }
+    if (loadedModel && loadedModel === want.model && !loadedQ && loadedCount >= matchedCount) {
+      return false;
+    }
+    return true;
+  }
+
   async function refresh({ keepScroll = true } = {}) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
     const seq = ++fetchSeq;
     state.loading = true;
     state.error = null;
     updateLoadingIndicator();
     const start = performance.now();
+    const wantFilter = getDesiredRequestFilter();
     try {
       const data = await adapter.fetchData({
         period: state.period,
         start: state.period === "custom" ? state.customStart : "",
         end: state.period === "custom" ? state.customEnd : "",
         limit: state.fetchLimit,
+        model: wantFilter.model,
+        q: wantFilter.q,
       });
       if (seq !== fetchSeq) return;
       state.data = data;
@@ -1844,9 +1889,34 @@ export function createUsageDashboard(mount, adapter) {
       return true;
     });
 
+    const synced = isServerFilterSynced(data);
+    const pendingRefetch = (state.loading || Boolean(searchTimer)) && needsServerRefetch(data);
     const shown = filtered.slice(0, state.visibleLimit);
-    const serverMore = Math.max(0, (data.requests_total || allReqs.length) - allReqs.length);
-    const remaining = Math.max(0, filtered.length - shown.length) + (q || state.selectedDay || state.selectedSeries ? 0 : serverMore);
+    const matchedTotal = synced && !state.selectedDay
+      ? (data.requests_matched ?? allReqs.length)
+      : filtered.length;
+    const remaining = Math.max(0, matchedTotal - shown.length);
+
+    let summaryTot = tot;
+    const hasFilter = Boolean(state.selectedSeries || q || state.selectedDay);
+    if (hasFilter) {
+      if (synced && !state.selectedDay && data.requests_summary) {
+        summaryTot = data.requests_summary;
+      } else if (!needsServerRefetch(data)) {
+        let inp = 0;
+        let out = 0;
+        let cw = 0;
+        let cr = 0;
+        for (let i = 0; i < filtered.length; i++) {
+          const r = filtered[i];
+          inp += r.input || 0;
+          out += r.output || 0;
+          cw += r.cache_write || 0;
+          cr += r.cache_read || 0;
+        }
+        summaryTot = { requests: filtered.length, input: inp, output: out, cache_write: cw, cache_read: cr };
+      }
+    }
 
     const chips = [];
     if (state.selectedSeries) {
@@ -1911,7 +1981,7 @@ export function createUsageDashboard(mount, adapter) {
               </tr>${detailHtml}`;
           })
           .join("")
-      : `<tr><td class="empty-row" colspan="10">${esc(tr.noData)}</td></tr>`;
+      : `<tr><td class="empty-row" colspan="10">${esc(pendingRefetch ? tr.filtering : tr.noData)}</td></tr>`;
 
     const moreBar = remaining > 0
       ? `<div class="table-more-bar"><button class="more-btn" data-action="more">${esc(tr.loadMore(remaining))}</button></div>`
@@ -1929,7 +1999,7 @@ export function createUsageDashboard(mount, adapter) {
       <section class="requests-section">
         <div class="requests-meta-bar">
           <div class="requests-summary-text">
-            <span>${esc(tr.summaryLine(tot.requests || 0, compact(tot.input || 0), compact(tot.output || 0), compact(tot.cache_write || 0), compact(tot.cache_read || 0)))}</span>
+            <span>${esc(tr.summaryLine(summaryTot.requests || 0, compact(summaryTot.input || 0), compact(summaryTot.output || 0), compact(summaryTot.cache_write || 0), compact(summaryTot.cache_read || 0)))}</span>
             ${chips.join("")}
           </div>
           <div class="search-wrap">
@@ -2035,6 +2105,7 @@ export function createUsageDashboard(mount, adapter) {
 
     const activeSearchFocused = document.activeElement && document.activeElement.id === "usage-search";
     const searchSelStart = activeSearchFocused ? document.activeElement.selectionStart : null;
+    const searchSelEnd = activeSearchFocused ? document.activeElement.selectionEnd : null;
     const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
 
     const pageBodyHtml = state.activeTab === "requests"
@@ -2079,7 +2150,7 @@ export function createUsageDashboard(mount, adapter) {
       const input = mount.querySelector("#usage-search");
       if (input) {
         input.focus();
-        if (searchSelStart != null) input.setSelectionRange(searchSelStart, searchSelStart);
+        if (searchSelStart != null) input.setSelectionRange(searchSelStart, searchSelEnd ?? searchSelStart);
       }
     }
 
@@ -2119,6 +2190,7 @@ export function createUsageDashboard(mount, adapter) {
     state.selectedDay = day;
     state.rangeOpen = false;
     state.visibleLimit = 50;
+    state.fetchLimit = defaultFetchLimit;
     refresh();
   }
 
@@ -2133,6 +2205,7 @@ export function createUsageDashboard(mount, adapter) {
     state.customEnd = endVal || (state.data && state.data.heatmap && state.data.heatmap.end_day) || new Date().toISOString().slice(0, 10);
     state.selectedDay = null;
     state.visibleLimit = 50;
+    state.fetchLimit = defaultFetchLimit;
     state.expandedKey = null;
     refresh();
   }
@@ -2275,8 +2348,15 @@ export function createUsageDashboard(mount, adapter) {
         const next = btn.getAttribute("data-tab");
         if (next && next !== state.activeTab) {
           state.activeTab = next;
-          render();
-          window.scrollTo(0, 0);
+          if (next === "requests" && needsServerRefetch(state.data)) {
+            state.loading = true;
+            render();
+            window.scrollTo(0, 0);
+            void refresh({ keepScroll: false });
+          } else {
+            render();
+            window.scrollTo(0, 0);
+          }
         }
       });
     });
@@ -2290,6 +2370,7 @@ export function createUsageDashboard(mount, adapter) {
           state.rangeOpen = false;
           state.selectedDay = null;
           state.visibleLimit = 50;
+          state.fetchLimit = defaultFetchLimit;
           state.expandedKey = null;
           if (changed) refresh();
           else render();
@@ -2339,16 +2420,34 @@ export function createUsageDashboard(mount, adapter) {
     mount.querySelectorAll("[data-req-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const m = btn.getAttribute("data-req-model") || null;
+        if (m === state.selectedSeries && !needsServerRefetch(state.data)) return;
         state.selectedSeries = m;
         state.visibleLimit = 50;
-        render();
+        state.fetchLimit = defaultFetchLimit;
+        if (needsServerRefetch(state.data)) {
+          state.loading = true;
+          render();
+          void refresh();
+        } else {
+          render();
+        }
       });
     });
 
     mount.querySelectorAll("[data-clear]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const which = btn.getAttribute("data-clear");
-        if (which === "series") state.selectedSeries = null;
+        if (which === "series") {
+          state.selectedSeries = null;
+          state.visibleLimit = 50;
+          state.fetchLimit = defaultFetchLimit;
+          if (needsServerRefetch(state.data)) {
+            state.loading = true;
+            render();
+            void refresh();
+            return;
+          }
+        }
         if (which === "day") state.selectedDay = null;
         render();
       });
@@ -2367,6 +2466,15 @@ export function createUsageDashboard(mount, adapter) {
       searchEl.addEventListener("input", () => {
         state.search = searchEl.value;
         state.visibleLimit = 50;
+        state.fetchLimit = defaultFetchLimit;
+        clearTimeout(searchTimer);
+        searchTimer = null;
+        if (needsServerRefetch(state.data)) {
+          searchTimer = setTimeout(() => {
+            searchTimer = null;
+            void refresh();
+          }, 180);
+        }
         render();
       });
     }
@@ -2375,7 +2483,13 @@ export function createUsageDashboard(mount, adapter) {
     if (moreBtn) {
       moreBtn.addEventListener("click", () => {
         state.visibleLimit += 60;
-        if (state.data && state.visibleLimit > (state.data.requests || []).length && (state.data.requests || []).length < (state.data.requests_total || 0)) {
+        const allReqs = (state.data && state.data.requests) || [];
+        const serverTotal = state.data
+          ? (isServerFilterSynced(state.data)
+              ? (state.data.requests_matched ?? state.data.requests_total ?? allReqs.length)
+              : (state.data.requests_total ?? allReqs.length))
+          : 0;
+        if (state.data && state.visibleLimit > allReqs.length && allReqs.length < serverTotal) {
           state.fetchLimit = Math.max(state.fetchLimit + 300, state.visibleLimit);
           refresh();
         } else {

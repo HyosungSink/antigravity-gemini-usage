@@ -105,13 +105,15 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
   });
 }
 
-async function queryUsage({ period = "7d", start = "", end = "", source = "all", limit = 250, bypassCache = false } = {}) {
+async function queryUsage({ period = "7d", start = "", end = "", source = "all", limit = 250, model = "", q = "", bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
   const selectedLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(2000, Math.floor(Number(limit))) : 250;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}`;
+  const selectedModel = typeof model === "string" ? model.trim() : "";
+  const selectedQ = typeof q === "string" ? q.trim() : "";
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedModel}:${selectedQ}`;
 
   if (!bypassCache) {
     const cached = microCache.get(key);
@@ -130,6 +132,8 @@ async function queryUsage({ period = "7d", start = "", end = "", source = "all",
       end: selectedEnd || undefined,
       source: selectedSource,
       limit: selectedLimit,
+      model: selectedModel || undefined,
+      q: selectedQ || undefined,
     };
     try {
       const data = await sendWorkerRequest(req);
@@ -247,6 +251,8 @@ const appDataTool = {
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
+      model: { type: "string", description: "Optional served model filter for the requests table" },
+      q: { type: "string", description: "Optional search query for the requests table" },
       limit: { type: "integer", minimum: 10, maximum: 2000, default: 250 },
     },
   },
@@ -332,6 +338,8 @@ async function handle(message) {
           start: args.start || "",
           end: args.end || "",
           source: args.source || "all",
+          model: args.model || "",
+          q: args.q || "",
           limit: args.limit || 250,
           bypassCache: true,
         });

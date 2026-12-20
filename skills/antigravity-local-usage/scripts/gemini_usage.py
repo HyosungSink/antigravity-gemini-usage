@@ -968,6 +968,8 @@ class UsageStore:
         start_date: str | None = None,
         end_date: str | None = None,
         limit: int = 0,
+        req_model: str | None = None,
+        req_query: str | None = None,
     ) -> dict[str, Any]:
         records, files, errors, side_duplicates = self.load()
         now = datetime.now().astimezone()
@@ -989,7 +991,15 @@ class UsageStore:
             start_date=start_date,
             end_date=end_date,
         )
-        return serialize_report(data, files, errors, side_duplicates, limit=limit)
+        return serialize_report(
+            data,
+            files,
+            errors,
+            side_duplicates,
+            limit=limit,
+            req_model=req_model,
+            req_query=req_query,
+        )
 
 
 _DEFAULT_STORE = UsageStore()
@@ -1486,12 +1496,41 @@ def serialize_report(
     errors: int,
     side_duplicates: int,
     limit: int = 0,
+    req_model: str | None = None,
+    req_query: str | None = None,
 ) -> dict[str, Any]:
     reqs = data["requests"]
+    model_filter = (req_model or "").strip()
+    query_filter = (req_query or "").strip().lower()
+    if model_filter:
+        reqs = [r for r in reqs if r["model"] == model_filter]
+    if query_filter:
+        reqs = [
+            r
+            for r in reqs
+            if query_filter in (
+                f"{r['model']} {r.get('raw_model', '')} {r.get('agent', '')} {r.get('effort', '')} {r.get('conversation', '')}"
+            ).lower()
+        ]
+    matched_count = len(reqs)
+    matched_summary = (
+        {
+            "requests": matched_count,
+            "input": sum(r["input"] for r in reqs),
+            "output": sum(r["output"] for r in reqs),
+            "cache_write": sum(r["cache_write"] for r in reqs),
+            "cache_read": sum(r["cache_read"] for r in reqs),
+        }
+        if (model_filter or query_filter)
+        else None
+    )
     if limit and limit > 0:
         reqs = reqs[:limit]
     return {
         **data,
+        "requests_matched": matched_count,
+        "requests_filter": {"model": model_filter, "q": (req_query or "").strip()},
+        "requests_summary": matched_summary,
         "requests": [
             {key: value for key, value in record.items() if key != "response"} | {"time": record["time"].isoformat()}
             for record in reqs
@@ -1611,6 +1650,8 @@ def run_worker() -> int:
                     source = "all"
                 start_date = req.get("start") or None
                 end_date = req.get("end") or None
+                req_model = req.get("model") or None
+                req_query = req.get("q") or None
                 limit = number(req.get("limit", 0))
                 payload = store.query_report(
                     period,
@@ -1618,6 +1659,8 @@ def run_worker() -> int:
                     start_date=start_date,
                     end_date=end_date,
                     limit=limit,
+                    req_model=req_model,
+                    req_query=req_query,
                 )
                 resp = {"id": req_id, "ok": True, "data": payload}
         except Exception as exc:

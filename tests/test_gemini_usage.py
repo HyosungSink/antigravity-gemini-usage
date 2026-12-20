@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -306,9 +306,119 @@ class UsageTests(unittest.TestCase):
                     self.assertEqual(custom_call["result"]["structuredContent"]["period"], "custom")
                     self.assertEqual(custom_call["result"]["structuredContent"]["start_date"], "2026-12-15")
                     self.assertEqual(custom_call["result"]["structuredContent"]["end_date"], "2026-12-20")
+
+                    filtered_call = rpc({
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "get_gemini_usage_data",
+                            "arguments": {"period": "all", "model": "gemini-4-argon-trial", "limit": 250},
+                        },
+                    })
+                    fc = filtered_call["result"]["structuredContent"]
+                    self.assertEqual(fc["requests_filter"]["model"], "gemini-4-argon-trial")
+                    self.assertTrue(all(r["model"] == "gemini-4-argon-trial" for r in fc["requests"]))
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)
+
+    def test_server_side_request_filtering_before_limit(self):
+        now = datetime.now().astimezone()
+        records = [
+            {
+                "time": now - timedelta(days=20),
+                "ts": (now - timedelta(days=20)).timestamp(),
+                "day": (now - timedelta(days=20)).date().isoformat(),
+                "hour": "10",
+                "agent": "Antigravity",
+                "kind": "app",
+                "conversation": "conv-old-argon",
+                "step": 1,
+                "model": "gemini-4-argon-trial",
+                "raw_model": "gemini-4-argon-trial",
+                "effort": "high",
+                "input": 1000,
+                "output": 200,
+                "cache_read": 5000,
+                "cache_write": 0,
+                "tokens": 6200,
+                "cost": 0.01,
+                "ttft_ms": 1000,
+                "duration_ms": 2000,
+                "speed": 200.0,
+                "response": "r1",
+            },
+            {
+                "time": now - timedelta(hours=2),
+                "ts": (now - timedelta(hours=2)).timestamp(),
+                "day": (now - timedelta(hours=2)).date().isoformat(),
+                "hour": "12",
+                "agent": "Antigravity",
+                "kind": "app",
+                "conversation": "conv-new-1",
+                "step": 2,
+                "model": "gemini-4-neon",
+                "raw_model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "input": 2000,
+                "output": 400,
+                "cache_read": 10000,
+                "cache_write": 0,
+                "tokens": 12400,
+                "cost": 0.02,
+                "ttft_ms": 1200,
+                "duration_ms": 3000,
+                "speed": 222.2,
+                "response": "r2",
+            },
+            {
+                "time": now - timedelta(hours=1),
+                "ts": (now - timedelta(hours=1)).timestamp(),
+                "day": (now - timedelta(hours=1)).date().isoformat(),
+                "hour": "13",
+                "agent": "Antigravity",
+                "kind": "app",
+                "conversation": "conv-new-2",
+                "step": 3,
+                "model": "gemini-4-neon",
+                "raw_model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "input": 3000,
+                "output": 500,
+                "cache_read": 12000,
+                "cache_write": 0,
+                "tokens": 15500,
+                "cost": 0.03,
+                "ttft_ms": 1100,
+                "duration_ms": 2600,
+                "speed": 333.3,
+                "response": "r3",
+            },
+        ]
+        data = module.aggregate(records, "all", "all")
+        # Unfiltered with limit=1 only includes the newest neon record
+        unfiltered = module.serialize_report(data, 1, 0, 0, limit=1)
+        self.assertEqual(unfiltered["requests_total"], 3)
+        self.assertEqual(unfiltered["requests_matched"], 3)
+        self.assertEqual(len(unfiltered["requests"]), 1)
+        self.assertEqual(unfiltered["requests"][0]["model"], "gemini-4-neon")
+        self.assertIsNone(unfiltered["requests_summary"])
+
+        # Model filter MUST happen before limit so older argon record is returned
+        by_model = module.serialize_report(data, 1, 0, 0, limit=1, req_model="gemini-4-argon-trial")
+        self.assertEqual(by_model["requests_total"], 3)
+        self.assertEqual(by_model["requests_matched"], 1)
+        self.assertEqual(len(by_model["requests"]), 1)
+        self.assertEqual(by_model["requests"][0]["conversation"], "conv-old-argon")
+        self.assertEqual(by_model["requests_summary"]["requests"], 1)
+        self.assertEqual(by_model["requests_summary"]["input"], 1000)
+
+        # Search query filter MUST happen before limit too
+        by_query = module.serialize_report(data, 1, 0, 0, limit=1, req_query="conv-old")
+        self.assertEqual(by_query["requests_matched"], 1)
+        self.assertEqual(len(by_query["requests"]), 1)
+        self.assertEqual(by_query["requests"][0]["model"], "gemini-4-argon-trial")
 
 
 if __name__ == "__main__":

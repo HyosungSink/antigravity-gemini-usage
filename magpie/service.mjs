@@ -103,14 +103,16 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
   });
 }
 
-async function queryReport({ period = "7d", start = "", end = "", source = "all", limit = 400 } = {}) {
+async function queryReport({ period = "7d", start = "", end = "", source = "all", limit = 400, model = "", q = "" } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
   const numLimit = Number(limit);
   const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.min(5000, Math.floor(numLimit)) : 400;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}`;
+  const selectedModel = typeof model === "string" ? model.trim() : "";
+  const selectedQ = typeof q === "string" ? q.trim() : "";
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedModel}:${selectedQ}`;
 
   const cached = microCache.get(key);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
@@ -127,6 +129,8 @@ async function queryReport({ period = "7d", start = "", end = "", source = "all"
       end: selectedEnd || undefined,
       source: selectedSource,
       limit: selectedLimit,
+      model: selectedModel || undefined,
+      q: selectedQ || undefined,
     };
     try {
       const data = await sendWorkerRequest(req);
@@ -233,6 +237,8 @@ export async function startServer({ port = 3498 } = {}) {
           start: url.searchParams.get("start") || "",
           end: url.searchParams.get("end") || "",
           source: url.searchParams.get("source") || "all",
+          model: url.searchParams.get("model") || "",
+          q: url.searchParams.get("q") || "",
           limit: url.searchParams.get("limit") || 400,
         });
         sendJson(res, 200, data);

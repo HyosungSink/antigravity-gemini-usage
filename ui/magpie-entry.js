@@ -16,13 +16,15 @@ const dashboard = createUsageDashboard(mount, {
   initialEnd: endParam,
   defaultLimit: 400,
   showThemeToggle: true,
-  fetchData: async ({ period, start, end, limit }) => {
+  fetchData: async ({ period, start, end, limit, model, q }) => {
     const qs = new URLSearchParams({
       period: period || "7d",
       limit: String(limit || 400),
     });
     if (start) qs.set("start", start);
     if (end) qs.set("end", end);
+    if (model) qs.set("model", model);
+    if (q) qs.set("q", q);
     const res = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
