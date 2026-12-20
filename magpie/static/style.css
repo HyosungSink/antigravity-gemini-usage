@@ -140,21 +140,74 @@ button {
   margin-bottom: 14px;
 }
 
-.brand {
+.topbar-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
-.brand-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--accent-soft);
-  display: grid;
-  place-items: center;
+.page-tabs {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  gap: 2px;
   flex: none;
+}
+
+.page-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 5px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.page-tab:hover {
+  color: var(--text);
+}
+
+.page-tab.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.tab-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 6px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.page-tab.active .tab-count {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.brand-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .brand-meta {
@@ -170,7 +223,7 @@ button {
 
 .brand-title {
   margin: 0;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 650;
   letter-spacing: -0.015em;
   color: var(--text);
@@ -197,7 +250,6 @@ button {
 }
 
 .brand-sub {
-  margin-top: 2px;
   font-size: 11.5px;
   color: var(--text-muted);
   white-space: nowrap;
@@ -760,7 +812,41 @@ button {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin: 16px 0 10px;
+  margin: 2px 0 12px;
+}
+
+.model-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.model-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.model-pill-btn:hover {
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
+.model-pill-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
 }
 
 .requests-summary-text {

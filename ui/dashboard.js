@@ -31,6 +31,9 @@ const PALETTE = [
 const I18N = {
   zh: {
     title: "Antigravity Gemini 本地用量",
+    tabOverview: "概览",
+    tabRequests: "请求明细",
+    allModels: "全部模型",
     localOnly: "仅本地数据",
     updatedAt: (t, ms) => `更新于 ${t}${ms != null ? ` · ${ms}ms` : ""}`,
     loading: "正在读取本地会话…",
@@ -85,7 +88,7 @@ const I18N = {
     tipCalls: "请求数",
     heatmapTitle: "近 8 周热力图",
     heatmapSub: (days) => `活跃 ${days} 天`,
-    heatmapHint: "点击日期筛选明细",
+    heatmapHint: "点击日期查看当日",
     less: "少",
     more: "多",
     weekdays: ["周一", "", "周三", "", "周五", "", "周日"],
@@ -131,6 +134,9 @@ const I18N = {
   },
   en: {
     title: "Antigravity Gemini Usage",
+    tabOverview: "Overview",
+    tabRequests: "Requests",
+    allModels: "All models",
     localOnly: "Local only",
     updatedAt: (t, ms) => `Updated ${t}${ms != null ? ` · ${ms}ms` : ""}`,
     loading: "Reading local sessions…",
@@ -185,7 +191,7 @@ const I18N = {
     tipCalls: "Requests",
     heatmapTitle: "8-Week Activity",
     heatmapSub: (days) => `${days} active days`,
-    heatmapHint: "Click day to filter",
+    heatmapHint: "Click day to inspect",
     less: "Less",
     more: "More",
     weekdays: ["Mon", "", "Wed", "", "Fri", "", "Sun"],
@@ -489,6 +495,8 @@ function formatFullTipTime(ms) {
 
 const ICONS = {
   brand: `<svg width="17" height="17" viewBox="0 0 128 128" fill="none"><path d="M23 90l30-38c10-12 21-18 34-18h18" stroke="currentColor" stroke-width="13" stroke-linecap="round"/><path d="M96 90 65 52" stroke="#f59553" stroke-width="13" stroke-linecap="round"/><circle cx="32" cy="90" r="11" fill="currentColor"/><circle cx="96" cy="90" r="11" fill="#f59553"/></svg>`,
+  overview: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+  list: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>`,
   refresh: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
   bar: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="16" x2="5" y2="10"/><line x1="10" y1="16" x2="10" y2="5"/><line x1="15" y1="16" x2="15" y2="8"/></svg>`,
   area: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 14 7.5 9.5 11.5 12 17 5.5"/></svg>`,
@@ -505,6 +513,7 @@ export function createUsageDashboard(mount, adapter) {
 
   const state = {
     lang: initialLang,
+    activeTab: "overview", // "overview" | "requests"
     period: adapter.initialPeriod || "7d",
     customStart: adapter.initialStart || "",
     customEnd: adapter.initialEnd || "",
@@ -1907,6 +1916,14 @@ export function createUsageDashboard(mount, adapter) {
       ? `<div class="table-more-bar"><button class="more-btn" data-action="more">${esc(tr.loadMore(remaining))}</button></div>`
       : "";
 
+    const models = data.models || [];
+    const modelBarHtml = models.length > 1
+      ? `<div class="model-filter-bar">
+           <button class="model-pill-btn${!state.selectedSeries ? " active" : ""}" data-req-model="">${esc(tr.allModels)} (${esc(String(tot.requests || 0))})</button>
+           ${models.map((m) => `<button class="model-pill-btn${state.selectedSeries === m.model ? " active" : ""}" data-req-model="${esc(m.model)}"><span class="model-dot" style="background:${hashColor(m.model)}"></span>${esc(m.model)} (${m.requests})</button>`).join("")}
+         </div>`
+      : "";
+
     return `
       <section class="requests-section">
         <div class="requests-meta-bar">
@@ -1919,6 +1936,7 @@ export function createUsageDashboard(mount, adapter) {
             <input class="search-input" id="usage-search" type="search" value="${esc(state.search)}" placeholder="${esc(tr.searchPlaceholder)}" />
           </div>
         </div>
+        ${modelBarHtml}
         <div class="card table-card">
           <div class="table-scroll">
             <table class="req-table">
@@ -2016,18 +2034,27 @@ export function createUsageDashboard(mount, adapter) {
 
     const activeSearchFocused = document.activeElement && document.activeElement.id === "usage-search";
     const searchSelStart = activeSearchFocused ? document.activeElement.selectionStart : null;
+    const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
+
+    const pageBodyHtml = state.activeTab === "requests"
+      ? renderRequestsSection(data)
+      : `${renderOverviewBento(data)}${renderAnalyticsCard(data)}`;
 
     mount.innerHTML = `
       <div class="shell">
         <header class="topbar">
-          <div class="brand">
-            <div class="brand-icon" style="color:var(--accent)">${ICONS.brand}</div>
-            <div class="brand-meta">
-              <div class="brand-title-row">
-                <h1 class="brand-title">${esc(tr.title)}</h1>
-                <span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>
-              </div>
-              <div class="brand-sub">${esc(tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs))}</div>
+          <div class="topbar-left">
+            <nav class="page-tabs" role="tablist">
+              <button class="page-tab${state.activeTab === "overview" ? " active" : ""}" data-tab="overview" role="tab" aria-selected="${state.activeTab === "overview"}">
+                ${ICONS.overview}<span>${esc(tr.tabOverview)}</span>
+              </button>
+              <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" data-tab="requests" role="tab" aria-selected="${state.activeTab === "requests"}">
+                ${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count">${esc(String(reqTotalCount))}</span>
+              </button>
+            </nav>
+            <div class="brand-inline">
+              <span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>
+              <span class="brand-sub">${esc(tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs))}</span>
             </div>
           </div>
           <div class="topbar-controls">
@@ -2040,9 +2067,7 @@ export function createUsageDashboard(mount, adapter) {
         </header>
         ${errorHtml}
         ${renderCustomRangeBar(data)}
-        ${renderOverviewBento(data)}
-        ${renderAnalyticsCard(data)}
-        ${renderRequestsSection(data)}
+        ${pageBodyHtml}
         <footer class="foot">
           <span>${esc(tr.footerNote(data.files ?? 0))}</span>
           ${dedupHtml}
@@ -2057,39 +2082,43 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    renderChartCanvas();
+    if (state.activeTab === "overview") {
+      renderChartCanvas();
+    }
     bindEvents();
 
-    // Observe chart container resize for crisp responsive Canvas scaling
+    // Observe chart container resize only on Overview page
     if (resizeObserver) resizeObserver.disconnect();
-    const stage = mount.querySelector("#usage-chart-stage");
-    if (stage && typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => {
-        clearTimeout(chartRenderTimer);
-        chartRenderTimer = setTimeout(renderChartCanvas, 32);
-      });
-      resizeObserver.observe(stage);
+    if (state.activeTab === "overview") {
+      const stage = mount.querySelector("#usage-chart-stage");
+      if (stage && typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => {
+          clearTimeout(chartRenderTimer);
+          chartRenderTimer = setTimeout(renderChartCanvas, 32);
+        });
+        resizeObserver.observe(stage);
+      }
     }
   }
 
   function selectDayFilter(day) {
     if (!day) return;
-    const nextDay = state.selectedDay === day ? null : day;
-    state.selectedDay = nextDay;
-    state.visibleLimit = 50;
-    if (nextDay && state.data) {
-      const hasDay = (state.data.requests || []).some((r) => r.day === nextDay);
-      if (!hasDay) {
-        state.period = "custom";
-        state.customStart = nextDay;
-        state.customEnd = nextDay;
-        state.rangeOpen = false;
-        state.fetchLimit = Math.max(state.fetchLimit, 500);
-        refresh();
-        return;
-      }
+    if (state.period === "custom" && state.customStart === day && state.customEnd === day) {
+      state.period = "7d";
+      state.customStart = "";
+      state.customEnd = "";
+      state.selectedDay = null;
+      state.rangeOpen = false;
+      refresh();
+      return;
     }
-    render();
+    state.period = "custom";
+    state.customStart = day;
+    state.customEnd = day;
+    state.selectedDay = day;
+    state.rangeOpen = false;
+    state.visibleLimit = 50;
+    refresh();
   }
 
   function applyCustomRange() {
@@ -2155,7 +2184,7 @@ export function createUsageDashboard(mount, adapter) {
         const key = btn.getAttribute("data-series");
         state.selectedSeries = state.selectedSeries === key ? null : key;
         state.visibleLimit = 50;
-        render();
+        updateAnalyticsOnly();
       });
     });
   }
@@ -2240,6 +2269,17 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function bindEvents() {
+    mount.querySelectorAll("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-tab");
+        if (next && next !== state.activeTab) {
+          state.activeTab = next;
+          render();
+          window.scrollTo(0, 0);
+        }
+      });
+    });
+
     mount.querySelectorAll("[data-period]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = btn.getAttribute("data-period");
@@ -2294,6 +2334,15 @@ export function createUsageDashboard(mount, adapter) {
 
     bindAnalyticsEvents();
     bindHeatmapEvents();
+
+    mount.querySelectorAll("[data-req-model]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.getAttribute("data-req-model") || null;
+        state.selectedSeries = m;
+        state.visibleLimit = 50;
+        render();
+      });
+    });
 
     mount.querySelectorAll("[data-clear]").forEach((btn) => {
       btn.addEventListener("click", () => {
