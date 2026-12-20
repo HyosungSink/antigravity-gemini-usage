@@ -2001,6 +2001,7 @@ export function createUsageDashboard(mount, adapter) {
             const inputAll = (r.input || 0) + (r.cache_read || 0) + (r.cache_write || 0);
             const den = (r.input || 0) + (r.cache_read || 0);
             const hit = den ? (r.cache_read || 0) / den : 0;
+            const hitClass = !den ? "muted-cell" : hit >= 0.9 ? "lat-fast" : hit >= 0.5 ? "lat-med" : "lat-slow";
             const color = hashColor(r.model);
             const ttftMs = r.ttft_ms || 0;
             const ttftClass = !ttftMs ? "muted-cell" : ttftMs < 6000 ? "lat-fast" : ttftMs < 15000 ? "lat-med" : "lat-slow";
@@ -2038,7 +2039,7 @@ export function createUsageDashboard(mount, adapter) {
                 <td class="left"><span class="model-cell"><span class="model-dot" style="background:${color}"></span><span>${esc(r.model)}</span>${effortBadge}</span></td>
                 <td class="num">${esc(compact(inputAll))}</td>
                 <td class="num">${esc(compact(r.output || 0))}</td>
-                <td class="num">${esc(pct(hit))}</td>
+                <td class="num ${hitClass}">${esc(pct(hit))}</td>
                 ${costCell}
                 <td class="num ${ttftClass}">${esc(fmtSec(ttftMs, state.lang))}</td>
                 <td class="num ${latClass}">${esc(fmtSec(durMs, state.lang))}</td>
