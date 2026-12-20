@@ -74,7 +74,7 @@ async function boot() {
     },
     saveSettings: async (patch) => {
       const res = await app.callServerTool({
-        name: "save_gemini_usage_settings",
+        name: "save_settings",
         arguments: patch,
       });
       if (res && res.isError) {

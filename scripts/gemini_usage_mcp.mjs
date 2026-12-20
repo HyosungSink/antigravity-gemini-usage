@@ -335,7 +335,7 @@ const appDataTool = {
 };
 
 const appSettingsTool = {
-  name: "save_gemini_usage_settings",
+  name: "save_settings",
   description: "App-only tool to persist UI display preferences locally for the interactive dashboard.",
   inputSchema: {
     type: "object",

@@ -860,20 +860,25 @@ class UsageTests(unittest.TestCase):
 
                         tools = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                         tool_names = {t["name"] for t in tools["result"]["tools"]}
-                        self.assertIn("save_gemini_usage_settings", tool_names)
+                        self.assertIn("save_settings", tool_names)
+                        # Antigravity prefixes plugin MCP tools as mcp_<plugin>_<server>_<tool> (<= 64 chars)
+                        for tname in tool_names:
+                            full = f"mcp_antigravity-gemini-usage_gemini-usage_{tname}"
+                            self.assertLessEqual(len(full), 64, f"tool name too long: {full}")
 
                         saved_res = mcp_rpc({
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "tools/call",
                             "params": {
-                                "name": "save_gemini_usage_settings",
-                                "arguments": {"model_display": "element", "default_period": "all", "semantic_colors": False},
+                                "name": "save_settings",
+                                "arguments": {"model_display": "element", "default_period": "all", "rows_per_page": 10, "semantic_colors": False},
                             },
                         })
                         sc = saved_res["result"]["structuredContent"]
                         self.assertEqual(sc["model_display"], "element")
                         self.assertEqual(sc["default_period"], "all")
+                        self.assertEqual(sc["rows_per_page"], 10)
                         self.assertFalse(sc["semantic_colors"])
 
                         show_res = mcp_rpc({

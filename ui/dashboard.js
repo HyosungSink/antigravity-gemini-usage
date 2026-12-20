@@ -790,6 +790,7 @@ export function createUsageDashboard(mount, adapter) {
     settings: initialSettings,
     settingsHydrated: false,
     settingsSaveState: "", // "" | "saving" | "saved" | "error"
+    settingsSaveError: "",
     period: adapter.initialPeriod || "default",
     prevPeriod: null,
     prevCustomStart: "",
@@ -867,6 +868,7 @@ export function createUsageDashboard(mount, adapter) {
       state.data.settings = { ...state.settings };
     }
     state.settingsSaveState = adapter.saveSettings ? "saving" : "saved";
+    state.settingsSaveError = "";
     clearTimeout(savedBadgeTimer);
     render();
 
@@ -896,9 +898,10 @@ export function createUsageDashboard(mount, adapter) {
           if (state.activeTab === "settings") render();
         }
       }, 2200);
-    } catch {
+    } catch (err) {
       if (seq !== saveSeq) return;
       state.settingsSaveState = "error";
+      state.settingsSaveError = err?.message || String(err);
       render();
     }
   }
@@ -2666,7 +2669,7 @@ export function createUsageDashboard(mount, adapter) {
     } else if (state.settingsSaveState === "saved") {
       saveBadgeHtml = `<span class="saved-badge saved">${ICONS.check}<span>${esc(st.saved)}</span></span>`;
     } else if (state.settingsSaveState === "error") {
-      saveBadgeHtml = `<span class="saved-badge error">${esc(st.saveError)}</span>`;
+      saveBadgeHtml = `<span class="saved-badge error" title="${esc(state.settingsSaveError)}">${esc(st.saveError)}</span>`;
     }
 
     const previewSamples = [
