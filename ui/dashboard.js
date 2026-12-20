@@ -70,10 +70,13 @@ const I18N = {
     chartArea: "折线图",
     modeCumulative: "累计",
     modePerCall: "单次",
+    scaleActive: "压缩空闲",
+    scaleLinear: "真实时间",
     badgeCumulative: (n) => `${n} 个请求点 · 累加累计`,
     badgePerCall: (n) => `${n} 个请求点 · 逐次用量`,
     badgeInstant: (n) => `${n} 个计时点 · 逐请求瞬时`,
-    badgeReqBar: (n) => `${n} 次请求 · 时段密度`,
+    badgeReqBar: (n) => `${n} 次请求 · 活跃密度`,
+    idleFolded: (n) => `已折叠 ${n} 段空闲`,
     avgRef: (v) => `均值 ${v}`,
     tipCumulative: "累计",
     tipThisCall: "本次请求",
@@ -173,10 +176,13 @@ const I18N = {
     chartArea: "Line chart",
     modeCumulative: "Cumulative",
     modePerCall: "Per call",
+    scaleActive: "Active time",
+    scaleLinear: "Wall clock",
     badgeCumulative: (n) => `${n} points · Cumulative`,
     badgePerCall: (n) => `${n} points · Per request`,
     badgeInstant: (n) => `${n} timed · Instantaneous`,
     badgeReqBar: (n) => `${n} reqs · Density`,
+    idleFolded: (n) => `${n} idle gaps folded`,
     avgRef: (v) => `Avg ${v}`,
     tipCumulative: "Cumulative",
     tipThisCall: "This request",
@@ -353,21 +359,15 @@ function decodeSeries(raw) {
   return { models: raw.models || [], n, ts, m, tok, cost, sp, tf };
 }
 
-/** Pixel-exact min-max decimation: preserves 100% of visual peaks/valleys while capping vertices to ~2x pixel width. */
-function decimatePixelColumns(xs, ys, xFor, maxCols) {
-  const n = xs.length;
+/** Pixel-exact min-max decimation on precomputed pixel X coords: preserves 100% of peaks/valleys. */
+function decimatePixelColumns(pxArr, ys, maxCols) {
+  const n = pxArr.length;
   if (n <= maxCols * 2) {
-    const outX = new Float64Array(n);
-    const outY = new Float64Array(n);
-    for (let i = 0; i < n; i++) {
-      outX[i] = xFor(xs[i]);
-      outY[i] = ys[i];
-    }
-    return { px: outX, val: outY, len: n };
+    return { px: pxArr, val: ys, len: n, decimated: false };
   }
   const outX = [];
   const outY = [];
-  let bucketCol = Math.floor(xFor(xs[0]));
+  let bucketCol = Math.floor(pxArr[0]);
   let firstIdx = 0;
   let minIdx = 0;
   let maxIdx = 0;
@@ -381,13 +381,13 @@ function decimatePixelColumns(xs, ys, xFor, maxCols) {
     chosen.sort((a, b) => a - b);
     for (let k = 0; k < chosen.length; k++) {
       const idx = chosen[k];
-      outX.push(xFor(xs[idx]));
+      outX.push(pxArr[idx]);
       outY.push(ys[idx]);
     }
   };
 
   for (let i = 1; i < n; i++) {
-    const col = Math.floor(xFor(xs[i]));
+    const col = Math.floor(pxArr[i]);
     if (col === bucketCol) {
       if (ys[i] < ys[minIdx]) minIdx = i;
       if (ys[i] > ys[maxIdx]) maxIdx = i;
@@ -399,7 +399,7 @@ function decimatePixelColumns(xs, ys, xFor, maxCols) {
     }
   }
   flush();
-  return { px: Float64Array.from(outX), val: Float64Array.from(outY), len: outX.length };
+  return { px: Float64Array.from(outX), val: Float64Array.from(outY), len: outX.length, decimated: true };
 }
 
 /** O(log N) binary search returning index of element in sorted array closest to target. */
@@ -523,6 +523,7 @@ export function createUsageDashboard(mount, adapter) {
     rangeOpen: adapter.initialPeriod === "custom",
     metric: "tokens",
     additiveMode: "cumulative", // "cumulative" | "per_call" (for additive metrics)
+    xScale: "active", // "active" (compressed idle gaps) | "linear" (wall clock)
     chartType: "area",
     heatmapMetric: "tokens",
     selectedSeries: null,
@@ -905,9 +906,13 @@ export function createUsageDashboard(mount, adapter) {
               <button class="seg-btn icon-only${state.chartType === "bar" ? " active" : ""}" data-chart="bar" title="${esc(tr.chartBar)}">${ICONS.bar}</button>
               <button class="seg-btn icon-only${state.chartType === "area" ? " active" : ""}" data-chart="area" title="${esc(tr.chartArea)}">${ICONS.area}</button>
             </div>
+            <div class="seg">
+              <button class="seg-btn${state.xScale === "active" ? " active" : ""}" data-xscale="active">${esc(tr.scaleActive)}</button>
+              <button class="seg-btn${state.xScale === "linear" ? " active" : ""}" data-xscale="linear">${esc(tr.scaleLinear)}</button>
+            </div>
           </div>
           <div class="toolbar-group">
-            <span class="chart-meta-pill"><span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(badgeText)}</span>
+            <span class="chart-meta-pill" id="usage-chart-pill"><span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(badgeText)}</span>
           </div>
         </div>
         <div class="analytics-body">
@@ -930,6 +935,7 @@ export function createUsageDashboard(mount, adapter) {
     const metric = state.metric;
     const isInstant = metric === "speed" || metric === "ttft_ms";
     const isCumulative = !isInstant && state.chartType === "area" && (metric === "requests" || state.additiveMode === "cumulative");
+    const isActiveScale = state.xScale === "active";
     const modelNames = decoded.models;
     const selectedIdx = state.selectedSeries ? modelNames.indexOf(state.selectedSeries) : -1;
 
@@ -942,14 +948,12 @@ export function createUsageDashboard(mount, adapter) {
     }
     const allowedSet = new Set(allowedIndices);
 
-    // Group points per model in a single O(N) pass
+    // Single O(N) pass: collect global visible points (preserving chronological order) & per-model indices
+    const globalTsList = [];
     const bucketsByModel = new Map();
     for (const mi of allowedIndices) {
-      bucketsByModel.set(mi, { xs: [], ys: [], incs: [], toks: [] });
+      bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], toks: [] });
     }
-
-    let minTs = Infinity;
-    let maxTs = -Infinity;
 
     for (let i = 0; i < decoded.n; i++) {
       const mi = decoded.m[i];
@@ -964,65 +968,25 @@ export function createUsageDashboard(mount, adapter) {
       if (isInstant && val <= 0) continue;
 
       const tMs = decoded.ts[i];
-      if (tMs < minTs) minTs = tMs;
-      if (tMs > maxTs) maxTs = tMs;
+      const gIdx = globalTsList.length;
+      globalTsList.push(tMs);
       const b = bucketsByModel.get(mi);
+      b.gIdx.push(gIdx);
       b.xs.push(tMs);
       b.incs.push(val);
       b.toks.push(decoded.tok[i]);
     }
 
-    // Build typed series arrays (cumulative or instantaneous/per-call)
-    const seriesList = [];
-    let totalVisiblePts = 0;
-    for (const mi of allowedIndices) {
-      const b = bucketsByModel.get(mi);
-      const len = b.xs.length;
-      if (!len) continue;
-      totalVisiblePts += len;
-      const xs = Float64Array.from(b.xs);
-      const incs = Float64Array.from(b.incs);
-      const toks = Float64Array.from(b.toks);
-      const ys = new Float64Array(len);
-      if (isCumulative) {
-        let sum = 0;
-        for (let j = 0; j < len; j++) {
-          sum += incs[j];
-          ys[j] = sum;
-        }
-      } else {
-        for (let j = 0; j < len; j++) ys[j] = incs[j];
-      }
-      seriesList.push({
-        key: modelNames[mi] || "unknown",
-        color: hashColor(modelNames[mi] || "unknown"),
-        xs,
-        ys,
-        incs,
-        toks,
-        len,
-      });
-    }
-
-    if (!seriesList.length || !Number.isFinite(minTs)) {
+    const M = globalTsList.length;
+    if (!M) {
       stage.innerHTML = `<div class="chart-empty">${esc(tr.noChartData)}</div>`;
       return;
     }
 
-    // Time domain with clean breathing room
-    let spanMs = maxTs - minTs;
-    let domainStart = minTs;
-    let domainEnd = maxTs;
-    if (spanMs < 1000) {
-      domainStart = minTs - 60000;
-      domainEnd = maxTs + 60000;
-      spanMs = domainEnd - domainStart;
-    } else {
-      const padMs = spanMs * 0.025;
-      domainStart -= padMs;
-      domainEnd += padMs;
-      spanMs = domainEnd - domainStart;
-    }
+    const globalTs = Float64Array.from(globalTsList);
+    const minTs = globalTs[0];
+    const maxTs = globalTs[M - 1];
+    const rawSpanMs = Math.max(0, maxTs - minTs);
 
     const rect = stage.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 640));
@@ -1037,27 +1001,139 @@ export function createUsageDashboard(mount, adapter) {
     const plotH = H - padT - padB;
     const baseY = padT + plotH;
 
-    const xFor = (tMs) => padL + ((tMs - domainStart) / spanMs) * plotW;
+    // Build shared X pixel coordinate array globalPx[0..M-1]
+    const globalPx = new Float64Array(M);
+    const idleThresholdMs = rawSpanMs >= 6 * 3600e3 ? 30 * 60e3 : rawSpanMs >= 60 * 60e3 ? 10 * 60e3 : 3 * 60e3;
+    const breaks = [];
 
-    // Bar-slot aggregation when Bar mode is dense or metric === "requests"
+    let domainStart = minTs;
+    let domainEnd = maxTs;
+    let spanMs = rawSpanMs;
+
+    if (isActiveScale && M >= 2) {
+      const marginPx = 6;
+      const innerW = Math.max(40, plotW - marginPx * 2);
+      let breakCount = 0;
+      let activeWeightSum = 0;
+      for (let g = 1; g < M; g++) {
+        const dt = Math.max(0, globalTs[g] - globalTs[g - 1]);
+        if (dt > idleThresholdMs) {
+          breakCount++;
+        } else {
+          activeWeightSum += 0.72 + 0.28 * Math.sqrt(dt / idleThresholdMs);
+        }
+      }
+      const maxTotalBreakPx = innerW * 0.12;
+      const breakPx = breakCount > 0 ? Math.min(14, Math.max(2.5, maxTotalBreakPx / breakCount)) : 0;
+      const totalBreakPx = breakCount * breakPx;
+      const activePxBudget = Math.max(20, innerW - totalBreakPx);
+      const weightScale = activeWeightSum > 0 ? activePxBudget / activeWeightSum : 0;
+
+      let curX = padL + marginPx;
+      globalPx[0] = curX;
+      for (let g = 1; g < M; g++) {
+        const dt = Math.max(0, globalTs[g] - globalTs[g - 1]);
+        if (dt > idleThresholdMs) {
+          breaks.push({ x0: curX, x1: curX + breakPx, dt, fromTs: globalTs[g - 1], toTs: globalTs[g] });
+          curX += breakPx;
+        } else {
+          curX += (0.72 + 0.28 * Math.sqrt(dt / idleThresholdMs)) * weightScale;
+        }
+        globalPx[g] = curX;
+      }
+    } else if (M === 1) {
+      globalPx[0] = padL + plotW / 2;
+      domainStart = minTs - 60000;
+      domainEnd = maxTs + 60000;
+      spanMs = domainEnd - domainStart;
+    } else {
+      // Linear wall-clock scale
+      if (spanMs < 1000) {
+        domainStart = minTs - 60000;
+        domainEnd = maxTs + 60000;
+        spanMs = domainEnd - domainStart;
+      } else {
+        const padMs = spanMs * 0.025;
+        domainStart -= padMs;
+        domainEnd += padMs;
+        spanMs = domainEnd - domainStart;
+      }
+      for (let g = 0; g < M; g++) {
+        globalPx[g] = padL + ((globalTs[g] - domainStart) / spanMs) * plotW;
+      }
+    }
+
+    // Update meta pill with folded idle gap count when compressed
+    const pillEl = mount.querySelector("#usage-chart-pill");
+    if (pillEl && isActiveScale && breaks.length > 0) {
+      const basePill = pillEl.textContent.split(" · 已折叠")[0].split(" · ")[0];
+      const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
+      let modeLabel;
+      if (isInstant) modeLabel = tr.badgeInstant(M);
+      else if (metric === "requests" && state.chartType === "bar") modeLabel = tr.badgeReqBar(M);
+      else if (state.chartType === "bar" || ((metric === "tokens" || metric === "cost") && state.additiveMode === "per_call")) modeLabel = tr.badgePerCall(M);
+      else modeLabel = tr.badgeCumulative(M);
+      pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)} · ${esc(tr.idleFolded(breaks.length))}`;
+      void basePill;
+    }
+
+    // Build per-model typed series using shared globalPx
+    const seriesList = [];
+    for (const mi of allowedIndices) {
+      const b = bucketsByModel.get(mi);
+      const len = b.xs.length;
+      if (!len) continue;
+      const xs = Float64Array.from(b.xs);
+      const px = new Float64Array(len);
+      const incs = Float64Array.from(b.incs);
+      const toks = Float64Array.from(b.toks);
+      const ys = new Float64Array(len);
+      for (let j = 0; j < len; j++) px[j] = globalPx[b.gIdx[j]];
+      if (isCumulative) {
+        let sum = 0;
+        for (let j = 0; j < len; j++) {
+          sum += incs[j];
+          ys[j] = sum;
+        }
+      } else {
+        for (let j = 0; j < len; j++) ys[j] = incs[j];
+      }
+      seriesList.push({
+        key: modelNames[mi] || "unknown",
+        color: hashColor(modelNames[mi] || "unknown"),
+        xs,
+        px,
+        ys,
+        incs,
+        toks,
+        len,
+      });
+    }
+
+    const totalVisiblePts = M;
+
+    // Bar-slot aggregation when Bar mode is dense or metric === "requests" (bucketed along pixel X!)
     let barSlots = null;
     let rawMax = 0;
 
     if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110)) {
       const slotCount = Math.max(20, Math.min(72, Math.floor(plotW / 10)));
-      const slotMs = spanMs / slotCount;
+      const slotPx = plotW / slotCount;
       const slots = Array.from({ length: slotCount }, (_, si) => ({
-        tCenter: domainStart + (si + 0.5) * slotMs,
-        tStart: domainStart + si * slotMs,
-        tEnd: domainStart + (si + 1) * slotMs,
+        cx: padL + (si + 0.5) * slotPx,
+        tStart: Infinity,
+        tEnd: -Infinity,
         perSeries: seriesList.map(() => ({ sum: 0, cnt: 0 })),
       }));
       seriesList.forEach((s, si) => {
         for (let j = 0; j < s.len; j++) {
-          let idx = Math.floor((s.xs[j] - domainStart) / slotMs);
+          let idx = Math.floor(((s.px[j] - padL) / plotW) * slotCount);
           if (idx < 0) idx = 0;
           if (idx >= slotCount) idx = slotCount - 1;
-          const cell = slots[idx].perSeries[si];
+          const slot = slots[idx];
+          if (s.xs[j] < slot.tStart) slot.tStart = s.xs[j];
+          if (s.xs[j] > slot.tEnd) slot.tEnd = s.xs[j];
+          const cell = slot.perSeries[si];
           cell.sum += s.incs[j];
           cell.cnt += 1;
         }
@@ -1076,7 +1152,7 @@ export function createUsageDashboard(mount, adapter) {
           }
         }
       }
-      barSlots = { slots, slotCount, slotMs };
+      barSlots = { slots, slotCount, slotPx };
     } else {
       for (const s of seriesList) {
         for (let j = 0; j < s.len; j++) {
@@ -1155,7 +1231,35 @@ export function createUsageDashboard(mount, adapter) {
       return String(v);
     };
 
-    // 1. Horizontal gridlines + Y ticks
+    // 1. Subtle Idle-Break Seam Bands (only for compressed active-time axis, top <= 8 largest breaks)
+    if (isActiveScale && breaks.length > 0) {
+      const topBreaks = [...breaks]
+        .sort((a, b) => b.dt - a.dt)
+        .slice(0, 10)
+        .sort((a, b) => a.x0 - b.x0);
+      let lastDrawnX = -100;
+      for (const br of topBreaks) {
+        const midX = (br.x0 + br.x1) / 2;
+        if (midX - lastDrawnX < 28) continue;
+        lastDrawnX = midX;
+        const seamW = Math.max(4, br.x1 - br.x0);
+        ctx.save();
+        ctx.fillStyle = "rgba(128, 138, 160, 0.065)";
+        ctx.fillRect(midX - seamW / 2, padT, seamW, plotH);
+        // Subtle break notch on baseline
+        ctx.strokeStyle = hexToRgba(cMuted, 0.45);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(midX - 2.5, baseY + 3);
+        ctx.lineTo(midX - 0.5, baseY - 3);
+        ctx.moveTo(midX + 0.5, baseY + 3);
+        ctx.lineTo(midX + 2.5, baseY - 3);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 2. Horizontal gridlines + Y ticks
     const yTicks = 4;
     ctx.font = `11px ${cFont}`;
     ctx.textAlign = "right";
@@ -1176,19 +1280,60 @@ export function createUsageDashboard(mount, adapter) {
       ctx.fillText(fmtTickY(val), padL - 8, y);
     }
 
-    // 2. Continuous X-axis time ticks
-    const xTickCount = Math.max(4, Math.min(7, Math.floor(plotW / 105)));
+    // 3. Smart X-Axis Ticks (deduplicated real timestamps at active positions!)
+    const xTickCount = Math.max(4, Math.min(7, Math.floor(plotW / 115)));
     ctx.textBaseline = "top";
     ctx.fillStyle = cMuted;
-    for (let i = 0; i <= xTickCount; i++) {
-      const ratio = i / xTickCount;
-      const tMs = domainStart + ratio * spanMs;
-      const x = padL + ratio * plotW;
-      ctx.textAlign = i === 0 ? "left" : i === xTickCount ? "right" : "center";
-      ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 9);
+    if (isActiveScale && M >= 2) {
+      const tickItems = [];
+      for (let i = 0; i <= xTickCount; i++) {
+        const targetX = padL + 6 + (i / xTickCount) * (plotW - 12);
+        const gIdx = nearestSortedIndex(globalPx, targetX);
+        tickItems.push({ i, x: globalPx[gIdx], ts: globalTs[gIdx] });
+      }
+      // Check if ticks share dates so we include HH:mm whenever multiple ticks fall on the same date
+      const dayKeys = tickItems.map((it) => {
+        const d = new Date(it.ts);
+        return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      });
+      const uniqueDays = new Set(dayKeys);
+      const sameSingleDay = uniqueDays.size === 1;
+      const hasRepeatedDay = uniqueDays.size < tickItems.length;
+
+      const fmtCompressedTick = (ms) => {
+        const d = new Date(ms);
+        const mo = String(d.getMonth() + 1).padStart(2, "0");
+        const da = String(d.getDate()).padStart(2, "0");
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        const ss = String(d.getSeconds()).padStart(2, "0");
+        if (sameSingleDay) return rawSpanMs <= 12 * 60e3 ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
+        if (hasRepeatedDay || rawSpanMs <= 4 * 86400e3) return `${mo}/${da} ${hh}:${mm}`;
+        return `${mo}/${da}`;
+      };
+
+      let prevLabel = "";
+      let prevLabelX = -100;
+      for (const it of tickItems) {
+        const lbl = fmtCompressedTick(it.ts);
+        if (lbl === prevLabel || (it.i > 0 && it.x - prevLabelX < 58)) continue;
+        ctx.textAlign = it.i === 0 ? "left" : it.i === xTickCount ? "right" : "center";
+        const drawX = it.i === 0 ? padL : it.i === xTickCount ? W - padR : it.x;
+        ctx.fillText(lbl, drawX, baseY + 9);
+        prevLabel = lbl;
+        prevLabelX = drawX;
+      }
+    } else {
+      for (let i = 0; i <= xTickCount; i++) {
+        const ratio = i / xTickCount;
+        const tMs = domainStart + ratio * spanMs;
+        const x = padL + ratio * plotW;
+        ctx.textAlign = i === 0 ? "left" : i === xTickCount ? "right" : "center";
+        ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 9);
+      }
     }
 
-    // 3. Series Geometry
+    // 4. Series Geometry
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL - 2, padT - 4, plotW + 4, plotH + 6);
@@ -1196,16 +1341,15 @@ export function createUsageDashboard(mount, adapter) {
 
     if (state.chartType === "area") {
       const drawOrder = [...seriesList].reverse();
-      const gapThresholdMs = spanMs * 0.22;
+      const gapBreakMs = isActiveScale ? idleThresholdMs : spanMs * 0.22;
 
       for (const s of drawOrder) {
-        const dec = decimatePixelColumns(s.xs, s.ys, xFor, Math.max(300, Math.round(plotW)));
+        const dec = decimatePixelColumns(s.px, s.ys, Math.max(300, Math.round(plotW)));
         const px = dec.px;
         const py = new Float64Array(dec.len);
         for (let j = 0; j < dec.len; j++) py[j] = yFor(dec.val[j]);
 
         if (isCumulative) {
-          // Soft vertical gradient fill + smooth monotone cumulative curve
           if (dec.len >= 2) {
             const grad = ctx.createLinearGradient(0, padT, 0, baseY);
             grad.addColorStop(0, hexToRgba(s.color, 0.22));
@@ -1225,14 +1369,16 @@ export function createUsageDashboard(mount, adapter) {
             ctx.lineJoin = "round";
             ctx.lineCap = "round";
             ctx.stroke();
+          } else if (dec.len === 1) {
+            ctx.beginPath();
+            ctx.arc(px[0], py[0], 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = s.color;
+            ctx.fill();
           }
-          // Subtle individual request markers when point density is low
           if (s.len <= 90) {
             for (let j = 0; j < s.len; j++) {
-              const cx = xFor(s.xs[j]);
-              const cy = yFor(s.ys[j]);
               ctx.beginPath();
-              ctx.arc(cx, cy, s.len <= 25 ? 3 : 2.1, 0, Math.PI * 2);
+              ctx.arc(s.px[j], yFor(s.ys[j]), s.len <= 25 ? 3 : 2.1, 0, Math.PI * 2);
               ctx.fillStyle = s.color;
               ctx.fill();
             }
@@ -1240,58 +1386,63 @@ export function createUsageDashboard(mount, adapter) {
         } else {
           // Instantaneous (Speed / TTFT) or Per-call Token/Cost: NEVER drop to 0!
           if (s.len === 1) {
-            const cx = xFor(s.xs[0]);
-            const cy = yFor(s.ys[0]);
             ctx.beginPath();
-            ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+            ctx.arc(s.px[0], yFor(s.ys[0]), 4, 0, Math.PI * 2);
             ctx.fillStyle = s.color;
             ctx.fill();
             ctx.strokeStyle = cSurface;
             ctx.lineWidth = 1.5;
             ctx.stroke();
           } else {
-            // If undecimated, visually distinguish huge idle gaps with a light dashed bridge
-            if (dec.len === s.len) {
+            if (!dec.decimated) {
               ctx.lineWidth = 1.8;
               ctx.lineJoin = "round";
               ctx.lineCap = "round";
               let segStart = 0;
               const drawSeg = (from, to) => {
-                if (to <= from) return;
+                if (to < from) return;
+                if (to === from) {
+                  // Single isolated point in a session: draw a clear dot
+                  ctx.beginPath();
+                  ctx.arc(px[from], py[from], 3.4, 0, Math.PI * 2);
+                  ctx.fillStyle = s.color;
+                  ctx.fill();
+                  return;
+                }
                 const subLen = to - from + 1;
                 const subX = px.subarray(from, to + 1);
                 const subY = py.subarray(from, to + 1);
-                if (subLen >= 2) {
-                  const grad = ctx.createLinearGradient(0, padT, 0, baseY);
-                  grad.addColorStop(0, hexToRgba(s.color, 0.14));
-                  grad.addColorStop(1, hexToRgba(s.color, 0.0));
-                  ctx.beginPath();
-                  traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
-                  ctx.lineTo(subX[subLen - 1], baseY);
-                  ctx.lineTo(subX[0], baseY);
-                  ctx.closePath();
-                  ctx.fillStyle = grad;
-                  ctx.fill();
+                const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+                grad.addColorStop(0, hexToRgba(s.color, 0.14));
+                grad.addColorStop(1, hexToRgba(s.color, 0.0));
+                ctx.beginPath();
+                traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
+                ctx.lineTo(subX[subLen - 1], baseY);
+                ctx.lineTo(subX[0], baseY);
+                ctx.closePath();
+                ctx.fillStyle = grad;
+                ctx.fill();
 
-                  ctx.beginPath();
-                  traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
-                  ctx.strokeStyle = s.color;
-                  ctx.stroke();
-                }
+                ctx.beginPath();
+                traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
+                ctx.strokeStyle = s.color;
+                ctx.stroke();
               };
               for (let j = 1; j < s.len; j++) {
-                if (s.xs[j] - s.xs[j - 1] > gapThresholdMs) {
+                if (s.xs[j] - s.xs[j - 1] > gapBreakMs) {
                   drawSeg(segStart, j - 1);
-                  // Soft dashed idle bridge
-                  ctx.save();
-                  ctx.beginPath();
-                  ctx.setLineDash([3, 4]);
-                  ctx.strokeStyle = hexToRgba(s.color, 0.32);
-                  ctx.lineWidth = 1.2;
-                  ctx.moveTo(px[j - 1], py[j - 1]);
-                  ctx.lineTo(px[j], py[j]);
-                  ctx.stroke();
-                  ctx.restore();
+                  if (!isActiveScale) {
+                    // In linear wall-clock mode, draw a faint dashed bridge across the idle span
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.setLineDash([3, 4]);
+                    ctx.strokeStyle = hexToRgba(s.color, 0.3);
+                    ctx.lineWidth = 1.2;
+                    ctx.moveTo(px[j - 1], py[j - 1]);
+                    ctx.lineTo(px[j], py[j]);
+                    ctx.stroke();
+                    ctx.restore();
+                  }
                   segStart = j;
                 }
               }
@@ -1307,7 +1458,6 @@ export function createUsageDashboard(mount, adapter) {
               ctx.stroke();
             }
 
-            // Highlight clipped outlier peaks cleanly along the top edge when P98.5 scaling is active
             if (yClipped) {
               ctx.fillStyle = s.color;
               for (let j = 0; j < dec.len; j++) {
@@ -1324,9 +1474,8 @@ export function createUsageDashboard(mount, adapter) {
               }
             }
 
-            // Crisp per-request dots when readable
-            if (s.len <= 180) {
-              const r = s.len <= 45 ? 3.1 : s.len <= 100 ? 2.4 : 1.8;
+            if (s.len <= 200) {
+              const r = s.len <= 45 ? 3.1 : s.len <= 110 ? 2.4 : 1.8;
               ctx.fillStyle = s.color;
               ctx.strokeStyle = cSurface;
               ctx.lineWidth = r >= 2.4 ? 1.2 : 0;
@@ -1341,13 +1490,11 @@ export function createUsageDashboard(mount, adapter) {
         }
       }
     } else if (barSlots) {
-      // Slot-aggregated vertical bars (for dense datasets or request density)
-      const { slots, slotCount } = barSlots;
-      const slotPx = plotW / slotCount;
+      const { slots, slotCount, slotPx } = barSlots;
       const barW = Math.max(2.5, Math.min(18, slotPx * 0.72));
       for (let i = 0; i < slotCount; i++) {
         const slot = slots[i];
-        const cx = xFor(slot.tCenter);
+        const cx = slot.cx;
         if (!isInstant) {
           let stack = 0;
           for (let si = seriesList.length - 1; si >= 0; si--) {
@@ -1379,12 +1526,11 @@ export function createUsageDashboard(mount, adapter) {
         }
       }
     } else {
-      // Exact per-request vertical bars (<= 110 points)
-      const barW = Math.max(3, Math.min(9, (plotW / Math.max(12, totalVisiblePts)) * 0.6));
+      const barW = Math.max(3, Math.min(10, (plotW / Math.max(12, totalVisiblePts)) * 0.65));
       for (const s of [...seriesList].reverse()) {
         ctx.fillStyle = hexToRgba(s.color, 0.86);
         for (let j = 0; j < s.len; j++) {
-          const x = xFor(s.xs[j]) - barW / 2;
+          const x = s.px[j] - barW / 2;
           const yTop = yFor(s.ys[j]);
           const h = Math.max(2, baseY - yTop);
           ctx.fillRect(x, yTop, barW, h);
@@ -1392,7 +1538,7 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // 4. Average Reference Line for instantaneous metrics (Speed / TTFT)
+    // 5. Average Reference Line for instantaneous metrics (Speed / TTFT)
     if (isInstant && refAvg > 0) {
       const refY = Math.round(yFor(refAvg)) + 0.5;
       ctx.save();
@@ -1419,7 +1565,7 @@ export function createUsageDashboard(mount, adapter) {
 
     ctx.restore();
 
-    // 5. Ultra-fast O(log N) Overlay Hover Layer (0.05ms per move, zero base redraw!)
+    // 6. Ultra-fast O(log N) Overlay Hover Layer (searches s.px directly — identical on both scales!)
     const octx = overlayCanvas.getContext("2d");
     octx.setTransform(dpr, 0, 0, dpr, 0, 0);
     octx.clearRect(0, 0, W, H);
@@ -1437,12 +1583,12 @@ export function createUsageDashboard(mount, adapter) {
       octx.clearRect(0, 0, W, H);
 
       if (barSlots) {
-        const { slots, slotCount, slotMs } = barSlots;
+        const { slots, slotCount } = barSlots;
         let idx = Math.floor(((mx - padL) / plotW) * slotCount);
         if (idx < 0) idx = 0;
         if (idx >= slotCount) idx = slotCount - 1;
         const slot = slots[idx];
-        const cx = xFor(slot.tCenter);
+        const cx = slot.cx;
         octx.save();
         octx.beginPath();
         octx.setLineDash([3, 3]);
@@ -1455,16 +1601,20 @@ export function createUsageDashboard(mount, adapter) {
 
         const rows = [];
         let sum = 0;
+        let totalCnt = 0;
         seriesList.forEach((s, si) => {
           const cell = slot.perSeries[si];
           if (!cell.cnt) return;
           const val = isInstant ? cell.sum / cell.cnt : cell.sum;
           sum += val;
+          totalCnt += cell.cnt;
           rows.push({ key: s.key, color: s.color, val, cnt: cell.cnt });
         });
         rows.sort((a, b) => b.val - a.val);
-        const title = `${formatAxisTime(slot.tStart, spanMs)} – ${formatAxisTime(slot.tEnd, spanMs)}`;
-        const totalTag = !isInstant && rows.length > 1 ? `<span class="tip-val">${esc(formatMetricVal(metric, sum, state.lang))}</span>` : "";
+        const title = Number.isFinite(slot.tStart)
+          ? (slot.tStart === slot.tEnd ? formatFullTipTime(slot.tStart) : `${formatAxisTime(slot.tStart, rawSpanMs)} – ${formatAxisTime(slot.tEnd, rawSpanMs)}`)
+          : "—";
+        const totalTag = !isInstant && rows.length > 1 ? `<span class="tip-val">${esc(formatMetricVal(metric, sum, state.lang))}</span>` : (totalCnt ? `<span class="tip-val">${totalCnt} ${esc(tr.tipCalls)}</span>` : "");
         const rowsHtml = rows.length
           ? rows
               .map((r) => `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(formatMetricVal(metric, r.val, state.lang))}</span></div>`)
@@ -1474,18 +1624,16 @@ export function createUsageDashboard(mount, adapter) {
         return;
       }
 
-      // Per-request O(log N) binary search across visible series
-      const targetTs = domainStart + ((mx - padL) / plotW) * spanMs;
+      // Per-request O(log N) binary search directly on pixel X coordinates s.px
       let best = null;
       let bestScore = Infinity;
 
       for (const s of seriesList) {
-        const idx = nearestSortedIndex(s.xs, targetTs);
-        const px = xFor(s.xs[idx]);
+        const idx = nearestSortedIndex(s.px, mx);
+        const px = s.px[idx];
         const py = yFor(s.ys[idx]);
         const dxPx = Math.abs(px - mx);
         const dyPx = Math.abs(py - my);
-        // Strongly prioritize horizontal proximity, use vertical proximity as tie-breaker
         const score = dxPx * 2.2 + dyPx * 0.45;
         if (score < bestScore) {
           bestScore = score;
@@ -1500,7 +1648,6 @@ export function createUsageDashboard(mount, adapter) {
 
       const { s, idx, px, py } = best;
 
-      // Crosshair + glowing dot on overlay canvas
       octx.save();
       octx.beginPath();
       octx.setLineDash([3, 3]);
@@ -2058,6 +2205,16 @@ export function createUsageDashboard(mount, adapter) {
         const next = btn.getAttribute("data-chart");
         if (next && next !== state.chartType) {
           state.chartType = next;
+          updateAnalyticsOnly();
+        }
+      });
+    });
+
+    card.querySelectorAll("[data-xscale]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-xscale");
+        if (next && next !== state.xScale) {
+          state.xScale = next;
           updateAnalyticsOnly();
         }
       });
