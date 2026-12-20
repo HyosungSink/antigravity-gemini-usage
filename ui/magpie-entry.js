@@ -36,4 +36,9 @@ const dashboard = createUsageDashboard(mount, {
   },
 });
 
-void dashboard.refresh({ keepScroll: false });
+if (window.__BOOT_DATA__ && window.__BOOT_DATA__.totals) {
+  dashboard.setData(window.__BOOT_DATA__, window.__BOOT_MS__ || 1);
+  delete window.__BOOT_DATA__;
+} else {
+  void dashboard.refresh({ keepScroll: false });
+}

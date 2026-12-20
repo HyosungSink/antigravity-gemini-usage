@@ -11,7 +11,7 @@ Antigravity 版本会出现在 Antigravity App 的 Plugins 侧栏，提供一个
 - `~/.gemini/antigravity-cli/brain`
 - `~/.gemini/antigravity-acp/brain`
 
-插件不登录 Google，不访问网络，不读取 OAuth、API Key 或其他凭据，也不写入 Antigravity 数据。统计内容包括请求数、输入/输出 Token、缓存命中率、加权输出速度、首字耗时、按模型拆分、近 8 周每日用量热力图、请求明细与本地费用估算。
+插件不登录 Google，不访问网络，不读取 OAuth、API Key 或其他凭据，也不写入 Antigravity 数据。统计内容包括请求数、输入/输出 Token、缓存命中率、加权输出速度、首字耗时、按模型拆分、近 12 周每日用量热力图、请求明细与本地费用估算。
 
 ## 性能与缓存
 

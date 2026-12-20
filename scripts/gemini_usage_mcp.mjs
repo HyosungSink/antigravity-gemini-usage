@@ -368,3 +368,7 @@ input.on("close", () => { stopWorker(); });
 process.on("SIGTERM", () => { stopWorker(); process.exit(0); });
 process.on("SIGINT", () => { stopWorker(); process.exit(0); });
 process.on("exit", () => { stopWorker(); });
+
+// Eagerly preload HTML and warm Python worker right at process start (parallel with MCP handshake)
+loadAppHtml();
+setImmediate(() => { void queryUsage({ period: "7d", source: "all", limit: 250 }).catch(() => {}); });

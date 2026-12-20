@@ -426,7 +426,7 @@ button {
 /* Unified Hero Overview Bento (2x2 KPI Grid + Embedded 8-Week Heatmap) */
 .overview-bento {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(268px, 326px);
+  grid-template-columns: minmax(0, 1fr) minmax(298px, 358px);
   overflow: hidden;
   margin-bottom: 14px;
 }

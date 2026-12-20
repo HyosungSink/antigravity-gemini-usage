@@ -114,7 +114,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(agg["series"]["count"], 2)
         self.assertIn("gemini-4-neon", agg["series"]["models"])
         self.assertIn(-1, agg["series"]["cost"])
-        self.assertEqual(agg["heatmap"]["weeks"], 8)
+        self.assertEqual(agg["heatmap"]["weeks"], 12)
         self.assertIn(day, agg["heatmap"]["days"])
 
     def test_custom_date_range_and_per_request_columnar_series(self):
@@ -251,7 +251,7 @@ class UsageTests(unittest.TestCase):
                     })
                     self.assertIn("structuredContent", call["result"])
                     self.assertIn("totals", call["result"]["structuredContent"])
-                    self.assertEqual(call["result"]["structuredContent"]["heatmap"]["weeks"], 8)
+                    self.assertEqual(call["result"]["structuredContent"]["heatmap"]["weeks"], 12)
                     self.assertIn("series", call["result"]["structuredContent"])
 
                     custom_call = rpc({

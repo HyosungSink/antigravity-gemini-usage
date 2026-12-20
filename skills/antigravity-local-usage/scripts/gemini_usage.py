@@ -20,6 +20,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import quote
@@ -34,7 +35,7 @@ PRICES: dict[str, dict[str, float]] = {
 EFFORT_SUFFIX = re.compile(r"-(?:tiered-)?(minimal|extra-low|low|medium|high|extra-high|xhigh)$", re.I)
 DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 
@@ -653,14 +654,12 @@ def _stat_pair(path: Path | None) -> tuple[int, int]:
 def _file_signature(file: Path, conversation: str, kind: str) -> list[int]:
     j_mtime, j_size = _stat_pair(file)
     if kind != "app":
-        return [j_mtime, j_size, 0, 0, 0, 0, 0, 0]
+        return [j_mtime, j_size, 0, 0, 0, 0]
     db = _conversation_db_path(file, conversation)
     d_mtime, d_size = _stat_pair(db)
     wal = Path(f"{db}-wal") if db is not None else None
     w_mtime, w_size = _stat_pair(wal)
-    shm = Path(f"{db}-shm") if db is not None else None
-    s_mtime, s_size = _stat_pair(shm)
-    return [j_mtime, j_size, d_mtime, d_size, w_mtime, w_size, s_mtime, s_size]
+    return [j_mtime, j_size, d_mtime, d_size, w_mtime, w_size]
 
 
 def _cache_file_path() -> Path | None:
@@ -675,62 +674,81 @@ def _cache_file_path() -> Path | None:
     return base / "antigravity-gemini-usage" / f"records-cache-v{CACHE_VERSION}.json"
 
 
-def _serialize_record(record: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "ts": record["time"].timestamp(),
-        "agent": record["agent"],
-        "kind": record["kind"],
-        "conversation": record["conversation"],
-        "step": record["step"],
-        "model": record["model"],
-        "raw_model": record["raw_model"],
-        "effort": record.get("effort", ""),
-        "input": record["input"],
-        "output": record["output"],
-        "cache_read": record["cache_read"],
-        "cache_write": record["cache_write"],
-        "ttft_ms": record["ttft_ms"],
-        "duration_ms": record["duration_ms"],
-        "speed": record["speed"],
-        "response": record.get("response", ""),
-    }
+def _serialize_records_compact(
+    sig: list[int], agent: str, kind: str, conversation: str, records: list[dict[str, Any]]
+) -> dict[str, Any]:
+    rows = [
+        [
+            round(r["ts"], 3),
+            r["step"],
+            r["model"],
+            r["raw_model"],
+            r["input"],
+            r["output"],
+            r["cache_read"],
+            r["cache_write"],
+            r["ttft_ms"],
+            r["duration_ms"],
+            round(r["speed"], 2) if r["speed"] else 0,
+            r.get("response", ""),
+        ]
+        for r in records
+    ]
+    return {"s": sig, "a": agent, "k": kind, "c": conversation, "r": rows}
 
 
-def _deserialize_record(raw: dict[str, Any], local_tz: Any) -> dict[str, Any]:
-    ts = float(raw["ts"])
-    at = datetime.fromtimestamp(ts, timezone.utc).astimezone(local_tz)
-    model = raw["model"]
-    inp = int(raw["input"])
-    out = int(raw["output"])
-    cache_read = int(raw["cache_read"])
-    cache_write = int(raw["cache_write"])
-    return {
-        "time": at,
-        "ts": ts,
-        "day": at.date().isoformat(),
-        "agent": raw["agent"],
-        "kind": raw["kind"],
-        "conversation": raw["conversation"],
-        "step": raw["step"],
-        "model": model,
-        "raw_model": raw.get("raw_model", ""),
-        "effort": raw.get("effort") or extract_effort(raw.get("raw_model", "")),
-        "input": inp,
-        "output": out,
-        "cache_read": cache_read,
-        "cache_write": cache_write,
-        "cost": record_cost(model, inp, out, cache_read, cache_write),
-        "ttft_ms": int(raw.get("ttft_ms", 0)),
-        "duration_ms": int(raw.get("duration_ms", 0)),
-        "speed": float(raw.get("speed", 0.0)),
-        "response": raw.get("response", ""),
-    }
+def _deserialize_entry_compact(entry: dict[str, Any], local_tz: Any) -> tuple[list[int], list[dict[str, Any]]] | None:
+    sig = entry.get("s")
+    rows = entry.get("r")
+    agent = entry.get("a")
+    kind = entry.get("k")
+    conversation = entry.get("c")
+    if not isinstance(sig, list) or len(sig) != 6 or not isinstance(rows, list) or not isinstance(agent, str):
+        return None
+    records: list[dict[str, Any]] = []
+    append = records.append
+    fromtimestamp = datetime.fromtimestamp
+    for row in rows:
+        ts = float(row[0])
+        at = fromtimestamp(ts, timezone.utc).astimezone(local_tz)
+        model = row[2]
+        raw_model = row[3]
+        inp = int(row[4])
+        out = int(row[5])
+        cache_read = int(row[6])
+        cache_write = int(row[7])
+        append(
+            {
+                "time": at,
+                "ts": ts,
+                "day": at.date().isoformat(),
+                "agent": agent,
+                "kind": kind,
+                "conversation": conversation,
+                "step": row[1],
+                "model": model,
+                "raw_model": raw_model,
+                "effort": extract_effort(raw_model),
+                "input": inp,
+                "output": out,
+                "cache_read": cache_read,
+                "cache_write": cache_write,
+                "cost": record_cost(model, inp, out, cache_read, cache_write),
+                "ttft_ms": int(row[8]),
+                "duration_ms": int(row[9]),
+                "speed": float(row[10]),
+                "response": row[11],
+            }
+        )
+    return sig, records
 
 
 class UsageStore:
-    """In-memory + disk-backed incremental conversation cache."""
+    """In-memory + compact disk-backed incremental conversation cache."""
 
-    def __init__(self) -> None:
+    def __init__(self, async_save: bool = False) -> None:
+        self._async_save = async_save
+        self._save_lock = threading.Lock()
         self._disk_loaded = False
         self._entries: dict[str, tuple[list[int], list[dict[str, Any]]]] = {}
         self._serialized: dict[str, dict[str, Any]] = {}
@@ -763,37 +781,53 @@ class UsageStore:
         for key, entry in files.items():
             if not isinstance(entry, dict):
                 continue
-            sig = entry.get("sig")
-            raw_records = entry.get("records")
-            if not isinstance(sig, list) or len(sig) != 8 or not isinstance(raw_records, list):
-                continue
             try:
-                records = [_deserialize_record(item, local_tz) for item in raw_records]
-            except (KeyError, TypeError, ValueError, OSError):
+                parsed = _deserialize_entry_compact(entry, local_tz)
+            except (IndexError, KeyError, TypeError, ValueError, OSError):
                 continue
-            self._entries[key] = (sig, records)
+            if parsed is None:
+                continue
+            self._entries[key] = parsed
             self._serialized[key] = entry
+
+    def _write_cache_bytes(self, cache_path: Path, data: str) -> None:
+        with self._save_lock:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=str(cache_path.parent))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(data)
+                    os.replace(tmp_name, cache_path)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            except OSError:
+                pass
 
     def _save_disk_cache(self) -> None:
         cache_path = _cache_file_path()
         if cache_path is None:
             return
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps({"version": CACHE_VERSION, "files": self._serialized}, separators=(",", ":"), ensure_ascii=False)
-            fd, tmp_name = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=str(cache_path.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(data)
-                os.replace(tmp_name, cache_path)
-            except Exception:
+        snapshot = {"version": CACHE_VERSION, "files": dict(self._serialized)}
+        if self._async_save:
+            def _bg_write() -> None:
                 try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-        except OSError:
-            pass
+                    data = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
+                except (TypeError, ValueError):
+                    return
+                self._write_cache_bytes(cache_path, data)
+
+            threading.Thread(target=_bg_write, daemon=True).start()
+        else:
+            try:
+                data = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
+            except (TypeError, ValueError):
+                return
+            self._write_cache_bytes(cache_path, data)
 
     def get_side_question_links(self) -> dict[str, set[str]]:
         annotations = Path.home() / ".gemini" / "antigravity" / "annotations"
@@ -864,22 +898,19 @@ class UsageStore:
                     key, sig, fpath, conv, ag, kd = item
                     try:
                         parsed_recs, cacheable = _parse_file_checked(fpath, conv, ag, kd)
-                        return key, sig, parsed_recs, cacheable, False
+                        return key, sig, conv, ag, kd, parsed_recs, cacheable, False
                     except Exception:
-                        return key, sig, [], False, True
+                        return key, sig, conv, ag, kd, [], False, True
 
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for key, sig, parsed, cacheable, failed in pool.map(_parse_job, dirty):
+                    for key, sig, conv, ag, kd, parsed, cacheable, failed in pool.map(_parse_job, dirty):
                         if failed:
                             errors += 1
                             continue
                         records.extend(parsed)
                         if cacheable:
                             self._entries[key] = (sig, parsed)
-                            self._serialized[key] = {
-                                "sig": sig,
-                                "records": [_serialize_record(r) for r in parsed],
-                            }
+                            self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
                             cache_changed = True
             else:
                 for key, sig, fpath, conv, ag, kd in dirty:
@@ -891,10 +922,7 @@ class UsageStore:
                     records.extend(parsed)
                     if cacheable:
                         self._entries[key] = (sig, parsed)
-                        self._serialized[key] = {
-                            "sig": sig,
-                            "records": [_serialize_record(r) for r in parsed],
-                        }
+                        self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
                         cache_changed = True
 
         links = self.get_side_question_links()
@@ -946,7 +974,7 @@ class UsageStore:
         hm_key = (today_iso, source)
         heatmap = self._heatmap_cache.get(hm_key)
         if heatmap is None:
-            heatmap = _build_heatmap_indexed(self._gemini_sorted, self._gemini_ts, now, source, weeks=8)
+            heatmap = _build_heatmap_indexed(self._gemini_sorted, self._gemini_ts, now, source, weeks=12)
             self._heatmap_cache[hm_key] = heatmap
         data = aggregate_indexed(
             self._gemini_sorted,
@@ -985,9 +1013,16 @@ def deduplicate_side_questions(
     """Drop a Side question copy when its main conversation has the call."""
     if not links:
         return records, 0
+    relevant: set[str] = set(links.keys())
+    for children in links.values():
+        relevant.update(children)
     by_conversation: dict[str, list[dict[str, Any]]] = {}
     for record in records:
-        by_conversation.setdefault(record["conversation"], []).append(record)
+        conv = record["conversation"]
+        if conv in relevant:
+            by_conversation.setdefault(conv, []).append(record)
+    if not by_conversation:
+        return records, 0
     removed: set[int] = set()
     for parent, children in links.items():
         main = by_conversation.get(parent, [])
@@ -1193,7 +1228,7 @@ def _build_heatmap_indexed(
     gemini_ts: list[float],
     now: datetime,
     source: str,
-    weeks: int = 8,
+    weeks: int = 12,
 ) -> dict[str, Any]:
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     end_dow = today.weekday()  # Mon=0 .. Sun=6
@@ -1225,7 +1260,7 @@ def _build_heatmap_indexed(
     }
 
 
-def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, weeks: int = 8) -> dict[str, Any]:
+def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, weeks: int = 12) -> dict[str, Any]:
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     end_dow = today.weekday()  # Mon=0 .. Sun=6
     end_sunday = today + timedelta(days=6 - end_dow)
@@ -1429,7 +1464,7 @@ def aggregate(
         "min_day": min(all_gemini_days) if all_gemini_days else today_iso,
         "max_day": max(all_gemini_days) if all_gemini_days else today_iso,
     }
-    heatmap = _build_heatmap(records, now, source, weeks=8)
+    heatmap = _build_heatmap(records, now, source, weeks=12)
     return _finalize_aggregate(
         selected,
         now,
@@ -1547,8 +1582,8 @@ def markdown(data: dict[str, Any], files: int, errors: int, side_duplicates: int
 
 
 def run_worker() -> int:
-    """Long-lived JSONL worker mode for instant (<15ms) queries from Node/Bun."""
-    store = _DEFAULT_STORE
+    """Long-lived JSONL worker mode for instant (<10ms) queries from Node/Bun."""
+    store = UsageStore(async_save=True)
     # Warm in-memory cache immediately on startup if cache exists on disk
     store._load_disk_cache()
     allowed_periods = {"today", "7d", "30d", "all", "custom"}

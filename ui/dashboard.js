@@ -86,7 +86,7 @@ const I18N = {
     tipCallIndex: (i) => `第 ${i} 次请求`,
     tipTokens: "本次 Token",
     tipCalls: "请求数",
-    heatmapTitle: "近 8 周热力图",
+    heatmapTitle: "近 12 周热力图",
     heatmapSub: (days) => `活跃 ${days} 天`,
     heatmapHint: "点击日期查看当日",
     less: "少",
@@ -189,7 +189,7 @@ const I18N = {
     tipCallIndex: (i) => `Request #${i}`,
     tipTokens: "Request tokens",
     tipCalls: "Requests",
-    heatmapTitle: "8-Week Activity",
+    heatmapTitle: "12-Week Activity",
     heatmapSub: (days) => `${days} active days`,
     heatmapHint: "Click day to inspect",
     less: "Less",
@@ -743,7 +743,7 @@ export function createUsageDashboard(mount, adapter) {
 
   function renderEmbeddedHeatmap(data) {
     const tr = t();
-    const hm = data.heatmap || { end_day: new Date().toISOString().slice(0, 10), weeks: 8, days: {} };
+    const hm = data.heatmap || { end_day: new Date().toISOString().slice(0, 10), weeks: 12, days: {} };
     const dayMap = hm.days || {};
     const metric = state.heatmapMetric;
     const mIdx = metric === "requests" ? 0 : metric === "cost" ? 2 : 1;
@@ -752,7 +752,7 @@ export function createUsageDashboard(mount, adapter) {
     const endDate = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date();
     const endDow = (endDate.getDay() + 6) % 7; // Mon=0 .. Sun=6
     const endSunday = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() + (6 - endDow));
-    const weeks = hm.weeks || 8;
+    const weeks = hm.weeks || 12;
     const startMonday = new Date(endSunday.getFullYear(), endSunday.getMonth(), endSunday.getDate() - (weeks * 7 - 1));
 
     const posValues = [];
@@ -785,22 +785,23 @@ export function createUsageDashboard(mount, adapter) {
       return 4;
     };
 
-    const cell = 16;
-    const gap = 4;
+    const cell = 15;
+    const gap = 3.5;
     const step = cell + gap;
-    const leftPad = 30;
+    const leftPad = 28;
     const topPad = 17;
-    const svgW = leftPad + weeks * step + 2;
-    const svgH = topPad + 7 * step;
+    const svgW = Math.round(leftPad + weeks * step + 2);
+    const svgH = Math.round(topPad + 7 * step);
 
     let colLabelsSvg = "";
     let cellsSvg = "";
     const todayIso = `${endDate.getFullYear()}-${String(endDate.getMonth() + 1).padStart(2, "0")}-${String(endDate.getDate()).padStart(2, "0")}`;
+    const labelStride = weeks >= 10 ? 3 : 2;
 
     for (let w = 0; w < weeks; w++) {
       const colDate = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7);
       const colX = leftPad + w * step;
-      if ((weeks - 1 - w) % 2 === 0) {
+      if ((weeks - 1 - w) % labelStride === 0) {
         const lbl = `${String(colDate.getMonth() + 1).padStart(2, "0")}/${String(colDate.getDate()).padStart(2, "0")}`;
         colLabelsSvg += `<text class="chart-axis-text" x="${(colX + cell / 2).toFixed(1)}" y="10" text-anchor="middle" style="font-size:10px">${esc(lbl)}</text>`;
       }
@@ -815,7 +816,7 @@ export function createUsageDashboard(mount, adapter) {
         const y = topPad + d * step;
         const isSel = state.selectedDay === iso;
         const isToday = iso === todayIso;
-        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="4" fill="var(--hm-${lvl})"${isToday && !isSel ? ' stroke="var(--accent)" stroke-width="1.2"' : ""}/>`;
+        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="3.5" fill="var(--hm-${lvl})"${isToday && !isSel ? ' stroke="var(--accent)" stroke-width="1.2"' : ""}/>`;
       }
     }
 

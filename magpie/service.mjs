@@ -183,6 +183,41 @@ function sendStatic(res, filePath, type) {
   }
 }
 
+async function sendHydratedIndex(res, url) {
+  try {
+    const css = readCachedFile(path.join(STATIC, "style.css")).toString("utf8").replace(/<\/style>/gi, "<\\/style>");
+    const js = readCachedFile(path.join(STATIC, "app.js")).toString("utf8").replace(/<\/script>/gi, "<\\/script>");
+    const period = url.searchParams.get("period") || "7d";
+    const start = url.searchParams.get("start") || "";
+    const end = url.searchParams.get("end") || "";
+    const source = url.searchParams.get("source") || "all";
+    const limit = url.searchParams.get("limit") || 400;
+    const t0 = Date.now();
+    // Wait up to 220ms for live worker data so initial render happens in 1 single HTTP roundtrip (0 waterfall!)
+    let bootData = null;
+    try {
+      bootData = await Promise.race([
+        queryReport({ period, start, end, source, limit }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 220)),
+      ]);
+    } catch {}
+    const bootMs = Math.max(1, Date.now() - t0);
+    const bootScript = bootData
+      ? `<script>window.__BOOT_DATA__=${JSON.stringify(bootData).replace(/<\//g, "<\\/")};window.__BOOT_MS__=${bootMs};</script>`
+      : "";
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Gemini 用量</title><link rel="icon" href="icon.svg" type="image/svg+xml"><style>${css}</style></head><body><div id="app"></div>${bootScript}<script>${js}</script></body></html>`;
+    const buf = Buffer.from(html, "utf8");
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Length": buf.length,
+    });
+    res.end(buf);
+  } catch {
+    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8");
+  }
+}
+
 export async function startServer({ port = 3498 } = {}) {
   // Start warming cache immediately in background while binding HTTP port
   setImmediate(() => {
@@ -211,7 +246,7 @@ export async function startServer({ port = 3498 } = {}) {
       return;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      return sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8");
+      return sendHydratedIndex(res, url);
     }
     if (url.pathname === "/app.js") {
       return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8");
