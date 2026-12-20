@@ -105,7 +105,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "model_display": "element",
     "lang": "auto",
     "default_period": "7d",
-    "rows_per_page": 50,
+    "rows_per_page": 20,
     "default_x_scale": "active",
     "default_additive_mode": "cumulative",
     "semantic_colors": True,
@@ -953,7 +953,7 @@ def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[
     if raw.get("default_period") in ("today", "7d", "30d", "all"):
         out["default_period"] = raw["default_period"]
     rpp = raw.get("rows_per_page")
-    if isinstance(rpp, int) and not isinstance(rpp, bool) and rpp in (30, 50, 100):
+    if isinstance(rpp, int) and not isinstance(rpp, bool) and rpp in (20, 30, 50, 100):
         out["rows_per_page"] = rpp
     if raw.get("default_x_scale") in ("active", "linear"):
         out["default_x_scale"] = raw["default_x_scale"]
@@ -1369,6 +1369,7 @@ class UsageStore:
         start_date: str | None = None,
         end_date: str | None = None,
         limit: int = 0,
+        offset: int = 0,
         req_model: str | None = None,
         req_query: str | None = None,
     ) -> dict[str, Any]:
@@ -1398,6 +1399,7 @@ class UsageStore:
             errors,
             side_duplicates,
             limit=limit,
+            offset=offset,
             req_model=req_model,
             req_query=req_query,
         )
@@ -1946,6 +1948,7 @@ def serialize_report(
     errors: int,
     side_duplicates: int,
     limit: int = 0,
+    offset: int = 0,
     req_model: str | None = None,
     req_query: str | None = None,
 ) -> dict[str, Any]:
@@ -1974,11 +1977,15 @@ def serialize_report(
         if (model_filter or query_filter)
         else None
     )
+    safe_offset = max(0, int(offset or 0))
     if limit and limit > 0:
-        reqs = reqs[:limit]
+        reqs = reqs[safe_offset : safe_offset + limit]
+    elif safe_offset > 0:
+        reqs = reqs[safe_offset:]
     return {
         **data,
         "requests_matched": matched_count,
+        "requests_offset": safe_offset,
         "requests_filter": {"model": model_filter, "q": (req_query or "").strip()},
         "requests_summary": matched_summary,
         "requests": [
@@ -2117,12 +2124,14 @@ def run_worker() -> int:
                 req_model = req.get("model") or None
                 req_query = req.get("q") or None
                 limit = number(req.get("limit", 0))
+                offset = number(req.get("offset", 0))
                 payload = store.query_report(
                     period,
                     source,
                     start_date=start_date,
                     end_date=end_date,
                     limit=limit,
+                    offset=offset,
                     req_model=req_model,
                     req_query=req_query,
                 )
@@ -2143,6 +2152,7 @@ def main() -> int:
     parser.add_argument("--model", default=None, help="Optional served model filter for requests")
     parser.add_argument("--q", default=None, help="Optional search query filter for requests")
     parser.add_argument("--limit", type=int, default=0, help="Max recent requests in JSON output (0 = all)")
+    parser.add_argument("--offset", type=int, default=0, help="Zero-based offset for requests slice in JSON output")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--worker", action="store_true", help="Run persistent stdin/stdout JSON worker")
     args = parser.parse_args()
@@ -2157,6 +2167,7 @@ def main() -> int:
                     start_date=args.start,
                     end_date=args.end,
                     limit=args.limit,
+                    offset=args.offset,
                     req_model=args.model,
                     req_query=args.q,
                 ),

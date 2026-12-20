@@ -48,8 +48,9 @@ async function boot() {
     initialPeriod: "default",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, source, limit, model, q }) => {
+    fetchData: async ({ period, start, end, source, limit, offset, model, q }) => {
       const args = { period, limit };
+      if (offset && offset > 0) args.offset = offset;
       if (start) args.start = start;
       if (end) args.end = end;
       if (source && source !== "all") args.source = source;

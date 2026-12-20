@@ -156,15 +156,16 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
   });
 }
 
-async function queryUsage({ period = "7d", start = "", end = "", source = "all", limit = 250, model = "", q = "", bypassCache = false } = {}) {
+async function queryUsage({ period = "7d", start = "", end = "", source = "all", limit = 250, offset = 0, model = "", q = "", bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
   const selectedLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(2000, Math.floor(Number(limit))) : 250;
+  const selectedOffset = Number.isFinite(Number(offset)) && Number(offset) > 0 ? Math.floor(Number(offset)) : 0;
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedModel}:${selectedQ}`;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${selectedModel}:${selectedQ}`;
 
   if (!bypassCache) {
     const cached = getMicroCache(key);
@@ -181,6 +182,7 @@ async function queryUsage({ period = "7d", start = "", end = "", source = "all",
       end: selectedEnd || undefined,
       source: selectedSource,
       limit: selectedLimit,
+      offset: selectedOffset || undefined,
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
@@ -324,6 +326,7 @@ const appDataTool = {
       model: { type: "string", description: "Optional served model filter for the requests table" },
       q: { type: "string", description: "Optional search query for the requests table" },
       limit: { type: "integer", minimum: 10, maximum: 2000, default: 250 },
+      offset: { type: "integer", minimum: 0, default: 0 },
     },
   },
   _meta: {
@@ -340,7 +343,7 @@ const appSettingsTool = {
       model_display: { type: "string", enum: ["element", "element_name", "text"] },
       lang: { type: "string", enum: ["auto", "zh", "en"] },
       default_period: { type: "string", enum: ["today", "7d", "30d", "all"] },
-      rows_per_page: { type: "integer", enum: [30, 50, 100] },
+      rows_per_page: { type: "integer", enum: [20, 30, 50, 100] },
       default_x_scale: { type: "string", enum: ["active", "linear"] },
       default_additive_mode: { type: "string", enum: ["cumulative", "per_call"] },
       semantic_colors: { type: "boolean" },
@@ -445,6 +448,7 @@ async function handle(message) {
           model: args.model || "",
           q: args.q || "",
           limit: args.limit || 250,
+          offset: args.offset || 0,
           bypassCache: true,
         });
         send(result(message.id, {

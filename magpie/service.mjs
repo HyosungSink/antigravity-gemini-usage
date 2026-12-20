@@ -148,16 +148,18 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
   });
 }
 
-async function queryReport({ period = "7d", start = "", end = "", source = "all", limit = 400, model = "", q = "" } = {}) {
+async function queryReport({ period = "7d", start = "", end = "", source = "all", limit = 400, offset = 0, model = "", q = "" } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
   const numLimit = Number(limit);
   const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.min(5000, Math.floor(numLimit)) : 400;
+  const numOffset = Number(offset);
+  const selectedOffset = Number.isFinite(numOffset) && numOffset > 0 ? Math.floor(numOffset) : 0;
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedModel}:${selectedQ}`;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${selectedModel}:${selectedQ}`;
 
   const cached = getMicroCache(key);
   if (cached) return cached;
@@ -172,6 +174,7 @@ async function queryReport({ period = "7d", start = "", end = "", source = "all"
       end: selectedEnd || undefined,
       source: selectedSource,
       limit: selectedLimit,
+      offset: selectedOffset || undefined,
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
@@ -438,6 +441,7 @@ export async function startServer({ port = 3498 } = {}) {
           model: url.searchParams.get("model") || "",
           q: url.searchParams.get("q") || "",
           limit: url.searchParams.get("limit") || 400,
+          offset: url.searchParams.get("offset") || 0,
         });
         sendJson(res, 200, data, reqOrigin, headOnly);
       } catch (error) {

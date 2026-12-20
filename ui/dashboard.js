@@ -4,7 +4,7 @@ const DEFAULT_SETTINGS = {
   model_display: "element",
   lang: "auto",
   default_period: "7d",
-  rows_per_page: 50,
+  rows_per_page: 20,
   default_x_scale: "active",
   default_additive_mode: "cumulative",
   semantic_colors: true,
@@ -81,7 +81,7 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     out.default_period = raw.default_period;
   }
   const rpp = Number(raw.rows_per_page);
-  if (rpp === 30 || rpp === 50 || rpp === 100) {
+  if (rpp === 20 || rpp === 30 || rpp === 50 || rpp === 100) {
     out.rows_per_page = rpp;
   }
   if (raw.default_x_scale === "active" || raw.default_x_scale === "linear") {
@@ -261,6 +261,13 @@ const I18N = {
       decodeTime: "解码耗时",
     },
     loadMore: (rem) => `显示更多（还有 ${rem} 条）`,
+    pageRange: (from, to, total) => `第 ${from}–${to} 条 · 共 ${total} 条`,
+    pagePerUnit: (n) => `${n} 条/页`,
+    pagePrev: "上一页",
+    pageNext: "下一页",
+    pageJumpHint: "跳转页码",
+    pageKbdHint: "翻页",
+    loadingPage: (p) => `正在加载第 ${p} 页…`,
     filtering: "正在从全部记录中筛选…",
     loadFailed: "数据加载失败，请点击重试",
     noData: "当前筛选条件下暂无记录",
@@ -304,8 +311,8 @@ const I18N = {
       langEn: "English",
       defaultPeriodLabel: "默认时间范围",
       defaultPeriodDesc: "下次打开插件时自动展示的默认统计区间",
-      rowsPerPageLabel: "明细默认显示条数",
-      rowsPerPageDesc: "请求明细列表初始展示以及每次点击「显示更多」的增量行数",
+      rowsPerPageLabel: "明细每页显示条数",
+      rowsPerPageDesc: "请求明细列表每页展示的行数（也可在明细页底部分页栏快速切换）",
       rowsUnit: (n) => `${n} 条`,
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
@@ -420,6 +427,13 @@ const I18N = {
       decodeTime: "Decode Time",
     },
     loadMore: (rem) => `Load more (${rem} remaining)`,
+    pageRange: (from, to, total) => `${from}–${to} of ${total}`,
+    pagePerUnit: (n) => `${n} / page`,
+    pagePrev: "Prev",
+    pageNext: "Next",
+    pageJumpHint: "Jump to page",
+    pageKbdHint: "Pages",
+    loadingPage: (p) => `Loading page ${p}…`,
     filtering: "Filtering all matching requests…",
     loadFailed: "Failed to load data — please retry",
     noData: "No matching requests",
@@ -464,7 +478,7 @@ const I18N = {
       defaultPeriodLabel: "Default time range",
       defaultPeriodDesc: "Initial range loaded the next time the dashboard opens",
       rowsPerPageLabel: "Rows per page",
-      rowsPerPageDesc: "Initial rows shown in Requests and step size for Load more",
+      rowsPerPageDesc: "Rows displayed per page in Requests (also adjustable in the pagination bar)",
       rowsUnit: (n) => `${n} rows`,
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
@@ -788,7 +802,8 @@ export function createUsageDashboard(mount, adapter) {
     selectedSeries: adapter.initialModel || null,
     selectedDay: null,
     search: adapter.initialSearch || "",
-    visibleLimit: initialSettings.rows_per_page,
+    page: 1,
+    fetchOffset: 0,
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
     data: null,
@@ -818,7 +833,6 @@ export function createUsageDashboard(mount, adapter) {
     writeLocalSettings(state.settings);
     state.lang = state.settings.lang === "auto" ? hostLang : state.settings.lang;
     if (isHydration) {
-      state.visibleLimit = state.settings.rows_per_page;
       state.xScale = state.settings.default_x_scale;
       state.additiveMode = state.settings.default_additive_mode;
     }
@@ -833,9 +847,11 @@ export function createUsageDashboard(mount, adapter) {
   async function updateSettings(patch, { reset = false } = {}) {
     const prev = state.settings;
     const optimistic = reset ? { ...DEFAULT_SETTINGS } : sanitizeSettings(patch, prev);
+    const rowsChanged = optimistic.rows_per_page !== prev.rows_per_page;
     applySettingsToRuntime(optimistic, { isHydration: false });
-    if (reset || patch.rows_per_page !== undefined) {
-      state.visibleLimit = state.settings.rows_per_page;
+    if (rowsChanged) {
+      state.page = 1;
+      state.expandedKey = null;
     }
     if (reset || patch.default_x_scale !== undefined) {
       state.xScale = state.settings.default_x_scale;
@@ -992,17 +1008,147 @@ export function createUsageDashboard(mount, adapter) {
     const want = getDesiredRequestFilter();
     if (loadedModel === want.model && loadedQ === want.q) return false;
 
+    const winStart = data.requests_offset || 0;
     const loadedCount = (data.requests || []).length;
     const totalCount = data.requests_total ?? loadedCount;
     const matchedCount = data.requests_matched ?? totalCount;
 
-    if (!loadedModel && !loadedQ && loadedCount >= totalCount) {
+    if (winStart === 0 && !loadedModel && !loadedQ && loadedCount >= totalCount) {
       return false;
     }
-    if (loadedModel && loadedModel === want.model && !loadedQ && loadedCount >= matchedCount) {
+    if (winStart === 0 && loadedModel && loadedModel === want.model && !loadedQ && loadedCount >= matchedCount) {
       return false;
     }
     return true;
+  }
+
+  function buildPageItems(current, total) {
+    if (total <= 7) {
+      const arr = [];
+      for (let i = 1; i <= total; i++) arr.push(i);
+      return arr;
+    }
+    if (current <= 4) return [1, 2, 3, 4, 5, "…", total];
+    if (current >= total - 3) return [1, "…", total - 4, total - 3, total - 2, total - 1, total];
+    return [1, "…", current - 1, current, current + 1, "…", total];
+  }
+
+  function computeRequestsPagination(data) {
+    const pageSize = state.settings.rows_per_page || 20;
+    const allReqs = (data && data.requests) || [];
+    const winStart = (data && data.requests_offset) || 0;
+    const winEnd = winStart + allReqs.length;
+    const q = state.search.trim().toLowerCase();
+    const synced = isServerFilterSynced(data);
+    const refetchFilter = needsServerRefetch(data);
+
+    if (synced) {
+      const totalItems = data.requests_matched ?? data.requests_total ?? allReqs.length;
+      const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+      const page = Math.min(Math.max(1, state.page), totalPages);
+      const sliceStart = (page - 1) * pageSize;
+      const sliceEnd = Math.min(totalItems, sliceStart + pageSize);
+      const needsPageFetch = totalItems > 0 && (sliceStart < winStart || sliceEnd > winEnd);
+      const shown = needsPageFetch ? [] : allReqs.slice(sliceStart - winStart, sliceEnd - winStart);
+      const hasFilter = Boolean(state.selectedSeries || q);
+      const summaryTot = hasFilter && data.requests_summary ? data.requests_summary : (data.totals || {});
+      return {
+        pageSize,
+        totalItems,
+        totalPages,
+        page,
+        sliceStart,
+        sliceEnd,
+        shown,
+        summaryTot,
+        needsPageFetch,
+        pendingFilter: false,
+      };
+    }
+
+    if (!refetchFilter) {
+      const filtered = allReqs.filter((r) => {
+        if (state.selectedDay && r.day !== state.selectedDay) return false;
+        if (state.selectedSeries && r.model !== state.selectedSeries) return false;
+        if (q) {
+          const hay = `${r.model} ${r.raw_model || ""} ${r.agent || ""} ${r.effort || ""} ${r.conversation || ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const totalItems = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+      const page = Math.min(Math.max(1, state.page), totalPages);
+      const sliceStart = (page - 1) * pageSize;
+      const sliceEnd = Math.min(totalItems, sliceStart + pageSize);
+      let inp = 0;
+      let out = 0;
+      let cw = 0;
+      let cr = 0;
+      for (let i = 0; i < filtered.length; i++) {
+        const r = filtered[i];
+        inp += r.input || 0;
+        out += r.output || 0;
+        cw += r.cache_write || 0;
+        cr += r.cache_read || 0;
+      }
+      return {
+        pageSize,
+        totalItems,
+        totalPages,
+        page,
+        sliceStart,
+        sliceEnd,
+        shown: filtered.slice(sliceStart, sliceEnd),
+        summaryTot: { requests: totalItems, input: inp, output: out, cache_write: cw, cache_read: cr },
+        needsPageFetch: false,
+        pendingFilter: false,
+      };
+    }
+
+    return {
+      pageSize,
+      totalItems: 0,
+      totalPages: 1,
+      page: 1,
+      sliceStart: 0,
+      sliceEnd: 0,
+      shown: [],
+      summaryTot: (data && data.totals) || {},
+      needsPageFetch: false,
+      pendingFilter: true,
+    };
+  }
+
+  function scrollRequestsTopIfBelow() {
+    const sec = mount.querySelector(".requests-section");
+    if (!sec) return;
+    const rect = sec.getBoundingClientRect();
+    if (rect.top < 12) {
+      window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - 12), behavior: "instant" });
+    }
+  }
+
+  function goToPage(targetPage, { scrollToTable = true } = {}) {
+    if (!state.data) return;
+    const cur = computeRequestsPagination(state.data);
+    const next = Math.min(Math.max(1, Math.floor(Number(targetPage) || 1)), cur.totalPages);
+    if (next === state.page && !cur.needsPageFetch) return;
+    state.page = next;
+    state.expandedKey = null;
+    const nextPg = computeRequestsPagination(state.data);
+    if (nextPg.needsPageFetch) {
+      const winSize = Math.max(defaultFetchLimit, nextPg.pageSize * 5);
+      state.fetchOffset = Math.floor(nextPg.sliceStart / winSize) * winSize;
+      state.fetchLimit = winSize;
+      state.loading = true;
+      render();
+      if (scrollToTable) scrollRequestsTopIfBelow();
+      void refresh({ keepScroll: true });
+    } else {
+      render();
+      if (scrollToTable) scrollRequestsTopIfBelow();
+    }
   }
 
   async function refresh({ keepScroll = true } = {}) {
@@ -1021,6 +1167,7 @@ export function createUsageDashboard(mount, adapter) {
         end: state.period === "custom" ? state.customEnd : "",
         source: state.source,
         limit: state.fetchLimit,
+        offset: state.fetchOffset,
         model: wantFilter.model,
         q: wantFilter.q,
       });
@@ -1036,7 +1183,23 @@ export function createUsageDashboard(mount, adapter) {
       }
       if (state.selectedSeries && !(data.models || []).some((m) => m.model === state.selectedSeries)) {
         state.selectedSeries = null;
+        state.page = 1;
+        state.fetchOffset = 0;
         if (data.requests_filter && data.requests_filter.model && (data.requests_total || 0) > 0) {
+          void refresh({ keepScroll });
+          return;
+        }
+      }
+      const pgCheck = computeRequestsPagination(data);
+      if (state.page !== pgCheck.page) {
+        state.page = pgCheck.page;
+      }
+      if (pgCheck.needsPageFetch) {
+        const winSize = Math.max(defaultFetchLimit, pgCheck.pageSize * 5);
+        const nextOffset = Math.floor(pgCheck.sliceStart / winSize) * winSize;
+        if (nextOffset !== state.fetchOffset || winSize !== state.fetchLimit) {
+          state.fetchOffset = nextOffset;
+          state.fetchLimit = winSize;
           void refresh({ keepScroll });
           return;
         }
@@ -2311,47 +2474,11 @@ export function createUsageDashboard(mount, adapter) {
   function renderRequestsSection(data) {
     const tr = t();
     const tot = data.totals || {};
-
-    const allReqs = data.requests || [];
-    const q = state.search.trim().toLowerCase();
-    const filtered = allReqs.filter((r) => {
-      if (state.selectedDay && r.day !== state.selectedDay) return false;
-      if (state.selectedSeries && r.model !== state.selectedSeries) return false;
-      if (q) {
-        const hay = `${r.model} ${r.raw_model || ""} ${r.agent || ""} ${r.effort || ""} ${r.conversation || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    const synced = isServerFilterSynced(data);
-    const pendingRefetch = (state.loading || Boolean(searchTimer)) && needsServerRefetch(data);
-    const shown = filtered.slice(0, state.visibleLimit);
-    const matchedTotal = synced && !state.selectedDay
-      ? (data.requests_matched ?? allReqs.length)
-      : filtered.length;
-    const remaining = Math.max(0, matchedTotal - shown.length);
-
-    let summaryTot = tot;
-    const hasFilter = Boolean(state.selectedSeries || q || state.selectedDay);
-    if (hasFilter) {
-      if (synced && !state.selectedDay && data.requests_summary) {
-        summaryTot = data.requests_summary;
-      } else if (!needsServerRefetch(data)) {
-        let inp = 0;
-        let out = 0;
-        let cw = 0;
-        let cr = 0;
-        for (let i = 0; i < filtered.length; i++) {
-          const r = filtered[i];
-          inp += r.input || 0;
-          out += r.output || 0;
-          cw += r.cache_write || 0;
-          cr += r.cache_read || 0;
-        }
-        summaryTot = { requests: filtered.length, input: inp, output: out, cache_write: cw, cache_read: cr };
-      }
-    }
+    const pg = computeRequestsPagination(data);
+    const shown = pg.shown;
+    const summaryTot = pg.summaryTot;
+    const pendingFilter = (state.loading || Boolean(searchTimer)) && pg.pendingFilter;
+    const pendingPage = state.loading && pg.needsPageFetch;
 
     const chips = [];
     if (state.selectedSeries) {
@@ -2428,11 +2555,47 @@ export function createUsageDashboard(mount, adapter) {
               </tr>${detailHtml}`;
           })
           .join("")
-      : `<tr><td class="empty-row" colspan="10">${esc(pendingRefetch ? tr.filtering : state.error ? tr.loadFailed : tr.noData)}</td></tr>`;
+      : `<tr><td class="empty-row" colspan="10">${esc(pendingPage ? tr.loadingPage(pg.page) : pendingFilter ? tr.filtering : state.error ? tr.loadFailed : tr.noData)}</td></tr>`;
 
-    const moreBar = remaining > 0
-      ? `<div class="table-more-bar"><button class="more-btn" data-action="more">${esc(tr.loadMore(remaining))}</button></div>`
-      : "";
+    let paginationBar = "";
+    if (pg.totalItems > 0) {
+      const fromNum = pg.sliceStart + 1;
+      const toNum = pg.sliceEnd;
+      const pageItems = buildPageItems(pg.page, pg.totalPages);
+      const pageButtonsHtml = pageItems
+        .map((it) =>
+          it === "…"
+            ? `<span class="page-ellipsis" aria-hidden="true">…</span>`
+            : `<button class="page-btn${it === pg.page ? " active" : ""}" data-page="${it}" ${it === pg.page ? 'aria-current="page"' : ""}>${it}</button>`
+        )
+        .join("");
+      const sizeOptsHtml = [20, 30, 50, 100]
+        .map((n) => `<option value="${n}"${pg.pageSize === n ? " selected" : ""}>${esc(tr.pagePerUnit(n))}</option>`)
+        .join("");
+      const jumpHtml = pg.totalPages > 7
+        ? `<div class="page-jump">
+             <input class="page-jump-input" id="page-jump-input" type="number" min="1" max="${pg.totalPages}" placeholder="${pg.page}" aria-label="${esc(tr.pageJumpHint)}" title="${esc(tr.pageJumpHint)}" />
+             <span class="page-jump-total">/ ${pg.totalPages}</span>
+           </div>`
+        : "";
+      const kbdHtml = pg.totalPages > 1
+        ? `<span class="kbd-hint" aria-hidden="true"><kbd>←</kbd><kbd>→</kbd><span>${esc(tr.pageKbdHint)}</span></span>`
+        : "";
+      paginationBar = `
+        <div class="pagination-bar">
+          <div class="pagination-left">
+            <span class="pagination-info num">${esc(tr.pageRange(fromNum, toNum, pg.totalItems))}</span>
+            <select class="page-size-select" id="req-page-size" aria-label="${esc(tr.settings.rowsPerPageLabel)}">${sizeOptsHtml}</select>
+          </div>
+          <div class="pagination-controls">
+            ${kbdHtml}
+            <button class="page-btn page-nav" data-page="${pg.page - 1}" ${pg.page <= 1 ? "disabled" : ""} aria-label="${esc(tr.pagePrev)}">‹ <span>${esc(tr.pagePrev)}</span></button>
+            <div class="page-numbers">${pageButtonsHtml}</div>
+            <button class="page-btn page-nav" data-page="${pg.page + 1}" ${pg.page >= pg.totalPages ? "disabled" : ""} aria-label="${esc(tr.pageNext)}"><span>${esc(tr.pageNext)}</span> ›</button>
+            ${jumpHtml}
+          </div>
+        </div>`;
+    }
 
     const models = data.models || [];
     const usePillTiles = state.settings.model_display !== "text";
@@ -2482,7 +2645,7 @@ export function createUsageDashboard(mount, adapter) {
               <tbody>${rowsHtml}</tbody>
             </table>
           </div>
-          ${moreBar}
+          ${paginationBar}
         </div>
       </section>`;
   }
@@ -2590,7 +2753,7 @@ export function createUsageDashboard(mount, adapter) {
               <div class="settings-row-desc">${esc(st.rowsPerPageDesc)}</div>
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.rowsPerPageLabel)}">
-              ${[30, 50, 100]
+              ${[20, 30, 50, 100]
                 .map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-setting="rows_per_page" data-value="${n}">${esc(st.rowsUnit(n))}</button>`)
                 .join("")}
             </div>
@@ -2817,7 +2980,8 @@ export function createUsageDashboard(mount, adapter) {
     const wasSingleCustom = state.period === "custom" && state.customStart && state.customStart === state.customEnd;
     state.selectedDay = null;
     state.rangeOpen = false;
-    state.visibleLimit = state.settings.rows_per_page;
+    state.page = 1;
+    state.fetchOffset = 0;
     state.fetchLimit = defaultFetchLimit;
     if (wasSingleCustom) {
       state.period = restorePeriod;
@@ -2848,7 +3012,8 @@ export function createUsageDashboard(mount, adapter) {
     state.customEnd = day;
     state.selectedDay = day;
     state.rangeOpen = false;
-    state.visibleLimit = state.settings.rows_per_page;
+    state.page = 1;
+    state.fetchOffset = 0;
     state.fetchLimit = defaultFetchLimit;
     refresh();
   }
@@ -2863,7 +3028,8 @@ export function createUsageDashboard(mount, adapter) {
     state.customStart = startVal || endVal;
     state.customEnd = endVal || (state.data && state.data.heatmap && state.data.heatmap.end_day) || new Date().toISOString().slice(0, 10);
     state.selectedDay = null;
-    state.visibleLimit = state.settings.rows_per_page;
+    state.page = 1;
+    state.fetchOffset = 0;
     state.fetchLimit = defaultFetchLimit;
     state.expandedKey = null;
     refresh();
@@ -2916,7 +3082,9 @@ export function createUsageDashboard(mount, adapter) {
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-series");
         state.selectedSeries = state.selectedSeries === key ? null : key;
-        state.visibleLimit = state.settings.rows_per_page;
+        state.page = 1;
+        state.fetchOffset = 0;
+        state.fetchLimit = defaultFetchLimit;
         updateAnalyticsOnly();
       });
     });
@@ -3008,15 +3176,27 @@ export function createUsageDashboard(mount, adapter) {
         const next = btn.getAttribute("data-tab");
         if (next && next !== state.activeTab) {
           state.activeTab = next;
-          if (next === "requests" && needsServerRefetch(state.data)) {
-            state.loading = true;
-            render();
-            window.scrollTo(0, 0);
-            void refresh({ keepScroll: false });
-          } else {
-            render();
-            window.scrollTo(0, 0);
+          if (next === "requests") {
+            const pg = state.data ? computeRequestsPagination(state.data) : null;
+            if (needsServerRefetch(state.data) || (pg && pg.needsPageFetch)) {
+              if (pg && pg.needsPageFetch) {
+                const winSize = Math.max(defaultFetchLimit, pg.pageSize * 5);
+                state.fetchOffset = Math.floor(pg.sliceStart / winSize) * winSize;
+                state.fetchLimit = winSize;
+              } else {
+                state.page = 1;
+                state.fetchOffset = 0;
+                state.fetchLimit = defaultFetchLimit;
+              }
+              state.loading = true;
+              render();
+              window.scrollTo(0, 0);
+              void refresh({ keepScroll: false });
+              return;
+            }
           }
+          render();
+          window.scrollTo(0, 0);
         }
       });
     });
@@ -3029,7 +3209,8 @@ export function createUsageDashboard(mount, adapter) {
           state.period = p;
           state.rangeOpen = false;
           state.selectedDay = null;
-          state.visibleLimit = state.settings.rows_per_page;
+          state.page = 1;
+          state.fetchOffset = 0;
           state.fetchLimit = defaultFetchLimit;
           state.expandedKey = null;
           if (changed) refresh();
@@ -3086,8 +3267,10 @@ export function createUsageDashboard(mount, adapter) {
         const m = btn.getAttribute("data-req-model") || null;
         if (m === state.selectedSeries && !needsServerRefetch(state.data)) return;
         state.selectedSeries = m;
-        state.visibleLimit = state.settings.rows_per_page;
+        state.page = 1;
+        state.fetchOffset = 0;
         state.fetchLimit = defaultFetchLimit;
+        state.expandedKey = null;
         if (needsServerRefetch(state.data)) {
           state.loading = true;
           render();
@@ -3103,8 +3286,10 @@ export function createUsageDashboard(mount, adapter) {
         const which = btn.getAttribute("data-clear");
         if (which === "series") {
           state.selectedSeries = null;
-          state.visibleLimit = state.settings.rows_per_page;
+          state.page = 1;
+          state.fetchOffset = 0;
           state.fetchLimit = defaultFetchLimit;
+          state.expandedKey = null;
           if (needsServerRefetch(state.data)) {
             state.loading = true;
             render();
@@ -3132,8 +3317,10 @@ export function createUsageDashboard(mount, adapter) {
     if (searchEl) {
       searchEl.addEventListener("input", () => {
         state.search = searchEl.value;
-        state.visibleLimit = state.settings.rows_per_page;
+        state.page = 1;
+        state.fetchOffset = 0;
         state.fetchLimit = defaultFetchLimit;
+        state.expandedKey = null;
         clearTimeout(searchTimer);
         searchTimer = null;
         if (needsServerRefetch(state.data)) {
@@ -3144,24 +3331,59 @@ export function createUsageDashboard(mount, adapter) {
         }
         render();
       });
+      searchEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") searchEl.blur();
+      });
     }
 
-    const moreBtn = mount.querySelector("[data-action='more']");
-    if (moreBtn) {
-      moreBtn.addEventListener("click", () => {
-        state.visibleLimit += state.settings.rows_per_page;
-        const allReqs = (state.data && state.data.requests) || [];
-        const serverTotal = state.data
-          ? (isServerFilterSynced(state.data)
-              ? (state.data.requests_matched ?? state.data.requests_total ?? allReqs.length)
-              : (state.data.requests_total ?? allReqs.length))
-          : 0;
-        if (state.data && state.visibleLimit > allReqs.length && allReqs.length < serverTotal) {
-          state.fetchLimit = Math.max(state.fetchLimit + 300, state.visibleLimit);
-          refresh();
-        } else {
-          render();
+    mount.querySelectorAll("[data-page]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        const p = Number(btn.getAttribute("data-page"));
+        if (Number.isFinite(p) && p >= 1) {
+          goToPage(p);
         }
+      });
+    });
+
+    const pageSizeSelect = mount.querySelector("#req-page-size");
+    if (pageSizeSelect) {
+      pageSizeSelect.addEventListener("change", () => {
+        const nextSize = Number(pageSizeSelect.value);
+        if (![20, 30, 50, 100].includes(nextSize) || nextSize === state.settings.rows_per_page) return;
+        state.page = 1;
+        state.expandedKey = null;
+        void updateSettings({ rows_per_page: nextSize });
+        const pg = state.data ? computeRequestsPagination(state.data) : null;
+        if (pg && pg.needsPageFetch) {
+          state.fetchOffset = 0;
+          state.fetchLimit = Math.max(defaultFetchLimit, nextSize * 5);
+          void refresh({ keepScroll: false });
+        }
+      });
+    }
+
+    const pageJumpInput = mount.querySelector("#page-jump-input");
+    if (pageJumpInput) {
+      const commitJump = () => {
+        const val = parseInt(pageJumpInput.value, 10);
+        if (Number.isFinite(val) && val >= 1) {
+          goToPage(val);
+        } else {
+          pageJumpInput.value = "";
+        }
+      };
+      pageJumpInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          commitJump();
+        } else if (ev.key === "Escape") {
+          pageJumpInput.value = "";
+          pageJumpInput.blur();
+        }
+      });
+      pageJumpInput.addEventListener("blur", () => {
+        if (pageJumpInput.value.trim()) commitJump();
       });
     }
 
@@ -3199,6 +3421,32 @@ export function createUsageDashboard(mount, adapter) {
     if (themeBtn) {
       themeBtn.addEventListener("click", toggleTheme);
     }
+  }
+
+  // Global Left/Right arrow-key pagination on the Requests page (registered once)
+  if (typeof window !== "undefined") {
+    window.addEventListener("keydown", (ev) => {
+      if (state.activeTab !== "requests" || !state.data) return;
+      if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+      const target = ev.target;
+      if (target) {
+        const tag = (target.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
+      }
+      if (ev.key === "ArrowLeft") {
+        const pg = computeRequestsPagination(state.data);
+        if (pg.page > 1) {
+          ev.preventDefault();
+          goToPage(pg.page - 1);
+        }
+      } else if (ev.key === "ArrowRight") {
+        const pg = computeRequestsPagination(state.data);
+        if (pg.page < pg.totalPages) {
+          ev.preventDefault();
+          goToPage(pg.page + 1);
+        }
+      }
+    });
   }
 
   return {

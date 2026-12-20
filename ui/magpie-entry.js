@@ -22,11 +22,12 @@ const dashboard = createUsageDashboard(mount, {
   initialSearch: qParam,
   defaultLimit: 400,
   showThemeToggle: true,
-  fetchData: async ({ period, start, end, source, limit, model, q }) => {
+  fetchData: async ({ period, start, end, source, limit, offset, model, q }) => {
     const qs = new URLSearchParams({
       period: period || "default",
       limit: String(limit || 400),
     });
+    if (offset && offset > 0) qs.set("offset", String(offset));
     if (start) qs.set("start", start);
     if (end) qs.set("end", end);
     if (source && source !== "all") qs.set("source", source);

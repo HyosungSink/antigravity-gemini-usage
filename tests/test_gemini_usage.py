@@ -402,9 +402,27 @@ class UsageTests(unittest.TestCase):
         unfiltered = module.serialize_report(data, 1, 0, 0, limit=1)
         self.assertEqual(unfiltered["requests_total"], 3)
         self.assertEqual(unfiltered["requests_matched"], 3)
+        self.assertEqual(unfiltered["requests_offset"], 0)
         self.assertEqual(len(unfiltered["requests"]), 1)
-        self.assertEqual(unfiltered["requests"][0]["model"], "gemini-4-neon")
+        self.assertEqual(unfiltered["requests"][0]["conversation"], "conv-new-2")
         self.assertIsNone(unfiltered["requests_summary"])
+
+        # Server-side offset pagination slices cleanly without losing totals
+        page2 = module.serialize_report(data, 1, 0, 0, limit=1, offset=1)
+        self.assertEqual(page2["requests_total"], 3)
+        self.assertEqual(page2["requests_matched"], 3)
+        self.assertEqual(page2["requests_offset"], 1)
+        self.assertEqual(len(page2["requests"]), 1)
+        self.assertEqual(page2["requests"][0]["conversation"], "conv-new-1")
+
+        page3 = module.serialize_report(data, 1, 0, 0, limit=1, offset=2)
+        self.assertEqual(page3["requests_offset"], 2)
+        self.assertEqual(len(page3["requests"]), 1)
+        self.assertEqual(page3["requests"][0]["conversation"], "conv-old-argon")
+
+        beyond = module.serialize_report(data, 1, 0, 0, limit=1, offset=10)
+        self.assertEqual(beyond["requests_offset"], 10)
+        self.assertEqual(beyond["requests"], [])
 
         # Model filter MUST happen before limit so older argon record is returned
         by_model = module.serialize_report(data, 1, 0, 0, limit=1, req_model="gemini-4-argon-trial")
@@ -752,7 +770,7 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(defaults["model_display"], "element")
                 self.assertEqual(defaults["lang"], "auto")
                 self.assertEqual(defaults["default_period"], "7d")
-                self.assertEqual(defaults["rows_per_page"], 50)
+                self.assertEqual(defaults["rows_per_page"], 20)
                 self.assertEqual(defaults["default_x_scale"], "active")
                 self.assertEqual(defaults["default_additive_mode"], "cumulative")
                 self.assertTrue(defaults["semantic_colors"])
