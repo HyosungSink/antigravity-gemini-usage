@@ -179,6 +179,33 @@ class UsageTests(unittest.TestCase):
             sig2 = module._file_signature(transcript, conv_id, "app")
             self.assertNotEqual(sig1, sig2)
 
+    def test_protobuf_step_parses_timing_without_usage_field(self):
+        def varint(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def field_bytes(num, payload):
+            return varint((num << 3) | 2) + varint(len(payload)) + payload
+
+        def pb_ts(sec):
+            return varint((1 << 3) | 0) + varint(sec)
+
+        # Build step metadata with time (1), first (6), end (7), generation (20->3), but NO usage (9)
+        gen_msg = varint((3 << 3) | 0) + varint(42)
+        blob = field_bytes(1, pb_ts(1700000000)) + field_bytes(6, pb_ts(1700000005)) + field_bytes(7, pb_ts(1700000012)) + field_bytes(20, gen_msg)
+        info = module.protobuf_step(blob)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["generation"], 42)
+        self.assertEqual(round((info["first"] - info["time"]).total_seconds()), 5)
+        self.assertEqual(round((info["end"] - info["time"]).total_seconds()), 12)
+
     def test_worker_and_mcp_server_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmpcache:
             env = {**os.environ, "ANTIGRAVITY_USAGE_CACHE_DIR": tmpcache}

@@ -20,6 +20,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -33,8 +34,9 @@ PRICES: dict[str, dict[str, float]] = {
 EFFORT_SUFFIX = re.compile(r"-(?:tiered-)?(minimal|extra-low|low|medium|high|extra-high|xhigh)$", re.I)
 DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 SQLITE_IN_CHUNK = 500
+RECENT_VOLATILE_SEC = 600
 
 
 def extract_effort(raw: Any) -> str:
@@ -340,8 +342,12 @@ def protobuf_step(data: bytes) -> dict[str, Any] | None:
         else:
             break
 
-    if usage_bounds is None or result.get("time") is None:
+    if result.get("time") is None:
         return None
+    if usage_bounds is None:
+        if result.get("first") is None and result.get("end") is None and "generation" not in result:
+            return None
+        return result
 
     uo, uend = usage_bounds
     while uo < uend:
@@ -387,7 +393,8 @@ def protobuf_step(data: bytes) -> dict[str, Any] | None:
         else:
             break
 
-    if sum(result.get(key, 0) for key in ("input", "output", "cache_read", "cache_write")) == 0:
+    has_usage = sum(result.get(key, 0) for key in ("input", "output", "cache_read", "cache_write")) > 0
+    if not has_usage and result.get("first") is None and result.get("end") is None and "generation" not in result:
         return None
     return result
 
@@ -398,17 +405,22 @@ def _conversation_db_path(file: Path, conversation: str) -> Path | None:
     return file.parents[4] / "conversations" / f"{conversation}.db"
 
 
-def database_info(file: Path, conversation: str, needed_steps: set[int] | None = None) -> dict[int, dict[str, Any]]:
+def _database_info_checked(
+    file: Path, conversation: str, needed_steps: set[int] | None = None
+) -> tuple[dict[int, dict[str, Any]], bool]:
     database = _conversation_db_path(file, conversation)
     if database is None or not database.is_file():
-        return {}
+        return {}, False
     if needed_steps is not None and not needed_steps:
-        return {}
-    try:
-        uri = f"file:{quote(str(database))}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=1)
+        return {}, True
+
+    uri = f"file:{quote(str(database))}?mode=ro"
+    for attempt in range(2):
+        connection = None
         try:
+            connection = sqlite3.connect(uri, uri=True, timeout=2.5)
             connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA busy_timeout=2500")
             output: dict[int, dict[str, Any]] = {}
             needed_gens: set[int] = set()
 
@@ -461,11 +473,26 @@ def database_info(file: Path, conversation: str, needed_steps: set[int] | None =
                     model = generations.get(int(info.get("generation", 0)), "")
                     if model:
                         info["model"] = normalize_model(model)
-            return output
+            return output, True
+        except sqlite3.OperationalError:
+            if attempt == 0:
+                time.sleep(0.05)
+                continue
+            return {}, False
+        except (OSError, sqlite3.Error, ValueError):
+            return {}, False
         finally:
-            connection.close()
-    except (OSError, sqlite3.Error, ValueError):
-        return {}
+            if connection is not None:
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
+    return {}, False
+
+
+def database_info(file: Path, conversation: str, needed_steps: set[int] | None = None) -> dict[int, dict[str, Any]]:
+    info, _ = _database_info_checked(file, conversation, needed_steps)
+    return info
 
 
 def transcript_files() -> list[tuple[Path, str, str, str]]:
@@ -504,7 +531,7 @@ def record_cost(model: str, inp: int, out: int, cache_read: int, cache_write: in
     ) / 1_000_000
 
 
-def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dict[str, Any]]:
+def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) -> tuple[list[dict[str, Any]], bool]:
     candidates: list[tuple[dict[str, Any], datetime, Any]] = []
     needed_steps: set[int] = set()
     try:
@@ -526,12 +553,16 @@ def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dic
                     needed_steps.add(step)
                 candidates.append((item, at, step))
     except OSError:
-        return []
+        return [], False
 
     if not candidates:
-        return []
+        return [], True
 
-    database = database_info(file, conversation, needed_steps) if kind == "app" and needed_steps else {}
+    db_ok = True
+    if kind == "app" and needed_steps:
+        database, db_ok = _database_info_checked(file, conversation, needed_steps)
+    else:
+        database = {}
     latest: dict[str, dict[str, Any]] = {}
     for item, at, step in candidates:
         raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
@@ -591,7 +622,22 @@ def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dic
             else f"{conversation}:{at.isoformat()}"
         )
         latest[key] = record
-    return list(latest.values())
+
+    parsed_list = list(latest.values())
+    # If an app conversation was modified very recently and still has steps without DB timings
+    # (Antigravity writes transcript_full.jsonl slightly before flushing conversations/<id>.db),
+    # mark it non-cacheable so subsequent refreshes automatically pick up flushed timings.
+    cacheable = db_ok
+    if cacheable and kind == "app" and any(r["duration_ms"] == 0 for r in parsed_list):
+        newest_ts = max(r["ts"] for r in parsed_list)
+        if time.time() - newest_ts < RECENT_VOLATILE_SEC:
+            cacheable = False
+    return parsed_list, cacheable
+
+
+def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dict[str, Any]]:
+    records, _ = _parse_file_checked(file, conversation, agent, kind)
+    return records
 
 
 def _stat_pair(path: Path | None) -> tuple[int, int]:
@@ -607,12 +653,14 @@ def _stat_pair(path: Path | None) -> tuple[int, int]:
 def _file_signature(file: Path, conversation: str, kind: str) -> list[int]:
     j_mtime, j_size = _stat_pair(file)
     if kind != "app":
-        return [j_mtime, j_size, 0, 0, 0, 0]
+        return [j_mtime, j_size, 0, 0, 0, 0, 0, 0]
     db = _conversation_db_path(file, conversation)
     d_mtime, d_size = _stat_pair(db)
     wal = Path(f"{db}-wal") if db is not None else None
     w_mtime, w_size = _stat_pair(wal)
-    return [j_mtime, j_size, d_mtime, d_size, w_mtime, w_size]
+    shm = Path(f"{db}-shm") if db is not None else None
+    s_mtime, s_size = _stat_pair(shm)
+    return [j_mtime, j_size, d_mtime, d_size, w_mtime, w_size, s_mtime, s_size]
 
 
 def _cache_file_path() -> Path | None:
@@ -717,7 +765,7 @@ class UsageStore:
                 continue
             sig = entry.get("sig")
             raw_records = entry.get("records")
-            if not isinstance(sig, list) or len(sig) != 6 or not isinstance(raw_records, list):
+            if not isinstance(sig, list) or len(sig) != 8 or not isinstance(raw_records, list):
                 continue
             try:
                 records = [_deserialize_record(item, local_tz) for item in raw_records]
@@ -815,36 +863,39 @@ class UsageStore:
                 def _parse_job(item: tuple[str, list[int], Path, str, str, str]):
                     key, sig, fpath, conv, ag, kd = item
                     try:
-                        return key, sig, parse_file(fpath, conv, ag, kd), False
+                        parsed_recs, cacheable = _parse_file_checked(fpath, conv, ag, kd)
+                        return key, sig, parsed_recs, cacheable, False
                     except Exception:
-                        return key, sig, [], True
+                        return key, sig, [], False, True
 
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for key, sig, parsed, failed in pool.map(_parse_job, dirty):
+                    for key, sig, parsed, cacheable, failed in pool.map(_parse_job, dirty):
                         if failed:
                             errors += 1
                             continue
                         records.extend(parsed)
+                        if cacheable:
+                            self._entries[key] = (sig, parsed)
+                            self._serialized[key] = {
+                                "sig": sig,
+                                "records": [_serialize_record(r) for r in parsed],
+                            }
+                            cache_changed = True
+            else:
+                for key, sig, fpath, conv, ag, kd in dirty:
+                    try:
+                        parsed, cacheable = _parse_file_checked(fpath, conv, ag, kd)
+                    except Exception:
+                        errors += 1
+                        continue
+                    records.extend(parsed)
+                    if cacheable:
                         self._entries[key] = (sig, parsed)
                         self._serialized[key] = {
                             "sig": sig,
                             "records": [_serialize_record(r) for r in parsed],
                         }
                         cache_changed = True
-            else:
-                for key, sig, fpath, conv, ag, kd in dirty:
-                    try:
-                        parsed = parse_file(fpath, conv, ag, kd)
-                    except Exception:
-                        errors += 1
-                        continue
-                    records.extend(parsed)
-                    self._entries[key] = (sig, parsed)
-                    self._serialized[key] = {
-                        "sig": sig,
-                        "records": [_serialize_record(r) for r in parsed],
-                    }
-                    cache_changed = True
 
         links = self.get_side_question_links()
         if (
