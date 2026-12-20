@@ -24,20 +24,50 @@ const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
 const CACHE_TTL_MS = 1000;
+const MAX_CACHE_ENTRIES = 24;
 
-function stopWorker() {
-  if (workerProc && !workerProc.killed) {
-    try { workerProc.kill(); } catch {}
+function getMicroCache(key) {
+  const entry = microCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= CACHE_TTL_MS) {
+    microCache.delete(key);
+    return null;
   }
-  workerProc = null;
+  return entry.data;
 }
 
-function rejectAllPending(err) {
-  for (const [, entry] of pending) {
-    clearTimeout(entry.timer);
-    entry.reject(err);
+function setMicroCache(key, data) {
+  const now = Date.now();
+  for (const [k, v] of microCache) {
+    if (now - v.at >= CACHE_TTL_MS) microCache.delete(k);
   }
-  pending.clear();
+  if (microCache.has(key)) microCache.delete(key);
+  microCache.set(key, { at: now, data });
+  while (microCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = microCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    microCache.delete(oldestKey);
+  }
+}
+
+function stopWorker(targetProc = workerProc) {
+  if (!targetProc) return;
+  if (!targetProc.killed) {
+    try { targetProc.kill(); } catch {}
+  }
+  if (workerProc === targetProc) {
+    workerProc = null;
+  }
+}
+
+function rejectPendingFor(targetProc, err) {
+  for (const [id, entry] of pending) {
+    if (!targetProc || entry.proc === targetProc) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(err);
+    }
+  }
 }
 
 function ensureWorker() {
@@ -70,14 +100,12 @@ function ensureWorker() {
 
   proc.on("error", (err) => {
     if (workerProc === proc) workerProc = null;
-    rejectAllPending(err);
+    rejectPendingFor(proc, err);
   });
 
   proc.on("exit", (code) => {
     if (workerProc === proc) workerProc = null;
-    if (pending.size > 0) {
-      rejectAllPending(new Error((stderrBuf || `usage worker exited (${code})`).trim()));
-    }
+    rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
   });
 
   return proc;
@@ -90,14 +118,18 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
     const id = ++workerSeq;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error("usage query timed out"));
+      const err = new Error("usage query timed out");
+      err.workerProc = proc;
+      err.timedOut = true;
+      reject(err);
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { resolve, reject, timer, proc });
     try {
       proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
     } catch (err) {
       pending.delete(id);
       clearTimeout(timer);
+      err.workerProc = proc;
       reject(err);
     }
   });
@@ -114,10 +146,8 @@ async function queryReport({ period = "7d", start = "", end = "", source = "all"
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedModel}:${selectedQ}`;
 
-  const cached = microCache.get(key);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-    return cached.data;
-  }
+  const cached = getMicroCache(key);
+  if (cached) return cached;
   const existing = inflight.get(key);
   if (existing) return existing;
 
@@ -134,15 +164,23 @@ async function queryReport({ period = "7d", start = "", end = "", source = "all"
     };
     try {
       const data = await sendWorkerRequest(req);
-      microCache.set(key, { at: Date.now(), data });
+      setMicroCache(key, data);
       return data;
-    } catch {
-      stopWorker();
+    } catch (err) {
+      const failedProc = err?.workerProc;
+      const otherPendingOnSame = failedProc
+        ? [...pending.values()].some((entry) => entry.proc === failedProc)
+        : false;
+      if (failedProc && workerProc === failedProc && (!otherPendingOnSame || err?.timedOut)) {
+        stopWorker(failedProc);
+      }
       const data = await sendWorkerRequest(req);
-      microCache.set(key, { at: Date.now(), data });
+      setMicroCache(key, data);
       return data;
     } finally {
-      inflight.delete(key);
+      if (inflight.get(key) === run) {
+        inflight.delete(key);
+      }
     }
   })();
 
@@ -162,15 +200,27 @@ function readCachedFile(filePath) {
   return body;
 }
 
-function sendJson(res, status, value) {
+function sendJson(res, status, value, allowedOrigin = "") {
   const body = JSON.stringify(value);
-  res.writeHead(status, {
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
     "Content-Length": Buffer.byteLength(body),
-  });
+  };
+  if (allowedOrigin) {
+    headers["Access-Control-Allow-Origin"] = allowedOrigin;
+    headers["Vary"] = "Origin";
+  }
+  res.writeHead(status, headers);
   res.end(body);
+}
+
+function safeInlineJson(value) {
+  return JSON.stringify(value)
+    .replace(/<\//g, "<\\/")
+    .replace(/<!--/g, "<\\!--")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function sendStatic(res, filePath, type) {
@@ -195,19 +245,26 @@ async function sendHydratedIndex(res, url) {
     const start = url.searchParams.get("start") || "";
     const end = url.searchParams.get("end") || "";
     const source = url.searchParams.get("source") || "all";
+    const model = url.searchParams.get("model") || "";
+    const q = url.searchParams.get("q") || "";
     const limit = url.searchParams.get("limit") || 400;
     const t0 = Date.now();
     // Wait up to 220ms for live worker data so initial render happens in 1 single HTTP roundtrip (0 waterfall!)
     let bootData = null;
+    let bootTimer = null;
     try {
       bootData = await Promise.race([
-        queryReport({ period, start, end, source, limit }),
-        new Promise((resolve) => setTimeout(() => resolve(null), 220)),
+        queryReport({ period, start, end, source, model, q, limit }),
+        new Promise((resolve) => {
+          bootTimer = setTimeout(() => resolve(null), 220);
+        }),
       ]);
-    } catch {}
+    } catch {} finally {
+      if (bootTimer) clearTimeout(bootTimer);
+    }
     const bootMs = Math.max(1, Date.now() - t0);
     const bootScript = bootData
-      ? `<script>window.__BOOT_DATA__=${JSON.stringify(bootData).replace(/<\//g, "<\\/")};window.__BOOT_MS__=${bootMs};</script>`
+      ? `<script>window.__BOOT_DATA__=${safeInlineJson(bootData)};window.__BOOT_MS__=${bootMs};</script>`
       : "";
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Gemini 用量</title><link rel="icon" href="icon.svg" type="image/svg+xml"><style>${css}</style></head><body><div id="app"></div>${bootScript}<script>${js}</script></body></html>`;
     const buf = Buffer.from(html, "utf8");
@@ -228,8 +285,19 @@ export async function startServer({ port = 3498 } = {}) {
     void queryReport({ period: "7d", source: "all", limit: 400 }).catch(() => {});
   });
 
+  const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${port}`}`);
+    } catch {
+      sendJson(res, 400, { error: "invalid request url" });
+      return;
+    }
+    const reqOrigin = typeof req.headers.origin === "string" && allowedOrigins.has(req.headers.origin)
+      ? req.headers.origin
+      : "";
     if (url.pathname === "/api/data") {
       try {
         const data = await queryReport({
@@ -241,14 +309,14 @@ export async function startServer({ port = 3498 } = {}) {
           q: url.searchParams.get("q") || "",
           limit: url.searchParams.get("limit") || 400,
         });
-        sendJson(res, 200, data);
+        sendJson(res, 200, data, reqOrigin);
       } catch (error) {
-        sendJson(res, 500, { error: error?.message || String(error) });
+        sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
       }
       return;
     }
     if (url.pathname === "/api/health") {
-      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true });
+      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true }, reqOrigin);
       return;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
@@ -263,11 +331,15 @@ export async function startServer({ port = 3498 } = {}) {
     if (url.pathname === "/icon.svg") {
       return sendStatic(res, PAGE_ICON, "image/svg+xml");
     }
-    sendJson(res, 404, { error: "not found" });
+    sendJson(res, 404, { error: "not found" }, reqOrigin);
   });
 
-  server.on("close", () => { stopWorker(); });
-  process.once("exit", () => { stopWorker(); });
+  const onProcessExit = () => { stopWorker(); };
+  process.once("exit", onProcessExit);
+  server.on("close", () => {
+    process.removeListener("exit", onProcessExit);
+    stopWorker();
+  });
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -277,5 +349,10 @@ export async function startServer({ port = 3498 } = {}) {
     });
   });
 
-  return { port, url: `http://127.0.0.1:${port}/` };
+  const stop = () => new Promise((resolve) => {
+    stopWorker();
+    server.close(() => resolve());
+  });
+
+  return { port, url: `http://127.0.0.1:${port}/`, server, stop };
 }

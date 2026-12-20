@@ -47,10 +47,11 @@ async function boot() {
     initialPeriod: "7d",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, limit, model, q }) => {
+    fetchData: async ({ period, start, end, source, limit, model, q }) => {
       const args = { period, limit };
       if (start) args.start = start;
       if (end) args.end = end;
+      if (source && source !== "all") args.source = source;
       if (model) args.model = model;
       if (q) args.q = q;
       const res = await app.callServerTool({
@@ -76,6 +77,7 @@ async function boot() {
     receivedInput = true;
     if (args) {
       if (args.period) dashboard.getState().period = args.period;
+      if (args.source) dashboard.getState().source = args.source;
       if (args.start) {
         dashboard.getState().customStart = args.start;
         dashboard.getState().period = "custom";

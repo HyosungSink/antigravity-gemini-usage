@@ -4,6 +4,7 @@ const params = new URLSearchParams(location.search);
 const lang = params.get("lang") || navigator.language || "zh";
 const themeParam = params.get("theme");
 const periodParam = params.get("period") || "7d";
+const sourceParam = params.get("source") || "all";
 const startParam = params.get("start") || "";
 const endParam = params.get("end") || "";
 
@@ -12,17 +13,19 @@ const dashboard = createUsageDashboard(mount, {
   initialLang: lang,
   initialTheme: themeParam === "dark" || themeParam === "light" ? themeParam : null,
   initialPeriod: startParam || endParam ? "custom" : (["today", "7d", "30d", "all", "custom"].includes(periodParam) ? periodParam : "7d"),
+  initialSource: ["all", "app", "cli"].includes(sourceParam) ? sourceParam : "all",
   initialStart: startParam,
   initialEnd: endParam,
   defaultLimit: 400,
   showThemeToggle: true,
-  fetchData: async ({ period, start, end, limit, model, q }) => {
+  fetchData: async ({ period, start, end, source, limit, model, q }) => {
     const qs = new URLSearchParams({
       period: period || "7d",
       limit: String(limit || 400),
     });
     if (start) qs.set("start", start);
     if (end) qs.set("end", end);
+    if (source && source !== "all") qs.set("source", source);
     if (model) qs.set("model", model);
     if (q) qs.set("q", q);
     const res = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });

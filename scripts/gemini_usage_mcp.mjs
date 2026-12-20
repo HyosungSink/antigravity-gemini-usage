@@ -19,27 +19,59 @@ function cleanDate(value) {
   return typeof value === "string" && DATE_RE.test(value.trim()) ? value.trim() : "";
 }
 
-// --- Persistent async Python worker with coalescing & micro-cache ---
+// --- Persistent async Python worker with coalescing & bounded micro-cache ---
 let workerProc = null;
 let workerSeq = 0;
+let warmupStarted = false;
 const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
 const CACHE_TTL_MS = 1200;
+const MAX_CACHE_ENTRIES = 24;
+const TRAJECTORY_PAYLOAD_LIMIT_BYTES = 750 * 1024;
 
-function stopWorker() {
-  if (workerProc && !workerProc.killed) {
-    try { workerProc.kill(); } catch {}
+function getMicroCache(key) {
+  const entry = microCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= CACHE_TTL_MS) {
+    microCache.delete(key);
+    return null;
   }
-  workerProc = null;
+  return entry.data;
 }
 
-function rejectAllPending(err) {
-  for (const [, entry] of pending) {
-    clearTimeout(entry.timer);
-    entry.reject(err);
+function setMicroCache(key, data) {
+  const now = Date.now();
+  for (const [k, v] of microCache) {
+    if (now - v.at >= CACHE_TTL_MS) microCache.delete(k);
   }
-  pending.clear();
+  if (microCache.has(key)) microCache.delete(key);
+  microCache.set(key, { at: now, data });
+  while (microCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = microCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    microCache.delete(oldestKey);
+  }
+}
+
+function stopWorker(targetProc = workerProc) {
+  if (!targetProc) return;
+  if (!targetProc.killed) {
+    try { targetProc.kill(); } catch {}
+  }
+  if (workerProc === targetProc) {
+    workerProc = null;
+  }
+}
+
+function rejectPendingFor(targetProc, err) {
+  for (const [id, entry] of pending) {
+    if (!targetProc || entry.proc === targetProc) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(err);
+    }
+  }
 }
 
 function ensureWorker() {
@@ -72,14 +104,12 @@ function ensureWorker() {
 
   proc.on("error", (err) => {
     if (workerProc === proc) workerProc = null;
-    rejectAllPending(err);
+    rejectPendingFor(proc, err);
   });
 
   proc.on("exit", (code) => {
     if (workerProc === proc) workerProc = null;
-    if (pending.size > 0) {
-      rejectAllPending(new Error((stderrBuf || `usage worker exited (${code})`).trim()));
-    }
+    rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
   });
 
   return proc;
@@ -92,14 +122,18 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
     const id = ++workerSeq;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error("usage query timed out"));
+      const err = new Error("usage query timed out");
+      err.workerProc = proc;
+      err.timedOut = true;
+      reject(err);
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { resolve, reject, timer, proc });
     try {
       proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
     } catch (err) {
       pending.delete(id);
       clearTimeout(timer);
+      err.workerProc = proc;
       reject(err);
     }
   });
@@ -116,10 +150,8 @@ async function queryUsage({ period = "7d", start = "", end = "", source = "all",
   const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedModel}:${selectedQ}`;
 
   if (!bypassCache) {
-    const cached = microCache.get(key);
-    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-      return cached.data;
-    }
+    const cached = getMicroCache(key);
+    if (cached) return cached;
     const existing = inflight.get(key);
     if (existing) return existing;
   }
@@ -137,20 +169,38 @@ async function queryUsage({ period = "7d", start = "", end = "", source = "all",
     };
     try {
       const data = await sendWorkerRequest(req);
-      microCache.set(key, { at: Date.now(), data });
+      setMicroCache(key, data);
       return data;
-    } catch {
-      stopWorker();
+    } catch (err) {
+      // Only recycle the failed worker when no other concurrent requests are still active on it,
+      // or when the process itself already exited/timed out.
+      const failedProc = err?.workerProc;
+      const otherPendingOnSame = failedProc
+        ? [...pending.values()].some((entry) => entry.proc === failedProc)
+        : false;
+      if (failedProc && workerProc === failedProc && (!otherPendingOnSame || err?.timedOut)) {
+        stopWorker(failedProc);
+      }
       const data = await sendWorkerRequest(req);
-      microCache.set(key, { at: Date.now(), data });
+      setMicroCache(key, data);
       return data;
     } finally {
-      inflight.delete(key);
+      if (inflight.get(key) === run) {
+        inflight.delete(key);
+      }
     }
   })();
 
-  inflight.set(key, run);
+  if (!bypassCache) {
+    inflight.set(key, run);
+  }
   return run;
+}
+
+function triggerWarmup() {
+  if (warmupStarted) return;
+  warmupStarted = true;
+  setImmediate(() => { void queryUsage({ period: "7d", source: "all", limit: 250 }).catch(() => {}); });
 }
 
 // --- Cached self-contained HTML loader (<1ms on resources/read) ---
@@ -204,7 +254,10 @@ function reportMarkdown(data) {
     "| --- | ---: | ---: | ---: | ---: |",
   ];
   for (const item of data.models || []) {
-    lines.push(`| ${item.model} | ${item.requests} | ${compact(item.tokens)} | ${percent(item.cache_hit)} | ${money(item.cost)} |`);
+    const costStr = item.cost_known > 0
+      ? `${money(item.cost)}${item.cost_unknown ? "+" : ""}`
+      : "—";
+    lines.push(`| ${item.model} | ${item.requests} | ${compact(item.tokens)} | ${percent(item.cache_hit)} | ${costStr} |`);
   }
   lines.push("", "> 费用是本地估算，Google 服务端剩余额度没有被查询。");
   if (data.side_question_duplicates) {
@@ -271,8 +324,7 @@ const uiResource = {
 async function handle(message) {
   if (!message || typeof message !== "object") return;
   if (message.method === "notifications/initialized") {
-    // Warm up Python worker asynchronously in background so first view open is instant
-    setImmediate(() => { void queryUsage({ period: "7d", source: "all", limit: 250 }).catch(() => {}); });
+    triggerWarmup();
     return;
   }
   if (message.method === "initialize") {
@@ -325,11 +377,21 @@ async function handle(message) {
           source: args.source || "all",
           limit: 250,
         });
-        send(result(message.id, {
+        let structured = data;
+        if (Buffer.byteLength(JSON.stringify(structured), "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
+          structured = { ...data, requests: (data.requests || []).slice(0, 50) };
+          if (Buffer.byteLength(JSON.stringify(structured), "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
+            structured = undefined;
+          }
+        }
+        const payload = {
           content: [{ type: "text", text: reportMarkdown(data) }],
-          structuredContent: data,
           _meta: { ui: { resourceUri: RESOURCE_URI } },
-        }));
+        };
+        if (structured !== undefined) {
+          payload.structuredContent = structured;
+        }
+        send(result(message.id, payload));
         return;
       }
       if (name === appDataTool.name) {
@@ -344,7 +406,7 @@ async function handle(message) {
           bypassCache: true,
         });
         send(result(message.id, {
-          content: [{ type: "text", text: JSON.stringify(data) }],
+          content: [{ type: "text", text: JSON.stringify({ ok: true, requests: data.totals?.requests || 0 }) }],
           structuredContent: data,
         }));
         return;
@@ -379,4 +441,4 @@ process.on("exit", () => { stopWorker(); });
 
 // Eagerly preload HTML and warm Python worker right at process start (parallel with MCP handshake)
 loadAppHtml();
-setImmediate(() => { void queryUsage({ period: "7d", source: "all", limit: 250 }).catch(() => {}); });
+triggerWarmup();

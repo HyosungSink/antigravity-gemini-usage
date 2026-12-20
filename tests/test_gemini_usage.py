@@ -420,6 +420,182 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(len(by_query["requests"]), 1)
         self.assertEqual(by_query["requests"][0]["model"], "gemini-4-argon-trial")
 
+    def test_checkpointed_wal_readonly_safety_and_step23_and_pure_tool_speed(self):
+        import sqlite3
+
+        def varint(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def f_bytes(num, payload):
+            return varint((num << 3) | 2) + varint(len(payload)) + payload
+
+        def f_varint(num, val):
+            return varint((num << 3) | 0) + varint(val)
+
+        def pb_ts(sec):
+            return f_varint(1, sec)
+
+        def make_step_blob(t_start, t_first, t_end, inp, out, cr, resp, gen_idx):
+            usage = f_varint(2, inp) + f_varint(3, out) + f_varint(5, cr) + f_bytes(11, resp.encode("utf-8"))
+            gen_msg = f_varint(3, gen_idx)
+            return (
+                f_bytes(1, pb_ts(t_start))
+                + f_bytes(6, pb_ts(t_first))
+                + f_bytes(7, pb_ts(t_end))
+                + f_bytes(9, usage)
+                + f_bytes(20, gen_msg)
+            )
+
+        # gen_metadata with field 21 BEFORE field 19 (must prefer 19!) and another with only field 21
+        gm0 = f_bytes(1, f_bytes(21, b"Gemini Neon (XHigh)") + f_bytes(19, b"gemini-4-neon"))
+        gm1 = f_bytes(1, f_bytes(21, b"Gemini 4 Neon (High)"))
+        self.assertEqual(module.protobuf_model(gm0), "gemini-4-neon")
+        self.assertEqual(module.protobuf_model(gm1), "Gemini 4 Neon (High)")
+        self.assertEqual(module.normalize_model("Gemini 4 Neon (High)"), "gemini-4-neon")
+        self.assertEqual(module.normalize_model("Gemini Neon (XHigh)"), "gemini-4-neon")
+        self.assertEqual(module.normalize_model("Orchestrator (Argon)"), "gemini-4-argon")
+        self.assertEqual(module.extract_effort("Gemini 4 Neon (High)"), "high")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = "wal-audit-conv"
+            jf = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            jf.parent.mkdir(parents=True)
+            entries = [
+                # Pure tool_calls step: ttft=69s, dur=70s, out=7000 -> e2e speed=100 tok/s, ttft_ms=0
+                {
+                    "step_index": 10,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(1700000100, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 10000,
+                    "output_tokens": 7000,
+                    "tool_calls": [{"name": "write_file"}],
+                },
+                # SYSTEM CHECKPOINT (step_type=23) with no JSONL model -> enriched from gm1 ("Gemini 4 Neon (High)")
+                {
+                    "step_index": 20,
+                    "source": "SYSTEM",
+                    "type": "CHECKPOINT",
+                    "created_at": datetime.fromtimestamp(1700000500, timezone.utc).isoformat(),
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 250000,
+                    "output_tokens": 3000,
+                },
+                # Rolled-back calls reusing step_index=30 minutes apart, with empty raw_model -> BOTH kept & inherited!
+                {
+                    "step_index": 30,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(1700000800, timezone.utc).isoformat(),
+                    "input_tokens": 2000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 300,
+                },
+                {
+                    "step_index": 30,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(1700001400, timezone.utc).isoformat(),
+                    "input_tokens": 2100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 350,
+                },
+            ]
+            jf.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+
+            db = root / "conversations" / f"{conv_id}.db"
+            db.parent.mkdir(parents=True)
+            con = sqlite3.connect(db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+            con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
+            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (gm0,))
+            con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (gm1,))
+            con.execute("INSERT INTO steps VALUES (10, 15, ?)", (make_step_blob(1700000100, 1700000169, 1700000170, 1000, 7000, 10000, "resp-tool", 0),))
+            con.execute("INSERT INTO steps VALUES (20, 23, ?)", (make_step_blob(1700000500, 1700000505, 1700000520, 5000, 3000, 250000, "resp-ck", 1),))
+            con.commit()
+            # Cleanly checkpoint and close so -wal and -shm are absent (exact Antigravity idle WAL state!)
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            for suf in ("-wal", "-shm"):
+                p = Path(f"{db}{suf}")
+                if p.exists():
+                    p.unlink()
+
+            before_files = sorted(p.name for p in db.parent.iterdir())
+            before_stat = (db.stat().st_mtime_ns, db.stat().st_size)
+
+            recs, cacheable = module._parse_file_checked(jf, conv_id, "Antigravity", "app")
+            after_files = sorted(p.name for p in db.parent.iterdir())
+            after_stat = (db.stat().st_mtime_ns, db.stat().st_size)
+
+            # ZERO side effects on Antigravity DB directory!
+            self.assertEqual(before_files, after_files)
+            self.assertEqual(before_stat, after_stat)
+            self.assertTrue(cacheable)
+
+            recs.sort(key=lambda r: r["ts"])
+            self.assertEqual(len(recs), 4)
+
+            # 1. Pure tool_calls: e2e speed = 7000 / 70s = 100 tok/s, ttft_ms = 0
+            r_tool = recs[0]
+            self.assertEqual(r_tool["step"], 10)
+            self.assertEqual(r_tool["ttft_ms"], 0)
+            self.assertEqual(r_tool["duration_ms"], 70000)
+            self.assertAlmostEqual(r_tool["speed"], 100.0, places=1)
+
+            # 2. CHECKPOINT (step_type=23): model normalized from sfield 21 -> gemini-4-neon, >200K tiered cost!
+            r_ck = recs[1]
+            self.assertEqual(r_ck["step"], 20)
+            self.assertEqual(r_ck["model"], "gemini-4-neon")
+            self.assertEqual(r_ck["raw_model"], "checkpoint")
+            self.assertEqual(r_ck["ttft_ms"], 5000)
+            self.assertAlmostEqual(r_ck["speed"], 200.0, places=1)
+            # >200K long-context rates for gemini-4-neon: in=6.0, out=22.5, cr=0.30
+            expected_ck_cost = (5000 * 6.0 + 3000 * 22.5 + 250000 * 0.30) / 1_000_000
+            self.assertAlmostEqual(r_ck["cost"], expected_ck_cost, places=6)
+
+            # 3. Both rolled-back step=30 calls preserved AND inherited gemini-4-neon from neighbor
+            self.assertEqual(recs[2]["output"], 300)
+            self.assertEqual(recs[3]["output"], 350)
+            self.assertEqual(recs[2]["model"], "gemini-4-neon")
+            self.assertEqual(recs[3]["model"], "gemini-4-neon")
+
+            # 4. Aggregate weighted speed uses dur_ms for pure tool call (70s) + decode_ms for ck (15s) = 10000/85s
+            agg = module.aggregate(recs, "all", "all")
+            self.assertEqual(agg["totals"]["requests"], 4)
+            self.assertAlmostEqual(agg["totals"]["avg_speed"], round(10000 / 85.0, 1), places=1)
+            self.assertEqual(agg["totals"]["avg_ttft_ms"], 5000)  # Pure tool_call did NOT pollute avg_ttft_ms!
+
+    def test_tiered_pricing_argon_trial_markdown_unpriced_and_global_fork_dedup(self):
+        # Standard <=200K vs Long >200K pricing
+        std_cost = module.record_cost("gemini-4-argon-trial", 100_000, 10_000, 100_000, 0)
+        long_cost = module.record_cost("gemini-4-argon-trial", 100_001, 10_000, 100_000, 0)
+        self.assertIsNotNone(std_cost)
+        self.assertAlmostEqual(std_cost, (100_000 * 4.0 + 10_000 * 20.0 + 100_000 * 0.2) / 1_000_000, places=6)
+        self.assertAlmostEqual(long_cost, (100_001 * 8.0 + 10_000 * 30.0 + 100_000 * 0.4) / 1_000_000, places=6)
+
+        # Global cross-conversation response_id dedup even with empty annotation links
+        now = datetime.now().astimezone()
+        r1 = {"time": now, "ts": now.timestamp(), "day": now.date().isoformat(), "agent": "Antigravity", "kind": "app", "conversation": "main-a", "step": 1, "model": "gemini-4-helium", "raw_model": "", "effort": "", "input": 100, "output": 50, "cache_read": 0, "cache_write": 0, "cost": None, "ttft_ms": 0, "duration_ms": 0, "speed": 0.0, "response": "shared-resp-id"}
+        r2 = {**r1, "conversation": "fork-b"}
+        kept, removed = module.deduplicate_side_questions([r1, r2], {})
+        self.assertEqual(removed, 1)
+        self.assertEqual(len(kept), 1)
+
+        # Markdown renders "—" instead of "$0.000" for unpriced models
+        agg = module.aggregate(kept, "all", "all")
+        md = module.markdown(agg, 1, 0, 0)
+        self.assertIn("| gemini-4-helium | 1 | 150 | 0.00% | — |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

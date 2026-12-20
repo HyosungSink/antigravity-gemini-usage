@@ -26,33 +26,97 @@ from typing import Any
 from urllib.parse import quote
 
 
+LONG_CONTEXT_THRESHOLD = 200_000
 PRICES: dict[str, dict[str, float]] = {
-    "gemini-4-hydrogen": {"input": 1.5, "output": 7.5, "cache_read": 0.075, "cache_write": 1.5},
-    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_write": 3.0},
-    "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
-    "gemini-4-argon": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
+    "gemini-4-hydrogen": {
+        "input": 1.5,
+        "output": 7.5,
+        "cache_read": 0.075,
+        "cache_write": 1.5,
+        "input_long": 3.0,
+        "output_long": 11.25,
+        "cache_read_long": 0.15,
+        "cache_write_long": 3.0,
+    },
+    "gemini-4-neon": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.15,
+        "cache_write": 3.0,
+        "input_long": 6.0,
+        "output_long": 22.5,
+        "cache_read_long": 0.30,
+        "cache_write_long": 6.0,
+    },
+    "gemini-4-carbon": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.2,
+        "cache_write": 4.0,
+        "input_long": 8.0,
+        "output_long": 30.0,
+        "cache_read_long": 0.4,
+        "cache_write_long": 8.0,
+    },
+    "gemini-4-argon": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.2,
+        "cache_write": 4.0,
+        "input_long": 8.0,
+        "output_long": 30.0,
+        "cache_read_long": 0.4,
+        "cache_write_long": 8.0,
+    },
+    "gemini-4-argon-trial": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.2,
+        "cache_write": 4.0,
+        "input_long": 8.0,
+        "output_long": 30.0,
+        "cache_read_long": 0.4,
+        "cache_write_long": 8.0,
+    },
 }
-EFFORT_SUFFIX = re.compile(r"-(?:tiered-)?(minimal|extra-low|low|medium|high|extra-high|xhigh)$", re.I)
+EFFORT_SUFFIX = re.compile(
+    r"(?:-(?:tiered-)?|\s*\()(minimal|extra-low|low|medium|high|extra-high|xhigh)\)?$",
+    re.I,
+)
 DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
+DISPLAY_MODEL_ALIASES: dict[str, str] = {
+    "gemini-neon": "gemini-4-neon",
+    "gemini-hydrogen": "gemini-4-hydrogen",
+    "gemini-carbon": "gemini-4-carbon",
+    "gemini-argon": "gemini-4-argon",
+    "gemini-helium": "gemini-4-helium",
+    "orchestrator-(argon)": "gemini-4-argon",
+    "orchestrator-(neon)": "gemini-4-neon",
+    "orchestrator-(carbon)": "gemini-4-carbon",
+    "orchestrator-(hydrogen)": "gemini-4-hydrogen",
+}
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 
 
 def extract_effort(raw: Any) -> str:
-    model = str(raw or "").strip().lower().replace(" ", "-")
-    if not model:
+    text = str(raw or "").strip().lower()
+    if not text:
         return ""
-    match = EFFORT_SUFFIX.search(model)
+    match = EFFORT_SUFFIX.search(text)
     return match.group(1) if match else ""
 
 
 def normalize_model(raw: Any) -> str:
-    model = str(raw or "").strip().lower().replace(" ", "-")
-    if not model:
+    text = str(raw or "").strip().lower()
+    if not text:
         return "unknown"
-    model = EFFORT_SUFFIX.sub("", model)
+    text = EFFORT_SUFFIX.sub("", text).strip()
+    model = re.sub(r"\s+", "-", text)
+    if model in DISPLAY_MODEL_ALIASES:
+        return DISPLAY_MODEL_ALIASES[model]
     match = DEPLOYMENT_SUFFIX.match(model)
     return match.group(1) if match else model
 
@@ -198,32 +262,34 @@ def protobuf_time(data: bytes) -> datetime | None:
 
 
 def protobuf_model(data: bytes) -> str:
+    fallback_22 = ""
+    fallback_21 = ""
     offset = 0
     n = len(data)
     while offset < n:
         tag_item = _read_varint_pos(data, offset, n)
         if tag_item is None:
-            return ""
+            break
         tag, offset = tag_item
         field = tag >> 3
         wire = tag & 7
         if field == 0:
-            return ""
+            break
         if wire == 0:
             val_item = _read_varint_pos(data, offset, n)
             if val_item is None:
-                return ""
+                break
             _, offset = val_item
         elif wire == 1:
             offset += 8
         elif wire == 2:
             len_item = _read_varint_pos(data, offset, n)
             if len_item is None:
-                return ""
+                break
             length, offset = len_item
             end = offset + length
             if end > n:
-                return ""
+                break
             if field == 1:
                 so = offset
                 while so < end:
@@ -256,7 +322,12 @@ def protobuf_model(data: bytes) -> str:
                             except UnicodeDecodeError:
                                 name = ""
                             if name:
-                                return name
+                                if sfield == 19:
+                                    return name
+                                if sfield == 22 and not fallback_22:
+                                    fallback_22 = name
+                                elif sfield == 21 and not fallback_21:
+                                    fallback_21 = name
                         so = send
                     elif swire == 5:
                         so += 4
@@ -266,8 +337,8 @@ def protobuf_model(data: bytes) -> str:
         elif wire == 5:
             offset += 4
         else:
-            return ""
-    return ""
+            break
+    return fallback_22 or fallback_21
 
 
 def protobuf_step(data: bytes) -> dict[str, Any] | None:
@@ -308,6 +379,7 @@ def protobuf_step(data: bytes) -> dict[str, Any] | None:
             elif field == 9:
                 usage_bounds = (offset, end)
             elif field == 20:
+                result["generation"] = 0
                 so = offset
                 while so < end:
                     stag_item = _read_varint_pos(data, so, end)
@@ -401,76 +473,126 @@ def _conversation_db_path(file: Path, conversation: str) -> Path | None:
     return file.parents[4] / "conversations" / f"{conversation}.db"
 
 
+def _wal_absent_or_empty(database: Path) -> bool:
+    """Return True only when a WAL DB has no live -shm and no non-empty -wal file."""
+    try:
+        if Path(f"{database}-shm").exists():
+            return False
+        wal = Path(f"{database}-wal")
+        if not wal.exists():
+            return True
+        return wal.stat().st_size == 0
+    except OSError:
+        return False
+
+
+def _query_database_connection(
+    connection: sqlite3.Connection, needed_steps: set[int] | None
+) -> dict[int, dict[str, Any]]:
+    connection.execute("PRAGMA query_only=ON")
+    connection.execute("PRAGMA busy_timeout=2500")
+    output: dict[int, dict[str, Any]] = {}
+    needed_gens: set[int] = set()
+
+    if needed_steps is None:
+        rows = connection.execute(
+            "SELECT idx, metadata FROM steps WHERE step_type IN (15, 23) AND metadata IS NOT NULL ORDER BY idx"
+        )
+        for index, data in rows:
+            if not isinstance(data, bytes):
+                continue
+            info = protobuf_step(data)
+            if not info:
+                continue
+            if "generation" in info:
+                needed_gens.add(int(info["generation"]))
+            output[int(index)] = info
+    else:
+        sorted_steps = sorted(needed_steps)
+        for start in range(0, len(sorted_steps), SQLITE_IN_CHUNK):
+            chunk = sorted_steps[start : start + SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                f"SELECT idx, metadata FROM steps WHERE idx IN ({placeholders}) AND step_type IN (15, 23) AND metadata IS NOT NULL",
+                chunk,
+            )
+            for index, data in rows:
+                if not isinstance(data, bytes):
+                    continue
+                info = protobuf_step(data)
+                if not info:
+                    continue
+                if "generation" in info:
+                    needed_gens.add(int(info["generation"]))
+                output[int(index)] = info
+
+    if output and needed_gens:
+        generations: dict[int, str] = {}
+        sorted_gens = sorted(needed_gens)
+        for start in range(0, len(sorted_gens), SQLITE_IN_CHUNK):
+            chunk = sorted_gens[start : start + SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                f"SELECT idx, data FROM gen_metadata WHERE idx IN ({placeholders}) AND data IS NOT NULL",
+                chunk,
+            )
+            for index, data in rows:
+                if isinstance(data, bytes):
+                    model = protobuf_model(data)
+                    if model:
+                        generations[int(index)] = model
+        for info in output.values():
+            if "generation" in info:
+                model = generations.get(int(info["generation"]), "")
+                if model:
+                    info["model"] = normalize_model(model)
+    return output
+
+
 def _database_info_checked(
-    file: Path, conversation: str, needed_steps: set[int] | None = None
+    file: Path, conversation: str, needed_steps: set[int] | None = None, kind: str = "app"
 ) -> tuple[dict[int, dict[str, Any]], bool]:
     database = _conversation_db_path(file, conversation)
     if database is None or not database.is_file():
-        return {}, False
+        # If an app conversation was modified very recently, its DB may not have flushed yet;
+        # otherwise (older or DB-less transcript) treat as cacheable so we don't thrash cache.
+        if kind == "app":
+            try:
+                if time.time() - file.stat().st_mtime < RECENT_VOLATILE_SEC:
+                    return {}, False
+            except OSError:
+                return {}, False
+        return {}, True
     if needed_steps is not None and not needed_steps:
         return {}, True
 
-    uri = f"file:{quote(str(database))}?mode=ro"
+    quoted = quote(str(database))
+    ro_uri = f"file:{quoted}?mode=ro"
+    immutable_uri = f"file:{quoted}?mode=ro&immutable=1"
+
     for attempt in range(2):
         connection = None
         try:
-            connection = sqlite3.connect(uri, uri=True, timeout=2.5)
-            connection.execute("PRAGMA query_only=ON")
-            connection.execute("PRAGMA busy_timeout=2500")
-            output: dict[int, dict[str, Any]] = {}
-            needed_gens: set[int] = set()
-
-            if needed_steps is None:
-                rows = connection.execute(
-                    "SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx"
-                )
-                for index, data in rows:
-                    if not isinstance(data, bytes):
-                        continue
-                    info = protobuf_step(data)
-                    if not info:
-                        continue
-                    needed_gens.add(int(info.get("generation", 0)))
-                    output[int(index)] = info
-            else:
-                sorted_steps = sorted(needed_steps)
-                for start in range(0, len(sorted_steps), SQLITE_IN_CHUNK):
-                    chunk = sorted_steps[start : start + SQLITE_IN_CHUNK]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = connection.execute(
-                        f"SELECT idx, metadata FROM steps WHERE idx IN ({placeholders}) AND step_type = 15 AND metadata IS NOT NULL",
-                        chunk,
-                    )
-                    for index, data in rows:
-                        if not isinstance(data, bytes):
-                            continue
-                        info = protobuf_step(data)
-                        if not info:
-                            continue
-                        needed_gens.add(int(info.get("generation", 0)))
-                        output[int(index)] = info
-
-            if output and needed_gens:
-                generations: dict[int, str] = {}
-                sorted_gens = sorted(needed_gens)
-                for start in range(0, len(sorted_gens), SQLITE_IN_CHUNK):
-                    chunk = sorted_gens[start : start + SQLITE_IN_CHUNK]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = connection.execute(
-                        f"SELECT idx, data FROM gen_metadata WHERE idx IN ({placeholders}) AND data IS NOT NULL",
-                        chunk,
-                    )
-                    for index, data in rows:
-                        if isinstance(data, bytes):
-                            model = protobuf_model(data)
-                            if model:
-                                generations[int(index)] = model
-                for info in output.values():
-                    model = generations.get(int(info.get("generation", 0)), "")
-                    if model:
-                        info["model"] = normalize_model(model)
-            return output, True
+            connection = sqlite3.connect(ro_uri, uri=True, timeout=2.5)
+            return _query_database_connection(connection, needed_steps), True
         except sqlite3.OperationalError:
+            # Cleanly checkpointed WAL DBs have no -wal/-shm, so SQLite rejects ?mode=ro
+            # because it cannot create -shm read-only. Using immutable=1 ONLY when -wal/-shm
+            # are absent/empty performs passive pread() with zero writes and zero file locks,
+            # guaranteeing we never touch or disrupt Antigravity's files.
+            if _wal_absent_or_empty(database):
+                imm_conn = None
+                try:
+                    imm_conn = sqlite3.connect(immutable_uri, uri=True, timeout=2.5)
+                    return _query_database_connection(imm_conn, needed_steps), True
+                except (OSError, sqlite3.Error, ValueError):
+                    return {}, False
+                finally:
+                    if imm_conn is not None:
+                        try:
+                            imm_conn.close()
+                        except sqlite3.Error:
+                            pass
             if attempt == 0:
                 time.sleep(0.05)
                 continue
@@ -491,16 +613,19 @@ def database_info(file: Path, conversation: str, needed_steps: set[int] | None =
     return info
 
 
-def transcript_files() -> list[tuple[Path, str, str, str]]:
+def _antigravity_roots() -> list[tuple[Path, str, str]]:
     home = Path.home()
-    roots = [
+    return [
         (home / ".gemini" / "antigravity", "Antigravity", "app"),
         (home / ".gemini" / "antigravity-insiders", "Antigravity Insiders", "app"),
         (home / ".gemini" / "antigravity-cli", "Antigravity CLI", "cli"),
         (home / ".gemini" / "antigravity-acp", "Antigravity ACP", "cli"),
     ]
+
+
+def transcript_files() -> list[tuple[Path, str, str, str]]:
     files: list[tuple[Path, str, str, str]] = []
-    for root, agent, kind in roots:
+    for root, agent, kind in _antigravity_roots():
         brain = root / "brain"
         try:
             with os.scandir(brain) as entries:
@@ -519,16 +644,21 @@ def record_cost(model: str, inp: int, out: int, cache_read: int, cache_write: in
     price = PRICES.get(model)
     if not price:
         return None
+    is_long = (inp + cache_read + cache_write) > LONG_CONTEXT_THRESHOLD
+    in_rate = price["input_long"] if is_long and "input_long" in price else price["input"]
+    out_rate = price["output_long"] if is_long and "output_long" in price else price["output"]
+    cr_rate = price["cache_read_long"] if is_long and "cache_read_long" in price else price["cache_read"]
+    cw_rate = price["cache_write_long"] if is_long and "cache_write_long" in price else price["cache_write"]
     return (
-        inp * price["input"]
-        + out * price["output"]
-        + cache_read * price["cache_read"]
-        + cache_write * price["cache_write"]
+        inp * in_rate
+        + out * out_rate
+        + cache_read * cr_rate
+        + cache_write * cw_rate
     ) / 1_000_000
 
 
 def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) -> tuple[list[dict[str, Any]], bool]:
-    candidates: list[tuple[dict[str, Any], datetime, Any]] = []
+    candidates: list[tuple[dict[str, Any], datetime, Any, bool]] = []
     needed_steps: set[int] = set()
     try:
         with file.open("rb") as handle:
@@ -539,7 +669,9 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                     item = json.loads(raw_line)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
-                if item.get("source") != "MODEL":
+                src = item.get("source")
+                is_checkpoint = src == "SYSTEM" and item.get("type") == "CHECKPOINT"
+                if src != "MODEL" and not is_checkpoint:
                     continue
                 at = parse_time(item.get("created_at"))
                 if at is None:
@@ -547,22 +679,25 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                 step = item.get("step_index")
                 if isinstance(step, int):
                     needed_steps.add(step)
-                candidates.append((item, at, step))
+                candidates.append((item, at, step, is_checkpoint))
     except OSError:
         return [], False
 
     if not candidates:
         return [], True
 
-    db_ok = True
-    if kind == "app" and needed_steps:
-        database, db_ok = _database_info_checked(file, conversation, needed_steps)
+    if needed_steps:
+        database, db_ok = _database_info_checked(file, conversation, needed_steps, kind=kind)
     else:
-        database = {}
+        database, db_ok = {}, True
+
     latest: dict[str, dict[str, Any]] = {}
-    for item, at, step in candidates:
+    step_slots: dict[int, list[str]] = {}
+    for item, at, step, is_checkpoint in candidates:
         raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
-        model = normalize_model(raw_model)
+        if not raw_model and is_checkpoint:
+            raw_model = "checkpoint"
+        model = normalize_model(raw_model) if raw_model and raw_model != "checkpoint" else "unknown"
         effort = extract_effort(raw_model)
         inp = number(item.get("input_tokens"))
         out = number(item.get("output_tokens"))
@@ -572,29 +707,49 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             continue
         candidate_db = database.get(step) if isinstance(step, int) else None
         # Guard against conversation rollback/retry step_index reuse:
-        # only enrich from DB when timestamp and output token count match the JSONL entry.
+        # only enrich from DB when timestamp and token counters match the JSONL entry.
         from_database = None
         if candidate_db and candidate_db.get("time") is not None:
             dt_sec = abs((candidate_db["time"] - at).total_seconds())
-            if dt_sec <= 5 and candidate_db.get("output", 0) == out:
+            if (
+                dt_sec <= 5
+                and candidate_db.get("output", 0) == out
+                and candidate_db.get("input", 0) == inp
+                and candidate_db.get("cache_read", 0) == cache_read
+            ):
                 from_database = candidate_db
         if from_database and from_database.get("model"):
             model = from_database["model"]
         if from_database and from_database.get("time"):
             at = from_database["time"]
+
+        # Pure tool_calls turns buffer function-call JSON arguments server-side until completion,
+        # so field 6 (first) arrives at the very end and decode_ms = dur - ttft becomes ~100-300ms.
+        # Measure those turns by end-to-end throughput (output / duration_ms) and omit distorted TTFT.
+        is_pure_tool = (
+            not is_checkpoint
+            and bool(item.get("tool_calls"))
+            and not item.get("content")
+            and not item.get("thinking")
+        )
         ttft_ms = 0
         duration_ms = 0
         speed = 0.0
         if from_database:
             first = from_database.get("first")
             ended = from_database.get("end")
-            if first and first >= at:
-                ttft_ms = round((first - at).total_seconds() * 1000)
             if ended and ended >= at:
                 duration_ms = round((ended - at).total_seconds() * 1000)
-                decode_ms = duration_ms - ttft_ms
-                if decode_ms >= 100:
-                    speed = out / (decode_ms / 1000)
+            if is_pure_tool:
+                if duration_ms >= 100 and out > 0:
+                    speed = out / (duration_ms / 1000)
+            else:
+                if first and first >= at:
+                    ttft_ms = round((first - at).total_seconds() * 1000)
+                if duration_ms > 0:
+                    decode_ms = duration_ms - ttft_ms
+                    if decode_ms >= 100 and out > 0:
+                        speed = out / (decode_ms / 1000)
         response = from_database.get("response") if from_database else ""
         record = {
             "time": at,
@@ -617,23 +772,80 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "speed": speed,
             "response": response,
         }
-        key = (
-            f"{conversation}:response:{response}"
-            if response
-            else f"{conversation}:{step}"
-            if isinstance(step, int)
-            else f"{conversation}:{at.isoformat()}"
-        )
-        latest[key] = record
+        if response:
+            if isinstance(step, int) and step in step_slots:
+                # Drop any superseded streaming progress line for the same step within <=5s
+                remaining_slots = []
+                for existing_key in step_slots[step]:
+                    prev = latest.get(existing_key)
+                    if (
+                        prev is not None
+                        and abs(prev["ts"] - record["ts"]) <= 5
+                        and prev["model"] == record["model"]
+                        and record["output"] >= prev["output"]
+                    ):
+                        latest.pop(existing_key, None)
+                    else:
+                        remaining_slots.append(existing_key)
+                step_slots[step] = remaining_slots
+            key = f"{conversation}:response:{response}"
+            latest[key] = record
+        elif isinstance(step, int):
+            # Merge streaming progress updates for the same step (<= 5s apart, same model, monotonic output),
+            # while keeping distinct rolled-back/retried calls that reuse the same step_index later.
+            matched_key = None
+            for existing_key in step_slots.get(step, ()):
+                prev = latest.get(existing_key)
+                if (
+                    prev is not None
+                    and abs(prev["ts"] - record["ts"]) <= 5
+                    and prev["model"] == record["model"]
+                    and record["output"] >= prev["output"]
+                ):
+                    matched_key = existing_key
+                    break
+            if matched_key is not None:
+                latest[matched_key] = record
+            else:
+                slot_idx = len(step_slots.get(step, ()))
+                key = f"{conversation}:{step}:{slot_idx}"
+                step_slots.setdefault(step, []).append(key)
+                latest[key] = record
+        else:
+            key = f"{conversation}:{at.isoformat()}"
+            latest[key] = record
 
     parsed_list = list(latest.values())
-    # If an app conversation was modified very recently and still has steps without DB timings
+    # If any record had empty raw_model (or checkpoint) and missed DB enrichment (e.g. rollback),
+    # inherit the model from the nearest chronologically resolved record in the same conversation.
+    if any(r["model"] == "unknown" for r in parsed_list):
+        resolved = sorted((r for r in parsed_list if r["model"] != "unknown"), key=lambda r: r["ts"])
+        if resolved:
+            resolved_ts = [r["ts"] for r in resolved]
+            for r in parsed_list:
+                if r["model"] != "unknown":
+                    continue
+                pos = bisect_left(resolved_ts, r["ts"])
+                if pos == 0:
+                    neighbor = resolved[0]
+                elif pos >= len(resolved):
+                    neighbor = resolved[-1]
+                else:
+                    before = resolved[pos - 1]
+                    after = resolved[pos]
+                    neighbor = before if (r["ts"] - before["ts"]) <= (after["ts"] - r["ts"]) else after
+                r["model"] = neighbor["model"]
+                r["cost"] = record_cost(r["model"], r["input"], r["output"], r["cache_read"], r["cache_write"])
+
+    # If a conversation with a matching DB has a RECENT step (<10m old) without DB timings yet
     # (Antigravity writes transcript_full.jsonl slightly before flushing conversations/<id>.db),
-    # mark it non-cacheable so subsequent refreshes automatically pick up flushed timings.
+    # mark it non-cacheable so subsequent refreshes automatically pick up flushed timings —
+    # without letting old permanently-rolled-back steps prevent caching.
     cacheable = db_ok
-    if cacheable and kind == "app" and any(r["duration_ms"] == 0 for r in parsed_list):
-        newest_ts = max(r["ts"] for r in parsed_list)
-        if time.time() - newest_ts < RECENT_VOLATILE_SEC:
+    now_ts = time.time()
+    if cacheable and any(r["duration_ms"] == 0 and (now_ts - r["ts"]) < RECENT_VOLATILE_SEC for r in parsed_list):
+        db_path = _conversation_db_path(file, conversation)
+        if db_path is not None and (db_path.is_file() or kind == "app"):
             cacheable = False
     return parsed_list, cacheable
 
@@ -655,8 +867,6 @@ def _stat_pair(path: Path | None) -> tuple[int, int]:
 
 def _file_signature(file: Path, conversation: str, kind: str) -> list[int]:
     j_mtime, j_size = _stat_pair(file)
-    if kind != "app":
-        return [j_mtime, j_size, 0, 0, 0, 0]
     db = _conversation_db_path(file, conversation)
     d_mtime, d_size = _stat_pair(db)
     wal = Path(f"{db}-wal") if db is not None else None
@@ -699,7 +909,7 @@ def _serialize_records_compact(
     return {"s": sig, "a": agent, "k": kind, "c": conversation, "r": rows}
 
 
-def _deserialize_entry_compact(entry: dict[str, Any], local_tz: Any) -> tuple[list[int], list[dict[str, Any]]] | None:
+def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[dict[str, Any]]] | None:
     sig = entry.get("s")
     rows = entry.get("r")
     agent = entry.get("a")
@@ -712,7 +922,8 @@ def _deserialize_entry_compact(entry: dict[str, Any], local_tz: Any) -> tuple[li
     fromtimestamp = datetime.fromtimestamp
     for row in rows:
         ts = float(row[0])
-        at = fromtimestamp(ts, timezone.utc).astimezone(local_tz)
+        # Use OS historical DST rules for each timestamp rather than a single fixed offset.
+        at = fromtimestamp(ts).astimezone()
         model = row[2]
         raw_model = row[3]
         inp = int(row[4])
@@ -745,13 +956,20 @@ def _deserialize_entry_compact(entry: dict[str, Any], local_tz: Any) -> tuple[li
     return sig, records
 
 
+def _current_tz_sig() -> tuple[Any, ...]:
+    now = datetime.now().astimezone()
+    return (time.tzname, time.timezone, time.altzone, now.utcoffset())
+
+
 class UsageStore:
     """In-memory + compact disk-backed incremental conversation cache."""
 
     def __init__(self, async_save: bool = False) -> None:
         self._async_save = async_save
         self._save_lock = threading.Lock()
+        self._save_gen = 0
         self._disk_loaded = False
+        self._tz_sig = _current_tz_sig()
         self._entries: dict[str, tuple[list[int], list[dict[str, Any]]]] = {}
         self._serialized: dict[str, dict[str, Any]] = {}
         self._links_sig: tuple[tuple[str, int, int], ...] | None = None
@@ -779,12 +997,11 @@ class UsageStore:
         files = payload.get("files")
         if not isinstance(files, dict):
             return
-        local_tz = datetime.now().astimezone().tzinfo
         for key, entry in files.items():
             if not isinstance(entry, dict):
                 continue
             try:
-                parsed = _deserialize_entry_compact(entry, local_tz)
+                parsed = _deserialize_entry_compact(entry)
             except (IndexError, KeyError, TypeError, ValueError, OSError):
                 continue
             if parsed is None:
@@ -792,8 +1009,10 @@ class UsageStore:
             self._entries[key] = parsed
             self._serialized[key] = entry
 
-    def _write_cache_bytes(self, cache_path: Path, data: str) -> None:
+    def _write_cache_bytes(self, cache_path: Path, data: str, gen: int | None = None) -> None:
         with self._save_lock:
+            if gen is not None and gen < self._save_gen:
+                return
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=str(cache_path.parent))
@@ -814,14 +1033,18 @@ class UsageStore:
         cache_path = _cache_file_path()
         if cache_path is None:
             return
+        self._save_gen += 1
+        gen = self._save_gen
         snapshot = {"version": CACHE_VERSION, "files": dict(self._serialized)}
         if self._async_save:
             def _bg_write() -> None:
+                if gen < self._save_gen:
+                    return
                 try:
                     data = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
                 except (TypeError, ValueError):
                     return
-                self._write_cache_bytes(cache_path, data)
+                self._write_cache_bytes(cache_path, data, gen=gen)
 
             threading.Thread(target=_bg_write, daemon=True).start()
         else:
@@ -829,24 +1052,27 @@ class UsageStore:
                 data = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
             except (TypeError, ValueError):
                 return
-            self._write_cache_bytes(cache_path, data)
+            self._write_cache_bytes(cache_path, data, gen=gen)
 
     def get_side_question_links(self) -> dict[str, set[str]]:
-        annotations = Path.home() / ".gemini" / "antigravity" / "annotations"
         sig_items: list[tuple[str, int, int]] = []
         paths: list[Path] = []
-        try:
-            with os.scandir(annotations) as entries:
-                for entry in entries:
-                    if not entry.name.endswith(".pbtxt"):
-                        continue
-                    try:
-                        st = entry.stat()
-                    except OSError:
-                        continue
-                    sig_items.append((entry.name, st.st_mtime_ns, st.st_size))
-                    paths.append(Path(entry.path))
-        except OSError:
+        for root, _, _ in _antigravity_roots():
+            annotations = root / "annotations"
+            try:
+                with os.scandir(annotations) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith(".pbtxt"):
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        sig_items.append((entry.path, st.st_mtime_ns, st.st_size))
+                        paths.append(Path(entry.path))
+            except OSError:
+                continue
+        if not paths:
             self._links_sig = ()
             self._links_cache = {}
             return {}
@@ -862,13 +1088,29 @@ class UsageStore:
                 continue
             children = set(SIDE_QUESTION_RE.findall(text))
             if children:
-                links[file.stem] = children
+                links.setdefault(file.stem, set()).update(children)
         self._links_sig = sig
         self._links_cache = links
         return links
 
+    def _refresh_local_days_if_tz_changed(self) -> bool:
+        tz_now = _current_tz_sig()
+        if tz_now == self._tz_sig:
+            return False
+        self._tz_sig = tz_now
+        fromtimestamp = datetime.fromtimestamp
+        for _, recs in self._entries.values():
+            for r in recs:
+                at = fromtimestamp(r["ts"]).astimezone()
+                r["time"] = at
+                r["day"] = at.date().isoformat()
+        self._dedup_cache = None
+        self._heatmap_cache.clear()
+        return True
+
     def load(self) -> tuple[list[dict[str, Any]], int, int, int]:
         self._load_disk_cache()
+        tz_changed = self._refresh_local_days_if_tz_changed()
         files = transcript_files()
         seen_keys: set[str] = set()
         dirty: list[tuple[str, list[int], Path, str, str, str]] = []
@@ -931,6 +1173,7 @@ class UsageStore:
         if (
             not dirty
             and not stale_keys
+            and not tz_changed
             and self._dedup_cache is not None
             and self._dedup_links_sig == self._links_sig
             and self._dedup_cache[1] == len(files)
@@ -1022,32 +1265,45 @@ def same_call(a: dict[str, Any], b: dict[str, Any]) -> bool:
 def deduplicate_side_questions(
     records: list[dict[str, Any]], links: dict[str, set[str]]
 ) -> tuple[list[dict[str, Any]], int]:
-    """Drop a Side question copy when its main conversation has the call."""
-    if not links:
-        return records, 0
-    relevant: set[str] = set(links.keys())
-    for children in links.values():
-        relevant.update(children)
-    by_conversation: dict[str, list[dict[str, Any]]] = {}
-    for record in records:
-        conv = record["conversation"]
-        if conv in relevant:
-            by_conversation.setdefault(conv, []).append(record)
-    if not by_conversation:
-        return records, 0
+    """Drop Side question / forked conversation copies when another conversation already has the call."""
     removed: set[int] = set()
-    for parent, children in links.items():
-        main = by_conversation.get(parent, [])
-        if not main:
+    if links:
+        relevant: set[str] = set(links.keys())
+        for children in links.values():
+            relevant.update(children)
+        by_conversation: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            conv = record["conversation"]
+            if conv in relevant:
+                by_conversation.setdefault(conv, []).append(record)
+        for parent, children in links.items():
+            main = by_conversation.get(parent, [])
+            if not main:
+                continue
+            by_response = {record.get("response") for record in main if record.get("response")}
+            for child in children:
+                for record in by_conversation.get(child, []):
+                    duplicate = bool(record.get("response") and record["response"] in by_response)
+                    if not duplicate:
+                        duplicate = any(same_call(record, original) for original in main)
+                    if duplicate:
+                        removed.add(id(record))
+
+    # Global cross-conversation response_id deduplication (guards unlinked forks/branches too)
+    seen_responses: dict[str, str] = {}
+    for record in records:
+        if id(record) in removed:
             continue
-        by_response = {record.get("response") for record in main if record.get("response")}
-        for child in children:
-            for record in by_conversation.get(child, []):
-                duplicate = bool(record.get("response") and record["response"] in by_response)
-                if not duplicate:
-                    duplicate = any(same_call(record, original) for original in main)
-                if duplicate:
-                    removed.add(id(record))
+        resp = record.get("response")
+        if not resp:
+            continue
+        conv = record["conversation"]
+        owner = seen_responses.get(resp)
+        if owner is None:
+            seen_responses[resp] = conv
+        elif owner != conv:
+            removed.add(id(record))
+
     if not removed:
         return records, 0
     kept = [record for record in records if id(record) not in removed]
@@ -1058,7 +1314,12 @@ def load_records() -> tuple[list[dict[str, Any]], int, int, int]:
     return _DEFAULT_STORE.load()
 
 
-def parse_local_date(raw: Any, tz: Any) -> datetime | None:
+def _local_midnight(year: int, month: int, day: int) -> datetime:
+    """Return local 00:00:00 using the historical/calendar DST offset valid on that date."""
+    return datetime(year, month, day).astimezone()
+
+
+def parse_local_date(raw: Any, tz: Any = None) -> datetime | None:
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -1066,20 +1327,22 @@ def parse_local_date(raw: Any, tz: Any) -> datetime | None:
         return None
     try:
         year, month, day = (int(part) for part in text.split("-"))
-        return datetime(year, month, day, tzinfo=tz)
+        return _local_midnight(year, month, day)
     except ValueError:
         return None
 
 
 def period_start(period: str, now: datetime) -> datetime:
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_date = now.date()
     if period == "today":
-        return today
+        return _local_midnight(today_date.year, today_date.month, today_date.day)
     if period == "30d":
-        return today - timedelta(days=29)
+        d = today_date - timedelta(days=29)
+        return _local_midnight(d.year, d.month, d.day)
     if period == "all":
         return datetime.min.replace(tzinfo=now.tzinfo)
-    return today - timedelta(days=6)
+    d = today_date - timedelta(days=6)
+    return _local_midnight(d.year, d.month, d.day)
 
 
 def empty_totals() -> dict[str, Any]:
@@ -1123,10 +1386,10 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
     dur = record.get("duration_ms", 0)
     ttft = record.get("ttft_ms", 0)
     if speed and speed > 0:
-        decode_ms = dur - ttft
-        if decode_ms >= 100 and out > 0:
+        eff_ms = (dur - ttft) if ttft > 0 else dur
+        if eff_ms >= 100 and out > 0:
             totals["_decode_out"] += out
-            totals["_decode_ms"] += decode_ms
+            totals["_decode_ms"] += eff_ms
             totals["_speed_count"] += 1
     if ttft and ttft > 0:
         totals["_ttft_sum"] += ttft
@@ -1242,10 +1505,11 @@ def _build_heatmap_indexed(
     source: str,
     weeks: int = 12,
 ) -> dict[str, Any]:
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    end_dow = today.weekday()  # Mon=0 .. Sun=6
-    end_sunday = today + timedelta(days=6 - end_dow)
-    start = end_sunday - timedelta(days=weeks * 7 - 1)
+    today_date = now.date()
+    end_dow = today_date.weekday()  # Mon=0 .. Sun=6
+    end_sunday = today_date + timedelta(days=6 - end_dow)
+    start_date = end_sunday - timedelta(days=weeks * 7 - 1)
+    start = _local_midnight(start_date.year, start_date.month, start_date.day)
     lo = bisect_left(gemini_ts, start.timestamp())
     buckets: dict[str, list[Any]] = {}
     for rec in gemini_sorted[lo:]:
@@ -1265,18 +1529,19 @@ def _build_heatmap_indexed(
             entry[2] += c
     compact_days = {day: [vals[0], vals[1], round(vals[2], 4)] for day, vals in sorted(buckets.items())}
     return {
-        "start_day": start.date().isoformat(),
-        "end_day": today.date().isoformat(),
+        "start_day": start_date.isoformat(),
+        "end_day": today_date.isoformat(),
         "weeks": weeks,
         "days": compact_days,
     }
 
 
 def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, weeks: int = 12) -> dict[str, Any]:
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    end_dow = today.weekday()  # Mon=0 .. Sun=6
-    end_sunday = today + timedelta(days=6 - end_dow)
-    start = end_sunday - timedelta(days=weeks * 7 - 1)
+    today_date = now.date()
+    end_dow = today_date.weekday()  # Mon=0 .. Sun=6
+    end_sunday = today_date + timedelta(days=6 - end_dow)
+    start_date = end_sunday - timedelta(days=weeks * 7 - 1)
+    start = _local_midnight(start_date.year, start_date.month, start_date.day)
     buckets: dict[str, list[Any]] = {}
     for rec in records:
         if not rec["model"].startswith("gemini"):
@@ -1299,8 +1564,8 @@ def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, we
             entry[2] += c
     compact_days = {day: [vals[0], vals[1], round(vals[2], 4)] for day, vals in sorted(buckets.items())}
     return {
-        "start_day": start.date().isoformat(),
-        "end_day": today.date().isoformat(),
+        "start_day": start_date.isoformat(),
+        "end_day": today_date.isoformat(),
         "weeks": weeks,
         "days": compact_days,
     }
@@ -1387,9 +1652,10 @@ def aggregate_indexed(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> dict[str, Any]:
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    parsed_start = parse_local_date(start_date, now.tzinfo)
-    parsed_end = parse_local_date(end_date, now.tzinfo)
+    today_date = now.date()
+    today = _local_midnight(today_date.year, today_date.month, today_date.day)
+    parsed_start = parse_local_date(start_date)
+    parsed_end = parse_local_date(end_date)
     custom_mode = bool(parsed_start or parsed_end or period == "custom")
 
     if custom_mode:
@@ -1397,8 +1663,10 @@ def aggregate_indexed(
         end_day_dt = parsed_end or today
         if start > end_day_dt:
             start, end_day_dt = end_day_dt, start
+        next_day = end_day_dt.date() + timedelta(days=1)
+        end_exclusive = _local_midnight(next_day.year, next_day.month, next_day.day)
         lo = bisect_left(gemini_ts, start.timestamp())
-        hi = bisect_left(gemini_ts, (end_day_dt + timedelta(days=1)).timestamp())
+        hi = bisect_left(gemini_ts, end_exclusive.timestamp())
         effective_period = "custom"
     elif period == "all":
         start = datetime.min.replace(tzinfo=now.tzinfo)
@@ -1438,9 +1706,10 @@ def aggregate(
     end_date: str | None = None,
 ) -> dict[str, Any]:
     now = datetime.now().astimezone()
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    parsed_start = parse_local_date(start_date, now.tzinfo)
-    parsed_end = parse_local_date(end_date, now.tzinfo)
+    today_date = now.date()
+    today = _local_midnight(today_date.year, today_date.month, today_date.day)
+    parsed_start = parse_local_date(start_date)
+    parsed_end = parse_local_date(end_date)
     custom_mode = bool(parsed_start or parsed_end or period == "custom")
 
     if custom_mode:
@@ -1448,7 +1717,8 @@ def aggregate(
         end_day_dt = parsed_end or today
         if start > end_day_dt:
             start, end_day_dt = end_day_dt, start
-        end_exclusive = end_day_dt + timedelta(days=1)
+        next_day = end_day_dt.date() + timedelta(days=1)
+        end_exclusive = _local_midnight(next_day.year, next_day.month, next_day.day)
         effective_period = "custom"
     else:
         start = period_start(period, now)
@@ -1583,8 +1853,14 @@ def markdown(data: dict[str, Any], files: int, errors: int, side_duplicates: int
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     if data["models"]:
+        def _fmt_model_cost(item: dict[str, Any]) -> str:
+            if not item.get("cost_known"):
+                return "—"
+            suffix = "+" if item.get("cost_unknown") else ""
+            return f"${item['cost']:.3f}{suffix}"
+
         lines.extend(
-            f"| {item['model']} | {item['requests']} | {compact(item['tokens'])} | {item['cache_hit'] * 100:.2f}% | ${item['cost']:.3f} |"
+            f"| {item['model']} | {item['requests']} | {compact(item['tokens'])} | {item['cache_hit'] * 100:.2f}% | {_fmt_model_cost(item)} |"
             for item in data["models"]
         )
     else:

@@ -89,6 +89,7 @@ const I18N = {
     heatmapTitle: "近 12 周热力图",
     heatmapSub: (days) => `活跃 ${days} 天`,
     heatmapHint: "点击日期查看当日",
+    unpricedTag: "未计价",
     less: "少",
     more: "多",
     weekdays: ["周一", "", "周三", "", "周五", "", "周日"],
@@ -193,6 +194,7 @@ const I18N = {
     heatmapTitle: "12-Week Activity",
     heatmapSub: (days) => `${days} active days`,
     heatmapHint: "Click day to inspect",
+    unpricedTag: "unpriced",
     less: "Less",
     more: "More",
     weekdays: ["Mon", "", "Wed", "", "Fri", "", "Sun"],
@@ -514,11 +516,16 @@ export function createUsageDashboard(mount, adapter) {
   const initialLang = (adapter.initialLang || (navigator.language || "zh")).toLowerCase().startsWith("zh") ? "zh" : "en";
 
   const defaultFetchLimit = adapter.defaultLimit || 250;
+  const MAX_CHART_SERIES = 12;
 
   const state = {
     lang: initialLang,
     activeTab: "overview", // "overview" | "requests"
     period: adapter.initialPeriod || "7d",
+    prevPeriod: null,
+    prevCustomStart: "",
+    prevCustomEnd: "",
+    source: adapter.initialSource || "all",
     customStart: adapter.initialStart || "",
     customEnd: adapter.initialEnd || "",
     rangeOpen: adapter.initialPeriod === "custom",
@@ -689,6 +696,7 @@ export function createUsageDashboard(mount, adapter) {
         period: state.period,
         start: state.period === "custom" ? state.customStart : "",
         end: state.period === "custom" ? state.customEnd : "",
+        source: state.source,
         limit: state.fetchLimit,
         model: wantFilter.model,
         q: wantFilter.q,
@@ -718,6 +726,7 @@ export function createUsageDashboard(mount, adapter) {
     fetchSeq++;
     state.data = data;
     if (data.period) state.period = data.period;
+    if (data.source) state.source = data.source;
     if (data.period === "custom") {
       if (data.start_date) state.customStart = data.start_date;
       if (data.end_date) state.customEnd = data.end_date;
@@ -857,11 +866,17 @@ export function createUsageDashboard(mount, adapter) {
         const entry = dayMap[iso];
         const val = entry ? Number(entry[mIdx]) || 0 : 0;
         const lvl = levelOf(val);
+        const unpricedActive = metric === "cost" && entry && entry[0] > 0 && val <= 0;
         const x = colX;
         const y = topPad + d * step;
         const isSel = state.selectedDay === iso;
         const isToday = iso === todayIso;
-        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="3.5" fill="var(--hm-${lvl})"${isToday && !isSel ? ' stroke="var(--accent)" stroke-width="1.2"' : ""}/>`;
+        const strokeAttr = isToday && !isSel
+          ? ' stroke="var(--accent)" stroke-width="1.2"'
+          : unpricedActive && !isSel
+            ? ' stroke="var(--hm-2)" stroke-width="1.2" stroke-dasharray="2 1.5"'
+            : "";
+        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="3.5" fill="var(--hm-${lvl})"${strokeAttr}/>`;
       }
     }
 
@@ -1001,10 +1016,16 @@ export function createUsageDashboard(mount, adapter) {
     let activePointCount = 0;
     if (decoded) {
       const filterIdx = state.selectedSeries ? decoded.models.indexOf(state.selectedSeries) : -1;
+      const allowedSet = new Set();
+      if (filterIdx >= 0) {
+        allowedSet.add(filterIdx);
+      } else {
+        for (let mi = 0; mi < Math.min(decoded.models.length, MAX_CHART_SERIES); mi++) allowedSet.add(mi);
+      }
       for (let i = 0; i < decoded.n; i++) {
-        if (filterIdx >= 0 && decoded.m[i] !== filterIdx) continue;
-        if (metric === "speed" && Number.isNaN(decoded.sp[i])) continue;
-        if (metric === "ttft_ms" && Number.isNaN(decoded.tf[i])) continue;
+        if (!allowedSet.has(decoded.m[i])) continue;
+        if (metric === "speed" && (Number.isNaN(decoded.sp[i]) || decoded.sp[i] <= 0)) continue;
+        if (metric === "ttft_ms" && (Number.isNaN(decoded.tf[i]) || decoded.tf[i] <= 0)) continue;
         if (metric === "cost" && Number.isNaN(decoded.cost[i])) continue;
         activePointCount++;
       }
@@ -1096,12 +1117,12 @@ export function createUsageDashboard(mount, adapter) {
     const modelNames = decoded.models;
     const selectedIdx = state.selectedSeries ? modelNames.indexOf(state.selectedSeries) : -1;
 
-    // Limit visible series to top 6 models (or the solo-selected model)
+    // Limit visible series to top MAX_CHART_SERIES models (or the solo-selected model)
     const allowedIndices = [];
     if (selectedIdx >= 0) {
       allowedIndices.push(selectedIdx);
     } else {
-      for (let i = 0; i < Math.min(modelNames.length, 6); i++) allowedIndices.push(i);
+      for (let i = 0; i < Math.min(modelNames.length, MAX_CHART_SERIES); i++) allowedIndices.push(i);
     }
     const allowedSet = new Set(allowedIndices);
 
@@ -1220,18 +1241,17 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // Update meta pill with folded idle gap count when compressed
+    // Update meta pill consistently on both active and linear scales
     const pillEl = mount.querySelector("#usage-chart-pill");
-    if (pillEl && isActiveScale && breaks.length > 0) {
-      const basePill = pillEl.textContent.split(" · 已折叠")[0].split(" · ")[0];
+    if (pillEl) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
       if (isInstant) modeLabel = tr.badgeInstant(M);
       else if (metric === "requests" && state.chartType === "bar") modeLabel = tr.badgeReqBar(M);
       else if (state.chartType === "bar" || ((metric === "tokens" || metric === "cost") && state.additiveMode === "per_call")) modeLabel = tr.badgePerCall(M);
       else modeLabel = tr.badgeCumulative(M);
-      pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)} · ${esc(tr.idleFolded(breaks.length))}`;
-      void basePill;
+      const foldSuffix = isActiveScale && breaks.length > 0 ? ` · ${esc(tr.idleFolded(breaks.length))}` : "";
+      pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)}${foldSuffix}`;
     }
 
     // Build per-model typed series using shared globalPx
@@ -1334,14 +1354,24 @@ export function createUsageDashboard(mount, adapter) {
     let yClipped = false;
     if (isInstant && totalVisiblePts >= 20) {
       const allVals = [];
-      for (const s of seriesList) {
-        for (let j = 0; j < s.len; j++) allVals.push(s.ys[j]);
+      if (barSlots) {
+        for (const slot of barSlots.slots) {
+          for (const c of slot.perSeries) {
+            if (c.cnt > 0) allVals.push(c.sum / c.cnt);
+          }
+        }
+      } else {
+        for (const s of seriesList) {
+          for (let j = 0; j < s.len; j++) allVals.push(s.ys[j]);
+        }
       }
-      allVals.sort((a, b) => a - b);
-      const p95 = allVals[Math.min(allVals.length - 1, Math.floor(allVals.length * 0.95))] || rawMax;
-      if (rawMax > p95 * 2.2) {
-        yCeilingRaw = Math.max(p95 * 1.35, refAvg * 1.8);
-        yClipped = true;
+      if (allVals.length >= 10) {
+        allVals.sort((a, b) => a - b);
+        const p95 = allVals[Math.min(allVals.length - 1, Math.floor(allVals.length * 0.95))] || rawMax;
+        if (rawMax > p95 * 2.2) {
+          yCeilingRaw = Math.max(p95 * 1.35, refAvg * 1.8);
+          yClipped = true;
+        }
       }
     }
 
@@ -1541,7 +1571,7 @@ export function createUsageDashboard(mount, adapter) {
             }
           }
         } else {
-          // Instantaneous (Speed / TTFT) or Per-call Token/Cost: NEVER drop to 0!
+          // Instantaneous (Speed / TTFT) or Per-call Token/Cost: NEVER drop to 0 or draw solid bridges across idle gaps!
           if (s.len === 1) {
             ctx.beginPath();
             ctx.arc(s.px[0], yFor(s.ys[0]), 4, 0, Math.PI * 2);
@@ -1551,85 +1581,95 @@ export function createUsageDashboard(mount, adapter) {
             ctx.lineWidth = 1.5;
             ctx.stroke();
           } else {
-            if (!dec.decimated) {
-              ctx.lineWidth = 1.8;
-              ctx.lineJoin = "round";
-              ctx.lineCap = "round";
-              let segStart = 0;
-              const drawSeg = (from, to) => {
-                if (to < from) return;
-                if (to === from) {
-                  // Single isolated point in a session: draw a clear dot
-                  ctx.beginPath();
-                  ctx.arc(px[from], py[from], 3.4, 0, Math.PI * 2);
-                  ctx.fillStyle = s.color;
-                  ctx.fill();
-                  return;
-                }
-                const subLen = to - from + 1;
-                const subX = px.subarray(from, to + 1);
-                const subY = py.subarray(from, to + 1);
+            const maxColsTotal = Math.max(300, Math.round(plotW));
+            const drawClipTriangle = (ox) => {
+              const oy = padT + 4;
+              ctx.beginPath();
+              ctx.moveTo(ox, oy - 3.5);
+              ctx.lineTo(ox + 3, oy + 2);
+              ctx.lineTo(ox - 3, oy + 2);
+              ctx.closePath();
+              ctx.fill();
+            };
+
+            let segStart = 0;
+            const drawSeg = (from, to) => {
+              if (to < from) return;
+              if (to === from) {
+                const ox = s.px[from];
+                const oy = yFor(s.ys[from]);
+                ctx.beginPath();
+                ctx.arc(ox, oy, 3.4, 0, Math.PI * 2);
+                ctx.fillStyle = s.color;
+                ctx.fill();
+                if (yClipped && s.ys[from] > yMax) drawClipTriangle(ox);
+                return;
+              }
+              const segPxRaw = s.px.subarray(from, to + 1);
+              const segYsRaw = s.ys.subarray(from, to + 1);
+              const segWidthCols = Math.max(16, Math.round(segPxRaw[segPxRaw.length - 1] - segPxRaw[0]));
+              const segDec = decimatePixelColumns(segPxRaw, segYsRaw, Math.min(maxColsTotal, segWidthCols));
+              const spx = segDec.px;
+              const spy = new Float64Array(segDec.len);
+              for (let k = 0; k < segDec.len; k++) spy[k] = yFor(segDec.val[k]);
+
+              if (!segDec.decimated && !dec.decimated) {
                 const grad = ctx.createLinearGradient(0, padT, 0, baseY);
                 grad.addColorStop(0, hexToRgba(s.color, 0.14));
                 grad.addColorStop(1, hexToRgba(s.color, 0.0));
                 ctx.beginPath();
-                traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
-                ctx.lineTo(subX[subLen - 1], baseY);
-                ctx.lineTo(subX[0], baseY);
+                traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
+                ctx.lineTo(spx[segDec.len - 1], baseY);
+                ctx.lineTo(spx[0], baseY);
                 ctx.closePath();
                 ctx.fillStyle = grad;
                 ctx.fill();
 
                 ctx.beginPath();
-                traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
+                traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
                 ctx.strokeStyle = s.color;
+                ctx.lineWidth = 1.8;
+                ctx.lineJoin = "round";
+                ctx.lineCap = "round";
                 ctx.stroke();
-              };
-              for (let j = 1; j < s.len; j++) {
-                if (s.xs[j] - s.xs[j - 1] > gapBreakMs) {
-                  drawSeg(segStart, j - 1);
-                  if (!isActiveScale) {
-                    // In linear wall-clock mode, draw a faint dashed bridge across the idle span
-                    ctx.save();
-                    ctx.beginPath();
-                    ctx.setLineDash([3, 4]);
-                    ctx.strokeStyle = hexToRgba(s.color, 0.3);
-                    ctx.lineWidth = 1.2;
-                    ctx.moveTo(px[j - 1], py[j - 1]);
-                    ctx.lineTo(px[j], py[j]);
-                    ctx.stroke();
-                    ctx.restore();
-                  }
-                  segStart = j;
-                }
+              } else {
+                // High-density min-max envelope polyline scoped strictly to this active segment
+                ctx.beginPath();
+                ctx.moveTo(spx[0], spy[0]);
+                for (let k = 1; k < segDec.len; k++) ctx.lineTo(spx[k], spy[k]);
+                ctx.strokeStyle = hexToRgba(s.color, 0.78);
+                ctx.lineWidth = 1.25;
+                ctx.lineJoin = "round";
+                ctx.stroke();
               }
-              drawSeg(segStart, s.len - 1);
-            } else {
-              // High-density min-max envelope polyline (5k+ points in <1ms)
-              ctx.beginPath();
-              ctx.moveTo(px[0], py[0]);
-              for (let j = 1; j < dec.len; j++) ctx.lineTo(px[j], py[j]);
-              ctx.strokeStyle = hexToRgba(s.color, 0.78);
-              ctx.lineWidth = 1.25;
-              ctx.lineJoin = "round";
-              ctx.stroke();
-            }
 
-            if (yClipped) {
-              ctx.fillStyle = s.color;
-              for (let j = 0; j < dec.len; j++) {
-                if (dec.val[j] > yMax) {
-                  const ox = px[j];
-                  const oy = padT + 4;
-                  ctx.beginPath();
-                  ctx.moveTo(ox, oy - 3.5);
-                  ctx.lineTo(ox + 3, oy + 2);
-                  ctx.lineTo(ox - 3, oy + 2);
-                  ctx.closePath();
-                  ctx.fill();
+              if (yClipped) {
+                ctx.fillStyle = s.color;
+                for (let k = 0; k < segDec.len; k++) {
+                  if (segDec.val[k] > yMax) drawClipTriangle(spx[k]);
                 }
               }
+            };
+
+            for (let j = 1; j < s.len; j++) {
+              if (s.xs[j] - s.xs[j - 1] > gapBreakMs) {
+                drawSeg(segStart, j - 1);
+                if (!isActiveScale) {
+                  // In linear wall-clock mode, draw a faint dashed bridge across the idle span
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.setLineDash([3, 4]);
+                  ctx.strokeStyle = hexToRgba(s.color, 0.3);
+                  ctx.lineWidth = 1.2;
+                  ctx.moveTo(s.px[j - 1], yFor(s.ys[j - 1]));
+                  ctx.lineTo(s.px[j], yFor(s.ys[j]));
+                  ctx.stroke();
+                  ctx.restore();
+                }
+                segStart = j;
+              }
             }
+            drawSeg(segStart, s.len - 1);
 
             if (s.len <= 200) {
               const r = s.len <= 45 ? 3.1 : s.len <= 110 ? 2.4 : 1.8;
@@ -1638,7 +1678,7 @@ export function createUsageDashboard(mount, adapter) {
               ctx.lineWidth = r >= 2.4 ? 1.2 : 0;
               for (let j = 0; j < s.len; j++) {
                 ctx.beginPath();
-                ctx.arc(px[j], py[j], r, 0, Math.PI * 2);
+                ctx.arc(s.px[j], yFor(s.ys[j]), r, 0, Math.PI * 2);
                 ctx.fill();
                 if (r >= 2.4) ctx.stroke();
               }
@@ -1678,6 +1718,17 @@ export function createUsageDashboard(mount, adapter) {
               const x = cx - barW / 2 + ai * (subW + 1);
               ctx.fillStyle = hexToRgba(seriesList[item.si].color, 0.88);
               ctx.fillRect(x, yTop, subW, h);
+              if (yClipped && item.val > yMax) {
+                const ox = x + subW / 2;
+                const oy = padT + 4;
+                ctx.fillStyle = seriesList[item.si].color;
+                ctx.beginPath();
+                ctx.moveTo(ox, oy - 3.5);
+                ctx.lineTo(ox + 3, oy + 2);
+                ctx.lineTo(ox - 3, oy + 2);
+                ctx.closePath();
+                ctx.fill();
+              }
             });
           }
         }
@@ -1691,6 +1742,18 @@ export function createUsageDashboard(mount, adapter) {
           const yTop = yFor(s.ys[j]);
           const h = Math.max(2, baseY - yTop);
           ctx.fillRect(x, yTop, barW, h);
+          if (yClipped && s.ys[j] > yMax) {
+            const ox = s.px[j];
+            const oy = padT + 4;
+            ctx.fillStyle = s.color;
+            ctx.beginPath();
+            ctx.moveTo(ox, oy - 3.5);
+            ctx.lineTo(ox + 3, oy + 2);
+            ctx.lineTo(ox - 3, oy + 2);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = hexToRgba(s.color, 0.86);
+          }
         }
       }
     }
@@ -2173,16 +2236,36 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  function clearDayFilter() {
+    const restorePeriod = state.prevPeriod || "7d";
+    const wasSingleCustom = state.period === "custom" && state.customStart && state.customStart === state.customEnd;
+    state.selectedDay = null;
+    state.rangeOpen = false;
+    state.visibleLimit = 50;
+    state.fetchLimit = defaultFetchLimit;
+    if (wasSingleCustom) {
+      state.period = restorePeriod;
+      state.customStart = restorePeriod === "custom" ? state.prevCustomStart : "";
+      state.customEnd = restorePeriod === "custom" ? state.prevCustomEnd : "";
+      state.prevPeriod = null;
+      state.prevCustomStart = "";
+      state.prevCustomEnd = "";
+      refresh();
+    } else {
+      render();
+    }
+  }
+
   function selectDayFilter(day) {
     if (!day) return;
     if (state.period === "custom" && state.customStart === day && state.customEnd === day) {
-      state.period = "7d";
-      state.customStart = "";
-      state.customEnd = "";
-      state.selectedDay = null;
-      state.rangeOpen = false;
-      refresh();
+      clearDayFilter();
       return;
+    }
+    if (!state.selectedDay) {
+      state.prevPeriod = state.period;
+      state.prevCustomStart = state.customStart;
+      state.prevCustomEnd = state.customEnd;
     }
     state.period = "custom";
     state.customStart = day;
@@ -2307,11 +2390,12 @@ export function createUsageDashboard(mount, adapter) {
       const showDayTip = (ev) => {
         const entry = hmDays[day] || [0, 0, 0];
         const tr = t();
+        const costText = entry[0] > 0 && entry[2] <= 0 ? `— (${tr.unpricedTag})` : money(entry[2]);
         showTooltip(
           `<div class="tip-title"><span>${esc(day)}</span></div>
            <div class="tip-row"><span class="tip-name">${esc(tr.metrics.tokens)}</span><span class="tip-val">${esc(compact(entry[1]))}</span></div>
            <div class="tip-row"><span class="tip-name">${esc(tr.metrics.requests)}</span><span class="tip-val">${esc(String(entry[0]))}</span></div>
-           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.cost)}</span><span class="tip-val">${esc(money(entry[2]))}</span></div>`,
+           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.cost)}</span><span class="tip-val">${esc(costText)}</span></div>`,
           ev.clientX,
           ev.clientY
         );
@@ -2448,7 +2532,10 @@ export function createUsageDashboard(mount, adapter) {
             return;
           }
         }
-        if (which === "day") state.selectedDay = null;
+        if (which === "day") {
+          clearDayFilter();
+          return;
+        }
         render();
       });
     });
