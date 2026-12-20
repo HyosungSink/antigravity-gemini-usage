@@ -2002,6 +2002,8 @@ export function createUsageDashboard(mount, adapter) {
             const den = (r.input || 0) + (r.cache_read || 0);
             const hit = den ? (r.cache_read || 0) / den : 0;
             const color = hashColor(r.model);
+            const ttftMs = r.ttft_ms || 0;
+            const ttftClass = !ttftMs ? "muted-cell" : ttftMs < 6000 ? "lat-fast" : ttftMs < 15000 ? "lat-med" : "lat-slow";
             const durMs = r.duration_ms || 0;
             const latClass = !durMs ? "muted-cell" : durMs < 10000 ? "lat-fast" : durMs < 25000 ? "lat-med" : "lat-slow";
             const agentIcon = r.kind === "cli" ? ICONS.cliMark : ICONS.agyMark;
@@ -2038,7 +2040,7 @@ export function createUsageDashboard(mount, adapter) {
                 <td class="num">${esc(compact(r.output || 0))}</td>
                 <td class="num">${esc(pct(hit))}</td>
                 ${costCell}
-                <td class="num muted-cell">${esc(fmtSec(r.ttft_ms, state.lang))}</td>
+                <td class="num ${ttftClass}">${esc(fmtSec(ttftMs, state.lang))}</td>
                 <td class="num ${latClass}">${esc(fmtSec(durMs, state.lang))}</td>
                 <td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>
               </tr>${detailHtml}`;
