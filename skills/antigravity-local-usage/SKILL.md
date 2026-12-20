@@ -1,0 +1,30 @@
+---
+name: antigravity-local-usage
+description: >-
+  Reads local Antigravity session transcripts and reports Gemini request count,
+  input/output/cache tokens, cache hit rate, model breakdown, daily usage, exact served model, time to first token, total duration, output speed, and
+  a local cost estimate. Use when the user asks about Antigravity, Gemini usage,
+  tokens, cache, quota consumption, or the /antigravity-local-usage command.
+disable-model-invocation: false
+license: MIT
+compatibility: Requires Python 3 and local Antigravity session files. No network access or login is required.
+---
+
+# Gemini local usage
+
+Run the bundled read-only reporter from this skill directory:
+
+```sh
+python3 scripts/gemini_usage.py --period 7d
+```
+
+Choose the period from the user's wording.
+
+- `today` for today
+- `7d` for the last seven local calendar days
+- `30d` for the last thirty local calendar days
+- `all` for every readable local transcript
+
+Present the command output in the current conversation. The report includes a summary, model totals, daily totals, and recent requests. Keep the report's note that the cost is an estimate and that Google server-side remaining quota is not queried.
+
+The script reads only `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-insiders/brain`, `~/.gemini/antigravity-cli/brain`, and `~/.gemini/antigravity-acp/brain` transcript files and the matching conversation database files for model/timing fields. Never open OAuth files, API keys, settings credentials, or perform a sign-in for this skill.

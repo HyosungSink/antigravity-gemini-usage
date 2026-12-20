@@ -1,0 +1,40 @@
+{
+  "name": "antigravity-gemini-usage-magpie",
+  "version": "1.0.0",
+  "description": "A read-only Magpie page for local Antigravity Gemini usage",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "service.mjs",
+    "page",
+    "static",
+    "README.md",
+    "scripts"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Antigravity Gemini 用量 / Usage",
+    "summary": {
+      "zh": "读取本机 Antigravity 会话文件，统计 Gemini 请求、Token、缓存命中率、实际模型和耗时。",
+      "en": "Read-only local Antigravity Gemini usage with models, tokens, cache hit rate and timings."
+    },
+    "page": {
+      "title": "Antigravity Gemini 用量",
+      "titles": {
+        "zh": "Antigravity Gemini 用量",
+        "en": "Antigravity Gemini usage"
+      },
+      "file": "page/index.html",
+      "service": {
+        "port": 3498,
+        "option": "port"
+      },
+      "icon": "page/icon.svg"
+    },
+    "permissions": [],
+    "options": {
+      "port": 3498
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "antigravity-gemini-usage",
+  "displayName": "Gemini 用量",
+  "version": "1.0.0",
+  "description": "统计本机 Antigravity 的 Gemini 请求、Token 和缓存命中率。数据只来自本地会话文件，无需登录或联网。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Gemini 用量侧栏",
+    "查看最近 7 天的 Antigravity Gemini 用量",
+    "比较今天和近 30 天的 Gemini 缓存命中率"
+  ],
+  "keywords": [
+    "antigravity",
+    "gemini",
+    "usage",
+    "tokens",
+    "quota",
+    "local"
+  ],
+  "license": "MIT"
+}

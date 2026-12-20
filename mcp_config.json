@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gemini-usage": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/gemini_usage_mcp.mjs"]
+    }
+  }
+}
