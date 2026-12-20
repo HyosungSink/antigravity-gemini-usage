@@ -770,16 +770,16 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(defaults["model_display"], "element")
                 self.assertEqual(defaults["lang"], "auto")
                 self.assertEqual(defaults["default_period"], "7d")
-                self.assertEqual(defaults["rows_per_page"], 20)
+                self.assertEqual(defaults["rows_per_page"], 15)
                 self.assertEqual(defaults["default_x_scale"], "active")
                 self.assertEqual(defaults["default_additive_mode"], "cumulative")
                 self.assertTrue(defaults["semantic_colors"])
 
-                # Partial save + sanitization of invalid values & bool-as-int trap
+                # Partial save + custom rows_per_page + sanitization of out-of-range / invalid values
                 saved = module.save_ui_settings({
                     "model_display": "element_name",
                     "default_period": "30d",
-                    "rows_per_page": 100,
+                    "rows_per_page": 37,
                     "semantic_colors": False,
                     "lang": "invalid-lang",
                     "default_x_scale": "bogus",
@@ -787,7 +787,7 @@ class UsageTests(unittest.TestCase):
                 })
                 self.assertEqual(saved["model_display"], "element_name")
                 self.assertEqual(saved["default_period"], "30d")
-                self.assertEqual(saved["rows_per_page"], 100)
+                self.assertEqual(saved["rows_per_page"], 37)
                 self.assertFalse(saved["semantic_colors"])
                 self.assertEqual(saved["lang"], "auto")
                 self.assertEqual(saved["default_x_scale"], "active")
@@ -798,9 +798,10 @@ class UsageTests(unittest.TestCase):
                 reloaded = module.load_ui_settings()
                 self.assertEqual(reloaded, saved)
 
-                # Bool rows_per_page ignored
-                after_bool = module.save_ui_settings({"rows_per_page": True})
-                self.assertEqual(after_bool["rows_per_page"], 100)
+                # Bool / out-of-range rows_per_page ignored
+                self.assertEqual(module.save_ui_settings({"rows_per_page": True})["rows_per_page"], 37)
+                self.assertEqual(module.save_ui_settings({"rows_per_page": 0})["rows_per_page"], 37)
+                self.assertEqual(module.save_ui_settings({"rows_per_page": 999})["rows_per_page"], 37)
 
                 # Reset restores defaults
                 reset_val = module.save_ui_settings({}, reset=True)

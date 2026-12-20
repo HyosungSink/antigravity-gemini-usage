@@ -343,7 +343,7 @@ const appSettingsTool = {
       model_display: { type: "string", enum: ["element", "element_name", "text"] },
       lang: { type: "string", enum: ["auto", "zh", "en"] },
       default_period: { type: "string", enum: ["today", "7d", "30d", "all"] },
-      rows_per_page: { type: "integer", enum: [20, 30, 50, 100] },
+      rows_per_page: { type: "integer", minimum: 1, maximum: 500 },
       default_x_scale: { type: "string", enum: ["active", "linear"] },
       default_additive_mode: { type: "string", enum: ["cumulative", "per_call"] },
       semantic_colors: { type: "boolean" },

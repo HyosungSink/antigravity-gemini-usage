@@ -4,7 +4,7 @@ const DEFAULT_SETTINGS = {
   model_display: "element",
   lang: "auto",
   default_period: "7d",
-  rows_per_page: 20,
+  rows_per_page: 15,
   default_x_scale: "active",
   default_additive_mode: "cumulative",
   semantic_colors: true,
@@ -80,9 +80,11 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   if (raw.default_period === "today" || raw.default_period === "7d" || raw.default_period === "30d" || raw.default_period === "all") {
     out.default_period = raw.default_period;
   }
-  const rpp = Number(raw.rows_per_page);
-  if (rpp === 20 || rpp === 30 || rpp === 50 || rpp === 100) {
-    out.rows_per_page = rpp;
+  if (raw.rows_per_page !== undefined && raw.rows_per_page !== null && typeof raw.rows_per_page !== "boolean") {
+    const rpp = Number(raw.rows_per_page);
+    if (Number.isInteger(rpp) && rpp >= 1 && rpp <= 500) {
+      out.rows_per_page = rpp;
+    }
   }
   if (raw.default_x_scale === "active" || raw.default_x_scale === "linear") {
     out.default_x_scale = raw.default_x_scale;
@@ -262,7 +264,8 @@ const I18N = {
     },
     loadMore: (rem) => `显示更多（还有 ${rem} 条）`,
     pageRange: (from, to, total) => `第 ${from}–${to} 条 · 共 ${total} 条`,
-    pagePerUnit: (n) => `${n} 条/页`,
+    pageSizePrefix: "每页",
+    pageSizeSuffix: "条",
     pagePrev: "上一页",
     pageNext: "下一页",
     pageJumpHint: "跳转页码",
@@ -312,8 +315,8 @@ const I18N = {
       defaultPeriodLabel: "默认时间范围",
       defaultPeriodDesc: "下次打开插件时自动展示的默认统计区间",
       rowsPerPageLabel: "明细每页显示条数",
-      rowsPerPageDesc: "请求明细列表每页展示的行数（也可在明细页底部分页栏快速切换）",
-      rowsUnit: (n) => `${n} 条`,
+      rowsPerPageDesc: "支持输入 1–500 之间的任意整数（默认 15 条，也可在明细页底部分页栏直接修改）",
+      rowsSuffix: "条/页",
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
       defaultAdditiveLabel: "累加指标默认曲线",
@@ -428,7 +431,8 @@ const I18N = {
     },
     loadMore: (rem) => `Load more (${rem} remaining)`,
     pageRange: (from, to, total) => `${from}–${to} of ${total}`,
-    pagePerUnit: (n) => `${n} / page`,
+    pageSizePrefix: "",
+    pageSizeSuffix: "/ page",
     pagePrev: "Prev",
     pageNext: "Next",
     pageJumpHint: "Jump to page",
@@ -478,8 +482,8 @@ const I18N = {
       defaultPeriodLabel: "Default time range",
       defaultPeriodDesc: "Initial range loaded the next time the dashboard opens",
       rowsPerPageLabel: "Rows per page",
-      rowsPerPageDesc: "Rows displayed per page in Requests (also adjustable in the pagination bar)",
-      rowsUnit: (n) => `${n} rows`,
+      rowsPerPageDesc: "Enter any integer from 1 to 500 (default 15; also editable in the pagination bar)",
+      rowsSuffix: "/ page",
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
       defaultAdditiveLabel: "Default additive curve",
@@ -1034,7 +1038,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function computeRequestsPagination(data) {
-    const pageSize = state.settings.rows_per_page || 20;
+    const pageSize = state.settings.rows_per_page || 15;
     const allReqs = (data && data.requests) || [];
     const winStart = (data && data.requests_offset) || 0;
     const winEnd = winStart + allReqs.length;
@@ -1138,7 +1142,7 @@ export function createUsageDashboard(mount, adapter) {
     state.expandedKey = null;
     const nextPg = computeRequestsPagination(state.data);
     if (nextPg.needsPageFetch) {
-      const winSize = Math.max(defaultFetchLimit, nextPg.pageSize * 5);
+      const winSize = Math.min(2000, Math.max(defaultFetchLimit, nextPg.pageSize * 5));
       state.fetchOffset = Math.floor(nextPg.sliceStart / winSize) * winSize;
       state.fetchLimit = winSize;
       state.loading = true;
@@ -1195,7 +1199,7 @@ export function createUsageDashboard(mount, adapter) {
         state.page = pgCheck.page;
       }
       if (pgCheck.needsPageFetch) {
-        const winSize = Math.max(defaultFetchLimit, pgCheck.pageSize * 5);
+        const winSize = Math.min(2000, Math.max(defaultFetchLimit, pgCheck.pageSize * 5));
         const nextOffset = Math.floor(pgCheck.sliceStart / winSize) * winSize;
         if (nextOffset !== state.fetchOffset || winSize !== state.fetchLimit) {
           state.fetchOffset = nextOffset;
@@ -2569,9 +2573,6 @@ export function createUsageDashboard(mount, adapter) {
             : `<button class="page-btn${it === pg.page ? " active" : ""}" data-page="${it}" ${it === pg.page ? 'aria-current="page"' : ""}>${it}</button>`
         )
         .join("");
-      const sizeOptsHtml = [20, 30, 50, 100]
-        .map((n) => `<option value="${n}"${pg.pageSize === n ? " selected" : ""}>${esc(tr.pagePerUnit(n))}</option>`)
-        .join("");
       const jumpHtml = pg.totalPages > 7
         ? `<div class="page-jump">
              <input class="page-jump-input" id="page-jump-input" type="number" min="1" max="${pg.totalPages}" placeholder="${pg.page}" aria-label="${esc(tr.pageJumpHint)}" title="${esc(tr.pageJumpHint)}" />
@@ -2585,7 +2586,11 @@ export function createUsageDashboard(mount, adapter) {
         <div class="pagination-bar">
           <div class="pagination-left">
             <span class="pagination-info num">${esc(tr.pageRange(fromNum, toNum, pg.totalItems))}</span>
-            <select class="page-size-select" id="req-page-size" aria-label="${esc(tr.settings.rowsPerPageLabel)}">${sizeOptsHtml}</select>
+            <label class="page-size-field" title="${esc(tr.settings.rowsPerPageDesc)}">
+              ${tr.pageSizePrefix ? `<span>${esc(tr.pageSizePrefix)}</span>` : ""}
+              <input class="page-size-input" id="req-page-size" type="number" min="1" max="500" step="1" value="${pg.pageSize}" aria-label="${esc(tr.settings.rowsPerPageLabel)}" />
+              <span>${esc(tr.pageSizeSuffix)}</span>
+            </label>
           </div>
           <div class="pagination-controls">
             ${kbdHtml}
@@ -2752,10 +2757,16 @@ export function createUsageDashboard(mount, adapter) {
               <div class="settings-row-label">${esc(st.rowsPerPageLabel)}</div>
               <div class="settings-row-desc">${esc(st.rowsPerPageDesc)}</div>
             </div>
-            <div class="seg" role="radiogroup" aria-label="${esc(st.rowsPerPageLabel)}">
-              ${[20, 30, 50, 100]
-                .map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-setting="rows_per_page" data-value="${n}">${esc(st.rowsUnit(n))}</button>`)
-                .join("")}
+            <div class="rows-setting-control">
+              <div class="seg" role="radiogroup" aria-label="${esc(st.rowsPerPageLabel)}">
+                ${[15, 25, 50, 100]
+                  .map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-setting="rows_per_page" data-value="${n}">${n}</button>`)
+                  .join("")}
+              </div>
+              <label class="num-input-wrap">
+                <input class="num-setting-input" id="setting-rows-per-page" type="number" min="1" max="500" step="1" value="${cfg.rows_per_page}" aria-label="${esc(st.rowsPerPageLabel)}" />
+                <span class="num-input-unit">${esc(st.rowsSuffix)}</span>
+              </label>
             </div>
           </div>
         </div>
@@ -3180,7 +3191,7 @@ export function createUsageDashboard(mount, adapter) {
             const pg = state.data ? computeRequestsPagination(state.data) : null;
             if (needsServerRefetch(state.data) || (pg && pg.needsPageFetch)) {
               if (pg && pg.needsPageFetch) {
-                const winSize = Math.max(defaultFetchLimit, pg.pageSize * 5);
+                const winSize = Math.min(2000, Math.max(defaultFetchLimit, pg.pageSize * 5));
                 state.fetchOffset = Math.floor(pg.sliceStart / winSize) * winSize;
                 state.fetchLimit = winSize;
               } else {
@@ -3346,20 +3357,65 @@ export function createUsageDashboard(mount, adapter) {
       });
     });
 
-    const pageSizeSelect = mount.querySelector("#req-page-size");
-    if (pageSizeSelect) {
-      pageSizeSelect.addEventListener("change", () => {
-        const nextSize = Number(pageSizeSelect.value);
-        if (![20, 30, 50, 100].includes(nextSize) || nextSize === state.settings.rows_per_page) return;
-        state.page = 1;
-        state.expandedKey = null;
-        void updateSettings({ rows_per_page: nextSize });
+    const applyCustomRowsPerPage = (inputEl, { refetchIfNeeded = false } = {}) => {
+      const parsed = parseInt(String(inputEl.value || "").trim(), 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        inputEl.value = String(state.settings.rows_per_page);
+        return;
+      }
+      const clamped = Math.min(500, Math.max(1, parsed));
+      inputEl.value = String(clamped);
+      if (clamped === state.settings.rows_per_page) return;
+      state.page = 1;
+      state.expandedKey = null;
+      void updateSettings({ rows_per_page: clamped });
+      if (refetchIfNeeded) {
         const pg = state.data ? computeRequestsPagination(state.data) : null;
         if (pg && pg.needsPageFetch) {
           state.fetchOffset = 0;
-          state.fetchLimit = Math.max(defaultFetchLimit, nextSize * 5);
+          state.fetchLimit = Math.min(2000, Math.max(defaultFetchLimit, clamped * 5));
           void refresh({ keepScroll: false });
         }
+      }
+    };
+
+    const pageSizeInput = mount.querySelector("#req-page-size");
+    if (pageSizeInput) {
+      pageSizeInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          applyCustomRowsPerPage(pageSizeInput, { refetchIfNeeded: true });
+          pageSizeInput.blur();
+        } else if (ev.key === "Escape") {
+          pageSizeInput.value = String(state.settings.rows_per_page);
+          pageSizeInput.blur();
+        }
+      });
+      pageSizeInput.addEventListener("blur", () => {
+        applyCustomRowsPerPage(pageSizeInput, { refetchIfNeeded: true });
+      });
+      pageSizeInput.addEventListener("change", () => {
+        applyCustomRowsPerPage(pageSizeInput, { refetchIfNeeded: true });
+      });
+    }
+
+    const settingRowsInput = mount.querySelector("#setting-rows-per-page");
+    if (settingRowsInput) {
+      settingRowsInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          applyCustomRowsPerPage(settingRowsInput);
+          settingRowsInput.blur();
+        } else if (ev.key === "Escape") {
+          settingRowsInput.value = String(state.settings.rows_per_page);
+          settingRowsInput.blur();
+        }
+      });
+      settingRowsInput.addEventListener("blur", () => {
+        applyCustomRowsPerPage(settingRowsInput);
+      });
+      settingRowsInput.addEventListener("change", () => {
+        applyCustomRowsPerPage(settingRowsInput);
       });
     }
 

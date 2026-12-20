@@ -105,7 +105,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "model_display": "element",
     "lang": "auto",
     "default_period": "7d",
-    "rows_per_page": 20,
+    "rows_per_page": 15,
     "default_x_scale": "active",
     "default_additive_mode": "cumulative",
     "semantic_colors": True,
@@ -953,7 +953,7 @@ def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[
     if raw.get("default_period") in ("today", "7d", "30d", "all"):
         out["default_period"] = raw["default_period"]
     rpp = raw.get("rows_per_page")
-    if isinstance(rpp, int) and not isinstance(rpp, bool) and rpp in (20, 30, 50, 100):
+    if isinstance(rpp, int) and not isinstance(rpp, bool) and 1 <= rpp <= 500:
         out["rows_per_page"] = rpp
     if raw.get("default_x_scale") in ("active", "linear"):
         out["default_x_scale"] = raw["default_x_scale"]
