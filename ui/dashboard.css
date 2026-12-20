@@ -60,6 +60,21 @@
   --el-gen-bg2: #e2e7f0;
   --el-gen-border: #cbd2e1;
   --el-gen-fg: #334155;
+  --eff-min-bg: rgba(100, 116, 139, 0.10);
+  --eff-min-border: rgba(100, 116, 139, 0.28);
+  --eff-min-fg: #475569;
+  --eff-low-bg: rgba(14, 165, 233, 0.11);
+  --eff-low-border: rgba(14, 165, 233, 0.32);
+  --eff-low-fg: #0369a1;
+  --eff-med-bg: rgba(16, 185, 129, 0.11);
+  --eff-med-border: rgba(16, 185, 129, 0.32);
+  --eff-med-fg: #047857;
+  --eff-high-bg: rgba(245, 158, 11, 0.12);
+  --eff-high-border: rgba(245, 158, 11, 0.36);
+  --eff-high-fg: #b45309;
+  --eff-xhigh-bg: rgba(225, 29, 72, 0.10);
+  --eff-xhigh-border: rgba(225, 29, 72, 0.30);
+  --eff-xhigh-fg: #be123c;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
@@ -121,6 +136,21 @@
     --el-gen-bg2: rgba(100, 116, 139, 0.16);
     --el-gen-border: rgba(148, 163, 184, 0.34);
     --el-gen-fg: #cbd5e1;
+    --eff-min-bg: rgba(148, 163, 184, 0.14);
+    --eff-min-border: rgba(148, 163, 184, 0.30);
+    --eff-min-fg: #cbd5e1;
+    --eff-low-bg: rgba(56, 189, 248, 0.16);
+    --eff-low-border: rgba(56, 189, 248, 0.36);
+    --eff-low-fg: #7dd3fc;
+    --eff-med-bg: rgba(52, 211, 153, 0.16);
+    --eff-med-border: rgba(52, 211, 153, 0.36);
+    --eff-med-fg: #6ee7b7;
+    --eff-high-bg: rgba(251, 191, 36, 0.16);
+    --eff-high-border: rgba(251, 191, 36, 0.38);
+    --eff-high-fg: #fcd34d;
+    --eff-xhigh-bg: rgba(251, 113, 133, 0.16);
+    --eff-xhigh-border: rgba(251, 113, 133, 0.38);
+    --eff-xhigh-fg: #fda4af;
   }
 }
 
@@ -180,6 +210,21 @@
   --el-gen-bg2: rgba(100, 116, 139, 0.16);
   --el-gen-border: rgba(148, 163, 184, 0.34);
   --el-gen-fg: #cbd5e1;
+  --eff-min-bg: rgba(148, 163, 184, 0.14);
+  --eff-min-border: rgba(148, 163, 184, 0.30);
+  --eff-min-fg: #cbd5e1;
+  --eff-low-bg: rgba(56, 189, 248, 0.16);
+  --eff-low-border: rgba(56, 189, 248, 0.36);
+  --eff-low-fg: #7dd3fc;
+  --eff-med-bg: rgba(52, 211, 153, 0.16);
+  --eff-med-border: rgba(52, 211, 153, 0.36);
+  --eff-med-fg: #6ee7b7;
+  --eff-high-bg: rgba(251, 191, 36, 0.16);
+  --eff-high-border: rgba(251, 191, 36, 0.38);
+  --eff-high-fg: #fcd34d;
+  --eff-xhigh-bg: rgba(251, 113, 133, 0.16);
+  --eff-xhigh-border: rgba(251, 113, 133, 0.38);
+  --eff-xhigh-fg: #fda4af;
 }
 
 *, *::before, *::after {
@@ -1242,21 +1287,55 @@ table.req-table tbody tr:last-child td {
   font-weight: 600;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  color: var(--amber);
+  background: var(--accent-soft);
+  border: 1px dashed var(--accent);
+  color: var(--accent-strong);
   text-transform: lowercase;
 }
 
 .effort-pill {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-sans);
   font-size: 10px;
-  font-weight: 600;
-  padding: 1px 5px;
+  font-weight: 650;
+  padding: 1px 6px;
   border-radius: 4px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   color: var(--text-secondary);
   text-transform: lowercase;
+  line-height: 1.4;
+}
+
+.effort-pill.effort-minimal {
+  background: var(--eff-min-bg);
+  border-color: var(--eff-min-border);
+  color: var(--eff-min-fg);
+}
+
+.effort-pill.effort-low {
+  background: var(--eff-low-bg);
+  border-color: var(--eff-low-border);
+  color: var(--eff-low-fg);
+}
+
+.effort-pill.effort-medium {
+  background: var(--eff-med-bg);
+  border-color: var(--eff-med-border);
+  color: var(--eff-med-fg);
+}
+
+.effort-pill.effort-high {
+  background: var(--eff-high-bg);
+  border-color: var(--eff-high-border);
+  color: var(--eff-high-fg);
+}
+
+.effort-pill.effort-xhigh {
+  background: var(--eff-xhigh-bg);
+  border-color: var(--eff-xhigh-border);
+  color: var(--eff-xhigh-fg);
 }
 
 table.req-table td.cost-cell {

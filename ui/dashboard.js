@@ -324,7 +324,7 @@ const I18N = {
       additiveCum: "累计曲线",
       additivePerCall: "单次用量",
       semanticColorsLabel: "明细表语义着色",
-      semanticColorsDesc: "按阈值用绿 / 橙 / 红区分缓存命中率（≥90% / 50–90% / <50%）、首字耗时（<6s / 6–15s / ≥15s）与总耗时（<10s / 10–25s / ≥25s）",
+      semanticColorsDesc: "按阈值或档位着色：推理档位（minimal 灰 / low 蓝 / medium 绿 / high 橙 / xhigh 红）、缓存命中率（≥90% / 50–90% / <50%）、首字（<6s / 6–15s / ≥15s）与总耗时（<10s / 10–25s / ≥25s）",
       aboutReadTitle: "本地只读解析",
       aboutReadDesc: "仅读取本机 Antigravity 会话日志与只读 SQLite，不修改任何原始数据，不请求远程额度接口。",
       aboutSpeedTitle: "输出速度口径",
@@ -491,7 +491,7 @@ const I18N = {
       additiveCum: "Cumulative",
       additivePerCall: "Per call",
       semanticColorsLabel: "Table semantic colors",
-      semanticColorsDesc: "Color-code Cache Hit (≥90% / 50–90% / <50%), TTFT (<6s / 6–15s / ≥15s), and Duration (<10s / 10–25s / ≥25s)",
+      semanticColorsDesc: "Color-code Effort (minimal / low / medium / high / xhigh), Cache Hit (≥90% / 50–90% / <50%), TTFT (<6s / 6–15s / ≥15s), and Duration (<10s / 10–25s / ≥25s)",
       aboutReadTitle: "Local read-only access",
       aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without modifying session files or calling remote quota APIs.",
       aboutSpeedTitle: "Speed methodology",
@@ -2460,12 +2460,24 @@ export function createUsageDashboard(mount, adapter) {
     };
   }
 
+  function getEffortClass(effort) {
+    if (state.settings.semantic_colors === false) return "";
+    const e = String(effort || "").trim().toLowerCase();
+    if (!e) return "";
+    if (e === "xhigh" || e === "extra-high") return " effort-xhigh";
+    if (e === "high") return " effort-high";
+    if (e === "medium") return " effort-medium";
+    if (e === "low") return " effort-low";
+    if (e === "minimal" || e === "extra-low") return " effort-minimal";
+    return "";
+  }
+
   function renderRequestModelCell(r, modeOverride = null) {
     const mode = modeOverride || state.settings.model_display || "element";
     const modelName = r.model || "unknown";
     const el = parseModelElement(modelName);
     const color = hashColor(modelName);
-    const effortBadge = r.effort ? `<span class="effort-pill">${esc(r.effort)}</span>` : "";
+    const effortBadge = r.effort ? `<span class="effort-pill${getEffortClass(r.effort)}">${esc(r.effort)}</span>` : "";
     if (mode === "element" && el) {
       const trialBadge = el.isTrial ? `<span class="trial-pill">trial</span>` : "";
       const tip = `${modelName} · #${el.num} ${el.name}`;
@@ -2533,7 +2545,7 @@ export function createUsageDashboard(mount, adapter) {
                       <div><div class="detail-item-label">${esc(tr.detail.step)}</div><div class="detail-item-val">${esc(r.step != null ? `#${r.step}` : "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.servedModel)}</div><div class="detail-item-val">${esc(r.model || "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.rawModel)}</div><div class="detail-item-val">${esc(r.raw_model || "—")}</div></div>
-                      <div><div class="detail-item-label">${esc(tr.detail.effort)}</div><div class="detail-item-val">${esc(r.effort || "—")}</div></div>
+                      <div><div class="detail-item-label">${esc(tr.detail.effort)}</div><div class="detail-item-val">${r.effort ? `<span class="effort-pill${getEffortClass(r.effort)}">${esc(r.effort)}</span>` : "—"}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.uncachedIn)}</div><div class="detail-item-val">${esc(String(r.input || 0))}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.cacheRead)}</div><div class="detail-item-val">${esc(String(r.cache_read || 0))}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.cacheWrite)}</div><div class="detail-item-val">${esc(String(r.cache_write || 0))}</div></div>
@@ -2674,9 +2686,9 @@ export function createUsageDashboard(mount, adapter) {
 
     const previewSamples = [
       { model: "gemini-4-hydrogen", effort: "xhigh" },
-      { model: "gemini-4-neon", effort: "xhigh" },
-      { model: "gemini-4-helium", effort: "high" },
-      { model: "gemini-4-argon-trial", effort: "medium" },
+      { model: "gemini-4-neon", effort: "high" },
+      { model: "gemini-4-helium", effort: "medium" },
+      { model: "gemini-4-argon-trial", effort: "low" },
     ];
     const previewCellsHtml = previewSamples
       .map((sample) => `<div class="preview-sample-row">${renderRequestModelCell(sample)}</div>`)
