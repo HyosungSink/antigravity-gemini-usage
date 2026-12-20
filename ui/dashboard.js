@@ -83,15 +83,9 @@ const I18N = {
     tipCallIndex: (i) => `第 ${i} 次请求`,
     tipTokens: "本次 Token",
     tipCalls: "请求数",
-    heatmapTitle: "用量热力图",
-    heatmapSub: (days) => `最近 8 周的每日用量 · 活跃 ${days} 天`,
-    heatmapHint: "点击有记录的日期可筛选下方明细",
-    hmTotal: "近 8 周总量",
-    hmAvg: "活跃日均",
-    hmPeak: "单日峰值",
-    hmActive: "活跃天数",
-    hmActiveSub: (a, total) => `占比 ${Math.round((a / total) * 100)}%`,
-    hmPeakHint: "点击筛选当日",
+    heatmapTitle: "近 8 周热力图",
+    heatmapSub: (days) => `活跃 ${days} 天`,
+    heatmapHint: "点击日期筛选明细",
     less: "少",
     more: "多",
     weekdays: ["周一", "", "周三", "", "周五", "", "周日"],
@@ -189,15 +183,9 @@ const I18N = {
     tipCallIndex: (i) => `Request #${i}`,
     tipTokens: "Request tokens",
     tipCalls: "Requests",
-    heatmapTitle: "Activity Heatmap",
-    heatmapSub: (days) => `Daily usage over the past 8 weeks · ${days} active days`,
-    heatmapHint: "Click any active day to filter requests below",
-    hmTotal: "8-Week Total",
-    hmAvg: "Active Daily Avg",
-    hmPeak: "Peak Day",
-    hmActive: "Active Days",
-    hmActiveSub: (a, total) => `${Math.round((a / total) * 100)}% of days`,
-    hmPeakHint: "Click to filter",
+    heatmapTitle: "8-Week Activity",
+    heatmapSub: (days) => `${days} active days`,
+    heatmapHint: "Click day to filter",
     less: "Less",
     more: "More",
     weekdays: ["Mon", "", "Wed", "", "Fri", "", "Sun"],
@@ -744,7 +732,127 @@ export function createUsageDashboard(mount, adapter) {
     return 0;
   }
 
-  function renderKpiStrip(data) {
+  function renderEmbeddedHeatmap(data) {
+    const tr = t();
+    const hm = data.heatmap || { end_day: new Date().toISOString().slice(0, 10), weeks: 8, days: {} };
+    const dayMap = hm.days || {};
+    const metric = state.heatmapMetric;
+    const mIdx = metric === "requests" ? 0 : metric === "cost" ? 2 : 1;
+
+    const parts = String(hm.end_day).split("-").map(Number);
+    const endDate = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date();
+    const endDow = (endDate.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const endSunday = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() + (6 - endDow));
+    const weeks = hm.weeks || 8;
+    const startMonday = new Date(endSunday.getFullYear(), endSunday.getMonth(), endSunday.getDate() - (weeks * 7 - 1));
+
+    const posValues = [];
+    let activeDays = 0;
+
+    for (let w = 0; w < weeks; w++) {
+      for (let d = 0; d < 7; d++) {
+        const cur = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7 + d);
+        if (cur > endDate) continue;
+        const iso = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+        const vals = dayMap[iso];
+        if (!vals) continue;
+        if (vals[0] > 0) activeDays++;
+        const v = Number(vals[mIdx]) || 0;
+        if (v > 0) posValues.push(v);
+      }
+    }
+
+    posValues.sort((a, b) => a - b);
+    const q = (p) => (posValues.length ? posValues[Math.min(posValues.length - 1, Math.floor(posValues.length * p))] : 0);
+    const t1 = q(0.25);
+    const t2 = q(0.55);
+    const t3 = q(0.82);
+
+    const levelOf = (v) => {
+      if (!v || v <= 0) return 0;
+      if (v <= t1) return 1;
+      if (v <= t2) return 2;
+      if (v <= t3) return 3;
+      return 4;
+    };
+
+    const cell = 16;
+    const gap = 4;
+    const step = cell + gap;
+    const leftPad = 30;
+    const topPad = 17;
+    const svgW = leftPad + weeks * step + 2;
+    const svgH = topPad + 7 * step;
+
+    let colLabelsSvg = "";
+    let cellsSvg = "";
+    const todayIso = `${endDate.getFullYear()}-${String(endDate.getMonth() + 1).padStart(2, "0")}-${String(endDate.getDate()).padStart(2, "0")}`;
+
+    for (let w = 0; w < weeks; w++) {
+      const colDate = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7);
+      const colX = leftPad + w * step;
+      if ((weeks - 1 - w) % 2 === 0) {
+        const lbl = `${String(colDate.getMonth() + 1).padStart(2, "0")}/${String(colDate.getDate()).padStart(2, "0")}`;
+        colLabelsSvg += `<text class="chart-axis-text" x="${(colX + cell / 2).toFixed(1)}" y="10" text-anchor="middle" style="font-size:10px">${esc(lbl)}</text>`;
+      }
+      for (let d = 0; d < 7; d++) {
+        const cur = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7 + d);
+        if (cur > endDate) continue;
+        const iso = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+        const entry = dayMap[iso];
+        const val = entry ? Number(entry[mIdx]) || 0 : 0;
+        const lvl = levelOf(val);
+        const x = colX;
+        const y = topPad + d * step;
+        const isSel = state.selectedDay === iso;
+        const isToday = iso === todayIso;
+        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="4" fill="var(--hm-${lvl})"${isToday && !isSel ? ' stroke="var(--accent)" stroke-width="1.2"' : ""}/>`;
+      }
+    }
+
+    let dowSvg = "";
+    tr.weekdays.forEach((label, idx) => {
+      if (!label) return;
+      const y = topPad + idx * step + cell / 2 + 3.5;
+      dowSvg += `<text class="chart-axis-text" x="0" y="${y.toFixed(1)}" style="font-size:10px">${esc(label)}</text>`;
+    });
+
+    const hmTabs = ["tokens", "requests", "cost"]
+      .map(
+        (m) =>
+          `<button class="seg-btn${metric === m ? " active" : ""}" data-hm="${m}">${esc(tr.metrics[m])}</button>`
+      )
+      .join("");
+
+    return `
+      <div class="kpi-heatmap">
+        <div class="kpi-hm-head">
+          <div class="kpi-hm-title">${esc(tr.heatmapTitle)}<span class="kpi-hm-sub">${esc(tr.heatmapSub(activeDays))}</span></div>
+          <div class="seg compact">${hmTabs}</div>
+        </div>
+        <div class="kpi-hm-body">
+          <svg class="heatmap-svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+            ${colLabelsSvg}
+            ${dowSvg}
+            ${cellsSvg}
+          </svg>
+        </div>
+        <div class="kpi-hm-foot">
+          <span>${esc(tr.heatmapHint)}</span>
+          <div class="heatmap-legend">
+            <span>${esc(tr.less)}</span>
+            <span class="hm-swatch" style="background:var(--hm-0)"></span>
+            <span class="hm-swatch" style="background:var(--hm-1)"></span>
+            <span class="hm-swatch" style="background:var(--hm-2)"></span>
+            <span class="hm-swatch" style="background:var(--hm-3)"></span>
+            <span class="hm-swatch" style="background:var(--hm-4)"></span>
+            <span>${esc(tr.more)}</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderOverviewBento(data) {
     const tr = t();
     const tot = data.totals || {};
     const totalTok = tot.tokens || 0;
@@ -773,45 +881,39 @@ export function createUsageDashboard(mount, adapter) {
     if (tot.speed_count) speedSubParts.push(tr.kpi.timedCount(tot.speed_count));
     if (tot.avg_ttft_ms) speedSubParts.push(tr.kpi.avgTtft(fmtSec(tot.avg_ttft_ms, state.lang)));
 
-    const reqSubParts = [];
-    if (tot.conversations != null) reqSubParts.push(tr.kpi.sessions(tot.conversations));
-    if (tot.active_days != null) reqSubParts.push(tr.kpi.activeDays(tot.active_days));
-
     return `
-      <section class="card kpi-strip">
-        <div class="kpi-cell">
-          <div class="kpi-label">${esc(tr.kpi.tokens)}</div>
-          <div class="kpi-value">${esc(compact(totalTok))}</div>
-          <div class="kpi-bar" title="${esc(`${tr.kpi.input} ${compact(inp)} · ${tr.kpi.output} ${compact(out)} · ${tr.kpi.cache} ${compact(cacheAll)}`)}">
-            <div class="kpi-bar-seg" style="width:${pIn.toFixed(1)}%;background:#6366f1"></div>
-            <div class="kpi-bar-seg" style="width:${pOut.toFixed(1)}%;background:#f59e0b"></div>
-            <div class="kpi-bar-seg" style="width:${pCache.toFixed(1)}%;background:#10b981"></div>
+      <section class="card overview-bento">
+        <div class="kpi-grid">
+          <div class="kpi-cell">
+            <div class="kpi-label">${esc(tr.kpi.tokens)}</div>
+            <div class="kpi-value">${esc(compact(totalTok))}</div>
+            <div class="kpi-bar" title="${esc(`${tr.kpi.input} ${compact(inp)} · ${tr.kpi.output} ${compact(out)} · ${tr.kpi.cache} ${compact(cacheAll)}`)}">
+              <div class="kpi-bar-seg" style="width:${pIn.toFixed(1)}%;background:#6366f1"></div>
+              <div class="kpi-bar-seg" style="width:${pOut.toFixed(1)}%;background:#f59e0b"></div>
+              <div class="kpi-bar-seg" style="width:${pCache.toFixed(1)}%;background:#10b981"></div>
+            </div>
+            <div class="kpi-sub">${esc(tr.kpi.input)} ${esc(compact(inp))} · ${esc(tr.kpi.output)} ${esc(compact(out))} · ${esc(tr.kpi.cache)} ${esc(compact(cacheAll))}</div>
           </div>
-          <div class="kpi-sub">${esc(tr.kpi.input)} ${esc(compact(inp))} · ${esc(tr.kpi.output)} ${esc(compact(out))} · ${esc(tr.kpi.cache)} ${esc(compact(cacheAll))}</div>
-        </div>
-        <div class="kpi-cell">
-          <div class="kpi-label">${esc(tr.kpi.requests)}</div>
-          <div class="kpi-value">${esc(String(tot.requests || 0))}</div>
-          <div class="kpi-sub">${esc(reqSubParts.join(" · ") || "—")}</div>
-        </div>
-        <div class="kpi-cell">
-          <div class="kpi-label">${esc(tr.kpi.cost)}</div>
-          <div class="kpi-value money">${esc(costText)}</div>
-          <div class="kpi-sub">${esc(costSub)}</div>
-        </div>
-        <div class="kpi-cell">
-          <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
-          <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
-          <div class="kpi-bar">
-            <div class="kpi-bar-fill" style="width:${Math.min(100, Math.max(0, hitPct)).toFixed(1)}%;background:linear-gradient(90deg,#10b981,#059669)"></div>
+          <div class="kpi-cell">
+            <div class="kpi-label">${esc(tr.kpi.cost)}</div>
+            <div class="kpi-value money">${esc(costText)}</div>
+            <div class="kpi-sub">${esc(costSub)}</div>
           </div>
-          <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
+          <div class="kpi-cell">
+            <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
+            <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
+            <div class="kpi-bar">
+              <div class="kpi-bar-fill" style="width:${Math.min(100, Math.max(0, hitPct)).toFixed(1)}%;background:linear-gradient(90deg,#10b981,#059669)"></div>
+            </div>
+            <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label">${esc(tr.kpi.speed)}</div>
+            <div class="kpi-value">${speedDisplay}</div>
+            <div class="kpi-sub">${esc(speedSubParts.join(" · ") || "—")}</div>
+          </div>
         </div>
-        <div class="kpi-cell">
-          <div class="kpi-label">${esc(tr.kpi.speed)}</div>
-          <div class="kpi-value">${speedDisplay}</div>
-          <div class="kpi-sub">${esc(speedSubParts.join(" · ") || "—")}</div>
-        </div>
+        ${renderEmbeddedHeatmap(data)}
       </section>`;
   }
 
@@ -1716,177 +1818,6 @@ export function createUsageDashboard(mount, adapter) {
     };
   }
 
-  function renderHeatmapCard(data) {
-    const tr = t();
-    const hm = data.heatmap || { end_day: new Date().toISOString().slice(0, 10), weeks: 8, days: {} };
-    const dayMap = hm.days || {};
-    const metric = state.heatmapMetric;
-    const mIdx = metric === "requests" ? 0 : metric === "cost" ? 2 : 1;
-
-    const parts = String(hm.end_day).split("-").map(Number);
-    const endDate = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date();
-    const endDow = (endDate.getDay() + 6) % 7; // Mon=0 .. Sun=6
-    const endSunday = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() + (6 - endDow));
-    const weeks = hm.weeks || 8;
-    const startMonday = new Date(endSunday.getFullYear(), endSunday.getMonth(), endSunday.getDate() - (weeks * 7 - 1));
-
-    const posValues = [];
-    let activeDays = 0;
-    let totalMetric = 0;
-    let peakVal = 0;
-    let peakDay = "";
-    let elapsedDays = 0;
-
-    for (let w = 0; w < weeks; w++) {
-      for (let d = 0; d < 7; d++) {
-        const cur = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7 + d);
-        if (cur > endDate) continue;
-        elapsedDays++;
-        const iso = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
-        const vals = dayMap[iso];
-        if (!vals) continue;
-        if (vals[0] > 0) activeDays++;
-        const v = Number(vals[mIdx]) || 0;
-        if (v > 0) {
-          posValues.push(v);
-          totalMetric += v;
-          if (v > peakVal) {
-            peakVal = v;
-            peakDay = iso;
-          }
-        }
-      }
-    }
-
-    posValues.sort((a, b) => a - b);
-    const q = (p) => (posValues.length ? posValues[Math.min(posValues.length - 1, Math.floor(posValues.length * p))] : 0);
-    const t1 = q(0.25);
-    const t2 = q(0.55);
-    const t3 = q(0.82);
-
-    const levelOf = (v) => {
-      if (!v || v <= 0) return 0;
-      if (v <= t1) return 1;
-      if (v <= t2) return 2;
-      if (v <= t3) return 3;
-      return 4;
-    };
-
-    const cell = 22;
-    const gap = 5;
-    const step = cell + gap;
-    const leftPad = 34;
-    const topPad = 20;
-    const svgW = leftPad + weeks * step + 4;
-    const svgH = topPad + 7 * step + 2;
-
-    let colLabelsSvg = "";
-    let cellsSvg = "";
-    const todayIso = `${endDate.getFullYear()}-${String(endDate.getMonth() + 1).padStart(2, "0")}-${String(endDate.getDate()).padStart(2, "0")}`;
-
-    for (let w = 0; w < weeks; w++) {
-      const colDate = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7);
-      const colX = leftPad + w * step;
-      if ((weeks - 1 - w) % 2 === 0) {
-        const lbl = `${String(colDate.getMonth() + 1).padStart(2, "0")}/${String(colDate.getDate()).padStart(2, "0")}`;
-        colLabelsSvg += `<text class="chart-axis-text" x="${(colX + cell / 2).toFixed(1)}" y="12" text-anchor="middle">${esc(lbl)}</text>`;
-      }
-      for (let d = 0; d < 7; d++) {
-        const cur = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7 + d);
-        if (cur > endDate) continue;
-        const iso = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
-        const entry = dayMap[iso];
-        const val = entry ? Number(entry[mIdx]) || 0 : 0;
-        const lvl = levelOf(val);
-        const x = colX;
-        const y = topPad + d * step;
-        const isSel = state.selectedDay === iso;
-        const isToday = iso === todayIso;
-        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="5" fill="var(--hm-${lvl})"${isToday && !isSel ? ' stroke="var(--accent)" stroke-width="1.3"' : ""}/>`;
-      }
-    }
-
-    let dowSvg = "";
-    tr.weekdays.forEach((label, idx) => {
-      if (!label) return;
-      const y = topPad + idx * step + cell / 2 + 4;
-      dowSvg += `<text class="chart-axis-text" x="0" y="${y.toFixed(1)}">${esc(label)}</text>`;
-    });
-
-    const hmTabs = ["tokens", "requests", "cost"]
-      .map(
-        (m) =>
-          `<button class="seg-btn${metric === m ? " active" : ""}" data-hm="${m}">${esc(tr.metrics[m])}</button>`
-      )
-      .join("");
-
-    const fmtHmVal = (v) => (metric === "cost" ? money(v, true) : metric === "requests" ? String(Math.round(v)) : compact(v));
-    const avgPerActive = activeDays > 0 ? totalMetric / activeDays : 0;
-    const peakBlock = peakDay
-      ? `<button class="hm-stat" data-peak-day="${esc(peakDay)}">
-           <div class="hm-stat-label">${esc(tr.hmPeak)}</div>
-           <div class="hm-stat-val">${esc(fmtHmVal(peakVal))}</div>
-           <div class="hm-stat-sub">${esc(peakDay)} · ${esc(tr.hmPeakHint)}</div>
-         </button>`
-      : `<div class="hm-stat">
-           <div class="hm-stat-label">${esc(tr.hmPeak)}</div>
-           <div class="hm-stat-val">—</div>
-           <div class="hm-stat-sub">—</div>
-         </div>`;
-
-    return `
-      <section class="card heatmap-card">
-        <div class="heatmap-head">
-          <div>
-            <h2 class="section-title">${esc(tr.heatmapTitle)}</h2>
-            <div class="section-sub">${esc(tr.heatmapSub(activeDays))}</div>
-          </div>
-          <div class="seg">${hmTabs}</div>
-        </div>
-        <div class="heatmap-body">
-          <div class="heatmap-scroll">
-            <div class="heatmap-inner">
-              <svg class="heatmap-svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
-                ${colLabelsSvg}
-                ${dowSvg}
-                ${cellsSvg}
-              </svg>
-            </div>
-          </div>
-          <div class="hm-stats">
-            <div class="hm-stat">
-              <div class="hm-stat-label">${esc(tr.hmTotal)}</div>
-              <div class="hm-stat-val">${esc(fmtHmVal(totalMetric))}</div>
-              <div class="hm-stat-sub">${esc(tr.metrics[metric])}</div>
-            </div>
-            <div class="hm-stat">
-              <div class="hm-stat-label">${esc(tr.hmAvg)}</div>
-              <div class="hm-stat-val">${esc(activeDays ? fmtHmVal(avgPerActive) : "—")}</div>
-              <div class="hm-stat-sub">${esc(tr.kpi.activeDays(activeDays))}</div>
-            </div>
-            ${peakBlock}
-            <div class="hm-stat">
-              <div class="hm-stat-label">${esc(tr.hmActive)}</div>
-              <div class="hm-stat-val">${esc(`${activeDays} / ${elapsedDays}`)}</div>
-              <div class="hm-stat-sub">${esc(tr.hmActiveSub(activeDays, Math.max(1, elapsedDays)))}</div>
-            </div>
-          </div>
-        </div>
-        <div class="heatmap-foot">
-          <span>${esc(tr.heatmapHint)}</span>
-          <div class="heatmap-legend">
-            <span>${esc(tr.less)}</span>
-            <span class="hm-swatch" style="background:var(--hm-0)"></span>
-            <span class="hm-swatch" style="background:var(--hm-1)"></span>
-            <span class="hm-swatch" style="background:var(--hm-2)"></span>
-            <span class="hm-swatch" style="background:var(--hm-3)"></span>
-            <span class="hm-swatch" style="background:var(--hm-4)"></span>
-            <span>${esc(tr.more)}</span>
-          </div>
-        </div>
-      </section>`;
-  }
-
   function renderRequestsSection(data) {
     const tr = t();
     const tot = data.totals || {};
@@ -2109,9 +2040,8 @@ export function createUsageDashboard(mount, adapter) {
         </header>
         ${errorHtml}
         ${renderCustomRangeBar(data)}
-        ${renderKpiStrip(data)}
+        ${renderOverviewBento(data)}
         ${renderAnalyticsCard(data)}
-        ${renderHeatmapCard(data)}
         ${renderRequestsSection(data)}
         <footer class="foot">
           <span>${esc(tr.footerNote(data.files ?? 0))}</span>
@@ -2255,6 +2185,60 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  function bindHeatmapEvents() {
+    const hmBox = mount.querySelector(".kpi-heatmap");
+    if (!hmBox) return;
+    hmBox.querySelectorAll("[data-hm]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-hm");
+        if (next && next !== state.heatmapMetric) {
+          state.heatmapMetric = next;
+          updateHeatmapOnly();
+        }
+      });
+    });
+
+    const hmDays = (state.data && state.data.heatmap && state.data.heatmap.days) || {};
+    hmBox.querySelectorAll(".hm-cell").forEach((cell) => {
+      const day = cell.getAttribute("data-day");
+      const showDayTip = (ev) => {
+        const entry = hmDays[day] || [0, 0, 0];
+        const tr = t();
+        showTooltip(
+          `<div class="tip-title"><span>${esc(day)}</span></div>
+           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.tokens)}</span><span class="tip-val">${esc(compact(entry[1]))}</span></div>
+           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.requests)}</span><span class="tip-val">${esc(String(entry[0]))}</span></div>
+           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.cost)}</span><span class="tip-val">${esc(money(entry[2]))}</span></div>`,
+          ev.clientX,
+          ev.clientY
+        );
+      };
+      cell.addEventListener("mouseenter", showDayTip);
+      cell.addEventListener("mousemove", (ev) => {
+        if (tooltipEl && tooltipEl.classList.contains("visible")) showDayTip(ev);
+      });
+      cell.addEventListener("mouseleave", hideTooltip);
+      cell.addEventListener("click", () => {
+        if (!hmDays[day]) return;
+        selectDayFilter(day);
+      });
+    });
+  }
+
+  function updateHeatmapOnly() {
+    if (!state.data) return;
+    hideTooltip();
+    const oldBox = mount.querySelector(".kpi-heatmap");
+    if (!oldBox) {
+      render();
+      return;
+    }
+    const tpl = document.createElement("template");
+    tpl.innerHTML = renderEmbeddedHeatmap(state.data).trim();
+    oldBox.replaceWith(tpl.content.firstElementChild);
+    bindHeatmapEvents();
+  }
+
   function bindEvents() {
     mount.querySelectorAll("[data-period]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2309,44 +2293,7 @@ export function createUsageDashboard(mount, adapter) {
     });
 
     bindAnalyticsEvents();
-
-    mount.querySelectorAll("[data-hm]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.heatmapMetric = btn.getAttribute("data-hm");
-        render();
-      });
-    });
-
-    const peakBtn = mount.querySelector("[data-peak-day]");
-    if (peakBtn) {
-      peakBtn.addEventListener("click", () => selectDayFilter(peakBtn.getAttribute("data-peak-day")));
-    }
-
-    const hmDays = (state.data && state.data.heatmap && state.data.heatmap.days) || {};
-    mount.querySelectorAll(".hm-cell").forEach((cell) => {
-      const day = cell.getAttribute("data-day");
-      const showDayTip = (ev) => {
-        const entry = hmDays[day] || [0, 0, 0];
-        const tr = t();
-        showTooltip(
-          `<div class="tip-title"><span>${esc(day)}</span></div>
-           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.tokens)}</span><span class="tip-val">${esc(compact(entry[1]))}</span></div>
-           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.requests)}</span><span class="tip-val">${esc(String(entry[0]))}</span></div>
-           <div class="tip-row"><span class="tip-name">${esc(tr.metrics.cost)}</span><span class="tip-val">${esc(money(entry[2]))}</span></div>`,
-          ev.clientX,
-          ev.clientY
-        );
-      };
-      cell.addEventListener("mouseenter", showDayTip);
-      cell.addEventListener("mousemove", (ev) => {
-        if (tooltipEl && tooltipEl.classList.contains("visible")) showDayTip(ev);
-      });
-      cell.addEventListener("mouseleave", hideTooltip);
-      cell.addEventListener("click", () => {
-        if (!hmDays[day]) return;
-        selectDayFilter(day);
-      });
-    });
+    bindHeatmapEvents();
 
     mount.querySelectorAll("[data-clear]").forEach((btn) => {
       btn.addEventListener("click", () => {
