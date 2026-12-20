@@ -179,7 +179,9 @@ class UsageTests(unittest.TestCase):
             sig2 = module._file_signature(transcript, conv_id, "app")
             self.assertNotEqual(sig1, sig2)
 
-    def test_protobuf_step_parses_timing_without_usage_field(self):
+    def test_protobuf_step_rejects_tool_step_and_guards_rollback_mismatch(self):
+        import sqlite3
+
         def varint(n):
             out = bytearray()
             while True:
@@ -194,17 +196,55 @@ class UsageTests(unittest.TestCase):
         def field_bytes(num, payload):
             return varint((num << 3) | 2) + varint(len(payload)) + payload
 
-        def pb_ts(sec):
-            return varint((1 << 3) | 0) + varint(sec)
+        def field_varint(num, val):
+            return varint((num << 3) | 0) + varint(val)
 
-        # Build step metadata with time (1), first (6), end (7), generation (20->3), but NO usage (9)
-        gen_msg = varint((3 << 3) | 0) + varint(42)
-        blob = field_bytes(1, pb_ts(1700000000)) + field_bytes(6, pb_ts(1700000005)) + field_bytes(7, pb_ts(1700000012)) + field_bytes(20, gen_msg)
-        info = module.protobuf_step(blob)
-        self.assertIsNotNone(info)
-        self.assertEqual(info["generation"], 42)
-        self.assertEqual(round((info["first"] - info["time"]).total_seconds()), 5)
-        self.assertEqual(round((info["end"] - info["time"]).total_seconds()), 12)
+        def pb_ts(sec):
+            return field_varint(1, sec)
+
+        # 1. Tool step (no field 9 usage) MUST be rejected by protobuf_step
+        gen_msg = field_varint(3, 42)
+        tool_blob = field_bytes(1, pb_ts(1700000000)) + field_bytes(6, pb_ts(1700000005)) + field_bytes(7, pb_ts(1700000012)) + field_bytes(20, gen_msg)
+        self.assertIsNone(module.protobuf_step(tool_blob))
+
+        # 2. Rollback reuse of step_index=10: old JSONL call at t=1700000000 (out=100) must NOT match
+        #    new branch DB step at t=1700000300 (out=250), while new JSONL call at t=1700000300 MUST match!
+        usage_new = field_varint(2, 500) + field_varint(3, 250) + field_bytes(11, b"resp-new")
+        model_blob = (
+            field_bytes(1, pb_ts(1700000300))
+            + field_bytes(6, pb_ts(1700000302))
+            + field_bytes(7, pb_ts(1700000305))
+            + field_bytes(9, usage_new)
+            + field_bytes(20, gen_msg)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = "rollback-conv"
+            jf = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            jf.parent.mkdir(parents=True)
+            entries = [
+                {"step_index": 10, "source": "MODEL", "created_at": datetime.fromtimestamp(1700000000, timezone.utc).isoformat(), "model": "gemini-4-neon-high", "input_tokens": 400, "output_tokens": 100},
+                {"step_index": 10, "source": "MODEL", "created_at": datetime.fromtimestamp(1700000300, timezone.utc).isoformat(), "model": "gemini-4-neon-high", "input_tokens": 500, "output_tokens": 250},
+            ]
+            jf.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+            db = root / "conversations" / f"{conv_id}.db"
+            db.parent.mkdir(parents=True)
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+            con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
+            con.execute("INSERT INTO steps VALUES (10, 15, ?)", (model_blob,))
+            con.commit()
+            con.close()
+
+            records = sorted(module.parse_file(jf, conv_id, "Antigravity", "app"), key=lambda r: r["ts"])
+            self.assertEqual(len(records), 2)
+            # Rolled-back call keeps original timestamp and has no stolen DB timing
+            self.assertEqual(round(records[0]["ts"]), 1700000000)
+            self.assertEqual(records[0]["duration_ms"], 0)
+            # New branch call matches DB timing accurately
+            self.assertEqual(round(records[1]["ts"]), 1700000300)
+            self.assertEqual(records[1]["ttft_ms"], 2000)
+            self.assertEqual(records[1]["duration_ms"], 5000)
 
     def test_worker_and_mcp_server_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmpcache:

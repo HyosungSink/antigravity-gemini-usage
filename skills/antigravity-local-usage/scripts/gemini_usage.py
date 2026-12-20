@@ -35,7 +35,7 @@ PRICES: dict[str, dict[str, float]] = {
 EFFORT_SUFFIX = re.compile(r"-(?:tiered-)?(minimal|extra-low|low|medium|high|extra-high|xhigh)$", re.I)
 DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 
@@ -343,12 +343,8 @@ def protobuf_step(data: bytes) -> dict[str, Any] | None:
         else:
             break
 
-    if result.get("time") is None:
+    if usage_bounds is None or result.get("time") is None:
         return None
-    if usage_bounds is None:
-        if result.get("first") is None and result.get("end") is None and "generation" not in result:
-            return None
-        return result
 
     uo, uend = usage_bounds
     while uo < uend:
@@ -394,8 +390,7 @@ def protobuf_step(data: bytes) -> dict[str, Any] | None:
         else:
             break
 
-    has_usage = sum(result.get(key, 0) for key in ("input", "output", "cache_read", "cache_write")) > 0
-    if not has_usage and result.get("first") is None and result.get("end") is None and "generation" not in result:
+    if sum(result.get(key, 0) for key in ("input", "output", "cache_read", "cache_write")) == 0:
         return None
     return result
 
@@ -427,7 +422,7 @@ def _database_info_checked(
 
             if needed_steps is None:
                 rows = connection.execute(
-                    "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx"
+                    "SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx"
                 )
                 for index, data in rows:
                     if not isinstance(data, bytes):
@@ -443,7 +438,7 @@ def _database_info_checked(
                     chunk = sorted_steps[start : start + SQLITE_IN_CHUNK]
                     placeholders = ",".join("?" for _ in chunk)
                     rows = connection.execute(
-                        f"SELECT idx, metadata FROM steps WHERE idx IN ({placeholders}) AND metadata IS NOT NULL",
+                        f"SELECT idx, metadata FROM steps WHERE idx IN ({placeholders}) AND step_type = 15 AND metadata IS NOT NULL",
                         chunk,
                     )
                     for index, data in rows:
@@ -569,17 +564,24 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
         raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
         model = normalize_model(raw_model)
         effort = extract_effort(raw_model)
-        from_database = database.get(step) if isinstance(step, int) else None
-        if from_database and from_database.get("model"):
-            model = from_database["model"]
-        if from_database and from_database.get("time"):
-            at = from_database["time"]
         inp = number(item.get("input_tokens"))
         out = number(item.get("output_tokens"))
         cache_read = number(item.get("cache_read_tokens", item.get("cache_read", 0)))
         cache_write = number(item.get("cache_write_tokens", item.get("cache_write", 0)))
         if inp + out + cache_read + cache_write == 0:
             continue
+        candidate_db = database.get(step) if isinstance(step, int) else None
+        # Guard against conversation rollback/retry step_index reuse:
+        # only enrich from DB when timestamp and output token count match the JSONL entry.
+        from_database = None
+        if candidate_db and candidate_db.get("time") is not None:
+            dt_sec = abs((candidate_db["time"] - at).total_seconds())
+            if dt_sec <= 5 and candidate_db.get("output", 0) == out:
+                from_database = candidate_db
+        if from_database and from_database.get("model"):
+            model = from_database["model"]
+        if from_database and from_database.get("time"):
+            at = from_database["time"]
         ttft_ms = 0
         duration_ms = 0
         speed = 0.0
