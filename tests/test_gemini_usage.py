@@ -545,12 +545,13 @@ class UsageTests(unittest.TestCase):
             recs.sort(key=lambda r: r["ts"])
             self.assertEqual(len(recs), 4)
 
-            # 1. Pure tool_calls: e2e speed = 7000 / 70s = 100 tok/s, ttft_ms = 0
+            # 1. Pure tool_calls: keeps e2e speed = 7000 / 70s = 100 tok/s & speed_e2e=True, ttft_ms = 0
             r_tool = recs[0]
             self.assertEqual(r_tool["step"], 10)
             self.assertEqual(r_tool["ttft_ms"], 0)
             self.assertEqual(r_tool["duration_ms"], 70000)
             self.assertAlmostEqual(r_tool["speed"], 100.0, places=1)
+            self.assertTrue(r_tool["speed_e2e"])
 
             # 2. CHECKPOINT (step_type=23): model normalized from sfield 21 -> gemini-4-neon, >200K tiered cost!
             r_ck = recs[1]
@@ -559,6 +560,7 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(r_ck["raw_model"], "checkpoint")
             self.assertEqual(r_ck["ttft_ms"], 5000)
             self.assertAlmostEqual(r_ck["speed"], 200.0, places=1)
+            self.assertFalse(r_ck["speed_e2e"])
             # >200K long-context rates for gemini-4-neon: in=6.0, out=22.5, cr=0.30
             expected_ck_cost = (5000 * 6.0 + 3000 * 22.5 + 250000 * 0.30) / 1_000_000
             self.assertAlmostEqual(r_ck["cost"], expected_ck_cost, places=6)
@@ -569,11 +571,14 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(recs[2]["model"], "gemini-4-neon")
             self.assertEqual(recs[3]["model"], "gemini-4-neon")
 
-            # 4. Aggregate weighted speed uses dur_ms for pure tool call (70s) + decode_ms for ck (15s) = 10000/85s
+            # 4. Pure tool_calls speed is EXCLUDED from avg_speed, speed_count, and speed chart series
             agg = module.aggregate(recs, "all", "all")
             self.assertEqual(agg["totals"]["requests"], 4)
-            self.assertAlmostEqual(agg["totals"]["avg_speed"], round(10000 / 85.0, 1), places=1)
-            self.assertEqual(agg["totals"]["avg_ttft_ms"], 5000)  # Pure tool_call did NOT pollute avg_ttft_ms!
+            self.assertAlmostEqual(agg["totals"]["avg_speed"], 200.0, places=1)
+            self.assertEqual(agg["totals"]["speed_count"], 1)
+            self.assertEqual(agg["totals"]["speed_e2e_excluded"], 1)
+            self.assertEqual(agg["totals"]["avg_ttft_ms"], 5000)
+            self.assertEqual(agg["series"]["sp"], [0, 200, 0, 0])
 
     def test_tiered_pricing_argon_trial_markdown_unpriced_and_global_fork_dedup(self):
         # Standard <=200K vs Long >200K pricing

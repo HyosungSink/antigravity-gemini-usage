@@ -61,6 +61,8 @@ const I18N = {
       timedCount: (n) => `${n} 次计时`,
       avgTtft: (s) => `首字平均 ${s}`,
       tokPerSec: "token/秒",
+      speedScopeTag: "不含纯工具调用",
+      speedScopeTip: "纯工具调用在「请求明细」中保留端到端输出速度，但不计入均速、模型榜与速度图表统计",
     },
     metrics: {
       tokens: "Token",
@@ -127,7 +129,12 @@ const I18N = {
       `${reqs} 个请求 · 输入 ${inp} · 输出 ${out} · 缓存写入 ${cw} · 缓存读取 ${cr}`,
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
       `${req} 个请求${cost ? ` · ${cost}` : ""}${speed ? ` · ${speed}` : ""}${ttft ? ` · 首字 ${ttft}` : ""} · 命中率 ${hit} · ${share}`,
-    footerNote: (files) => `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算，未查询 Google 服务端剩余额度`,
+    e2ePill: "端到端",
+    e2eSpeedTip: "纯工具调用按端到端吞吐（输出 / 总耗时）计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
+    e2eDecodeDetail: "端到端（纯工具调用，不计入均速统计）",
+    speedChartNote: (excluded) =>
+      `说明：纯工具调用仅在「请求明细」中保留端到端速度，不计入均速、模型榜与速度曲线统计${excluded > 0 ? `（当前范围已排除 ${excluded} 次纯工具调用）` : ""}`,
+    footerNote: (files) => `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算（未查询服务端额度）· 纯工具调用仅在明细保留端到端速度，不计入速度统计`,
     dedupNote: (n) => `已去重 ${n} 条 Side question 请求`,
     totalLabel: "合计",
     secUnit: "秒",
@@ -166,6 +173,8 @@ const I18N = {
       timedCount: (n) => `${n} timed`,
       avgTtft: (s) => `avg TTFT ${s}`,
       tokPerSec: "tok/s",
+      speedScopeTag: "Excl. tool-only",
+      speedScopeTip: "Tool-only calls keep end-to-end speed in Requests, but are excluded from average speed and speed chart stats",
     },
     metrics: {
       tokens: "Tokens",
@@ -232,7 +241,12 @@ const I18N = {
       `${reqs} requests · In ${inp} · Out ${out} · Cache write ${cw} · Cache read ${cr}`,
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
       `${req} reqs${cost ? ` · ${cost}` : ""}${speed ? ` · ${speed}` : ""}${ttft ? ` · TTFT ${ttft}` : ""} · Hit ${hit} · ${share}`,
-    footerNote: (files) => `Read-only from ${files} local Antigravity transcripts · Cost is estimated; server quota is never queried`,
+    e2ePill: "E2E",
+    e2eSpeedTip: "Tool-only call end-to-end throughput (output / duration); shown here for reference only, excluded from averages and charts",
+    e2eDecodeDetail: "End-to-end (tool-only call, excluded from speed stats)",
+    speedChartNote: (excluded) =>
+      `Note: Tool-only calls keep end-to-end speed in Requests only and are excluded from averages and speed charts${excluded > 0 ? ` (${excluded} excluded in range)` : ""}`,
+    footerNote: (files) => `Read-only from ${files} local transcripts · Cost is estimated (server quota not queried) · Tool-only calls keep E2E speed in Requests only, excluded from speed stats`,
     dedupNote: (n) => `${n} duplicate Side question calls removed`,
     totalLabel: "Total",
     secUnit: "s",
@@ -978,7 +992,10 @@ export function createUsageDashboard(mount, adapter) {
             <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
           </div>
           <div class="kpi-cell">
-            <div class="kpi-label">${esc(tr.kpi.speed)}</div>
+            <div class="kpi-label">
+              <span>${esc(tr.kpi.speed)}</span>
+              <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
+            </div>
             <div class="kpi-value">${speedDisplay}</div>
             <div class="kpi-sub">${esc(speedSubParts.join(" · ") || "—")}</div>
           </div>
@@ -1074,6 +1091,13 @@ export function createUsageDashboard(mount, adapter) {
           .join("")
       : `<div class="chart-empty" style="height:120px">${esc(tr.noChartData)}</div>`;
 
+    const speedExcludedCount = state.selectedSeries
+      ? ((data.models || []).find((m) => m.model === state.selectedSeries)?.speed_e2e_excluded || 0)
+      : (data.totals?.speed_e2e_excluded || 0);
+    const speedNoteHtml = metric === "speed"
+      ? `<div class="chart-scope-note">${esc(tr.speedChartNote(speedExcludedCount))}</div>`
+      : "";
+
     return `
       <section class="card analytics-card">
         <div class="card-toolbar">
@@ -1093,6 +1117,7 @@ export function createUsageDashboard(mount, adapter) {
             <span class="chart-meta-pill" id="usage-chart-pill"><span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(badgeText)}</span>
           </div>
         </div>
+        ${speedNoteHtml}
         <div class="analytics-body">
           <div class="chart-stage" id="usage-chart-stage"></div>
           <div class="breakdown-list">${breakdownHtml}</div>
@@ -2014,6 +2039,11 @@ export function createUsageDashboard(mount, adapter) {
             let detailHtml = "";
             if (isExpanded) {
               const decodeMs = durMs > 0 && r.ttft_ms > 0 ? Math.max(0, durMs - r.ttft_ms) : 0;
+              const decodeDisplay = r.speed_e2e
+                ? tr.e2eDecodeDetail
+                : decodeMs
+                  ? fmtSec(decodeMs, state.lang)
+                  : "—";
               detailHtml = `
                 <tr class="detail-row">
                   <td colspan="10">
@@ -2026,11 +2056,15 @@ export function createUsageDashboard(mount, adapter) {
                       <div><div class="detail-item-label">${esc(tr.detail.uncachedIn)}</div><div class="detail-item-val">${esc(String(r.input || 0))}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.cacheRead)}</div><div class="detail-item-val">${esc(String(r.cache_read || 0))}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.cacheWrite)}</div><div class="detail-item-val">${esc(String(r.cache_write || 0))}</div></div>
-                      <div><div class="detail-item-label">${esc(tr.detail.decodeTime)}</div><div class="detail-item-val">${esc(decodeMs ? fmtSec(decodeMs, state.lang) : "—")}</div></div>
+                      <div><div class="detail-item-label">${esc(tr.detail.decodeTime)}</div><div class="detail-item-val">${esc(decodeDisplay)}</div></div>
                     </div>
                   </td>
                 </tr>`;
             }
+
+            const speedCell = r.speed_e2e && r.speed > 0
+              ? `<td class="num muted-cell" title="${esc(tr.e2eSpeedTip)}"><span class="speed-e2e-wrap"><span class="e2e-pill">${esc(tr.e2ePill)}</span><span>${esc(fmtSpeed(r.speed, state.lang))}</span></span></td>`
+              : `<td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
 
             return `
               <tr class="req-row${isExpanded ? " expanded" : ""}" data-row="${esc(rowKey)}">
@@ -2043,7 +2077,7 @@ export function createUsageDashboard(mount, adapter) {
                 ${costCell}
                 <td class="num ${ttftClass}">${esc(fmtSec(ttftMs, state.lang))}</td>
                 <td class="num ${latClass}">${esc(fmtSec(durMs, state.lang))}</td>
-                <td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>
+                ${speedCell}
               </tr>${detailHtml}`;
           })
           .join("")

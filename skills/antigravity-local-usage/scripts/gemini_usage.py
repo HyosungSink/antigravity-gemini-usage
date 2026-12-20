@@ -96,7 +96,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "orchestrator-(hydrogen)": "gemini-4-hydrogen",
 }
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 
@@ -770,6 +770,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "ttft_ms": ttft_ms,
             "duration_ms": duration_ms,
             "speed": speed,
+            "speed_e2e": bool(is_pure_tool and speed > 0),
             "response": response,
         }
         if response:
@@ -903,6 +904,7 @@ def _serialize_records_compact(
             r["duration_ms"],
             round(r["speed"], 2) if r["speed"] else 0,
             r.get("response", ""),
+            1 if r.get("speed_e2e") else 0,
         ]
         for r in records
     ]
@@ -950,6 +952,7 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
                 "ttft_ms": int(row[8]),
                 "duration_ms": int(row[9]),
                 "speed": float(row[10]),
+                "speed_e2e": bool(row[12]) if len(row) > 12 else False,
                 "response": row[11],
             }
         )
@@ -1358,6 +1361,7 @@ def empty_totals() -> dict[str, Any]:
         "_decode_out": 0,
         "_decode_ms": 0,
         "_speed_count": 0,
+        "_speed_e2e_excluded": 0,
         "_ttft_sum": 0.0,
         "_ttft_count": 0,
         "_duration_sum": 0.0,
@@ -1386,11 +1390,14 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
     dur = record.get("duration_ms", 0)
     ttft = record.get("ttft_ms", 0)
     if speed and speed > 0:
-        eff_ms = (dur - ttft) if ttft > 0 else dur
-        if eff_ms >= 100 and out > 0:
-            totals["_decode_out"] += out
-            totals["_decode_ms"] += eff_ms
-            totals["_speed_count"] += 1
+        if record.get("speed_e2e"):
+            totals["_speed_e2e_excluded"] += 1
+        else:
+            decode_ms = dur - ttft
+            if decode_ms >= 100 and out > 0:
+                totals["_decode_out"] += out
+                totals["_decode_ms"] += decode_ms
+                totals["_speed_count"] += 1
     if ttft and ttft > 0:
         totals["_ttft_sum"] += ttft
         totals["_ttft_count"] += 1
@@ -1410,6 +1417,7 @@ def finish(totals: dict[str, Any], total_tokens_for_share: int | None = None) ->
     cleaned["cache_hit"] = cleaned["cache_read"] / denominator if denominator else 0.0
     cleaned["avg_speed"] = round(totals.get("_decode_out", 0) / (decode_ms / 1000), 1) if decode_ms > 0 else 0.0
     cleaned["speed_count"] = speed_count
+    cleaned["speed_e2e_excluded"] = totals.get("_speed_e2e_excluded", 0)
     cleaned["avg_ttft_ms"] = round(totals.get("_ttft_sum", 0.0) / ttft_count) if ttft_count else 0
     cleaned["ttft_count"] = ttft_count
     cleaned["avg_duration_ms"] = round(totals.get("_duration_sum", 0.0) / duration_count) if duration_count else 0
@@ -1479,7 +1487,7 @@ def _build_series(
         if c is None and rec["model"] in PRICES:
             c = record_cost(rec["model"], inp, out, cr, cw)
         append_cost(round(c * 100_000) if c is not None else -1)
-        sp = rec.get("speed", 0)
+        sp = 0 if rec.get("speed_e2e") else rec.get("speed", 0)
         append_sp(round(sp) if sp and sp > 0 else 0)
         tf = rec.get("ttft_ms", 0)
         append_tf(int(tf) if tf and tf > 0 else 0)
