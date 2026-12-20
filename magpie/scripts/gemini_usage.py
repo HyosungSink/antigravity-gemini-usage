@@ -85,6 +85,9 @@ PRICES: dict[str, dict[str, float]] = {
         "cache_write_long": 8.0,
     },
 }
+# Underlying model pricing aliases (preserve served model names while pricing by base model)
+PRICES["gemini-flash-worker-agy"] = dict(PRICES["gemini-4-hydrogen"])
+PRICES["gemini-pro-orchestrator-g1-pro"] = dict(PRICES["gemini-4-argon"])
 EFFORT_SUFFIX = re.compile(
     r"(?:-(?:tiered-)?|\s*\()(minimal|extra-low|low|medium|high|extra-high|xhigh)\)?$",
     re.I,

@@ -832,6 +832,24 @@ class UsageTests(unittest.TestCase):
                 self.assertAlmostEqual(module.record_cost("gemini-4-helium", 100_000, 10_000, 50_000, 0), 0.22875, places=6)
                 self.assertAlmostEqual(module.record_cost("gemini-4-helium", 250_000, 10_000, 50_000, 0), 0.45375, places=6)
 
+                # Underlying pricing aliases for flash-worker (Hydrogen) and orchestrator (Argon)
+                self.assertEqual(
+                    module.record_cost("gemini-flash-worker-agy", 100_000, 10_000, 50_000, 0),
+                    module.record_cost("gemini-4-hydrogen", 100_000, 10_000, 50_000, 0),
+                )
+                self.assertEqual(
+                    module.record_cost("gemini-flash-worker-agy", 250_000, 10_000, 50_000, 0),
+                    module.record_cost("gemini-4-hydrogen", 250_000, 10_000, 50_000, 0),
+                )
+                self.assertEqual(
+                    module.record_cost("gemini-pro-orchestrator-g1-pro", 100_000, 10_000, 50_000, 0),
+                    module.record_cost("gemini-4-argon", 100_000, 10_000, 50_000, 0),
+                )
+                self.assertEqual(
+                    module.record_cost("gemini-pro-orchestrator-g1-pro", 250_000, 10_000, 50_000, 0),
+                    module.record_cost("gemini-4-argon", 250_000, 10_000, 50_000, 0),
+                )
+
                 # Worker mode: save_settings, get_settings, period="default", and ensure_page_fit
                 worker_env = dict(os.environ)
                 worker_env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)

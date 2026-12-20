@@ -103,9 +103,23 @@ function writeLocalSettings(settings) {
   } catch {}
 }
 
+const MODEL_ELEMENT_OVERRIDES = {
+  "gemini-flash-worker-agy": { element: "hydrogen", variantTag: "worker" },
+  "gemini-pro-orchestrator-g1-pro": { element: "argon", variantTag: "orch" },
+};
+
 function parseModelElement(modelName) {
   const raw = String(modelName || "").trim().toLowerCase();
   if (!raw) return null;
+  const override = MODEL_ELEMENT_OVERRIDES[raw];
+  if (override && PERIODIC_ELEMENTS[override.element]) {
+    return {
+      ...PERIODIC_ELEMENTS[override.element],
+      isTrial: false,
+      variantTag: override.variantTag || "",
+      model: modelName,
+    };
+  }
   const tokens = raw.split(/[-_\s()]+/).filter(Boolean);
   const variantTag = tokens.includes("trial")
     ? "trial"
