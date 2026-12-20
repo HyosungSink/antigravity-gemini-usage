@@ -28,6 +28,12 @@ from urllib.parse import quote
 
 LONG_CONTEXT_THRESHOLD = 200_000
 PRICES: dict[str, dict[str, float]] = {
+    "gemini-4-helium": {
+        "input": 1.5,
+        "output": 7.5,
+        "cache_read": 0.075,
+        "cache_write": 1.5,
+    },
     "gemini-4-hydrogen": {
         "input": 1.5,
         "output": 7.5,
@@ -90,10 +96,13 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "gemini-carbon": "gemini-4-carbon",
     "gemini-argon": "gemini-4-argon",
     "gemini-helium": "gemini-4-helium",
+    "gemini-titanium": "gemini-4-titanium",
     "orchestrator-(argon)": "gemini-4-argon",
     "orchestrator-(neon)": "gemini-4-neon",
     "orchestrator-(carbon)": "gemini-4-carbon",
     "orchestrator-(hydrogen)": "gemini-4-hydrogen",
+    "orchestrator-(helium)": "gemini-4-helium",
+    "orchestrator-(titanium)": "gemini-4-titanium",
 }
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
@@ -596,7 +605,9 @@ def _database_info_checked(
                 imm_conn = None
                 try:
                     imm_conn = sqlite3.connect(immutable_uri, uri=True, timeout=2.5)
-                    return _query_database_connection(imm_conn, needed_steps), True
+                    imm_data = _query_database_connection(imm_conn, needed_steps)
+                    # Re-verify no live WAL appeared mid-read; if it did, return data but don't cache it.
+                    return imm_data, _wal_absent_or_empty(database)
                 except (OSError, sqlite3.Error, ValueError):
                     return {}, False
                 finally:
@@ -992,24 +1003,21 @@ def save_ui_settings(patch: Any, reset: bool = False) -> dict[str, Any]:
     updated = _sanitize_ui_settings(patch, base=current)
     path = _settings_file_path()
     if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(path.parent))
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(updated, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(tmp_name, path)
+        except Exception:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(updated, handle, ensure_ascii=False, indent=2)
-                    handle.write("\n")
-                os.replace(tmp_name, path)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-            st = _stat_pair(path)
-            _SETTINGS_CACHE = ((str(path), st[0], st[1]), dict(updated))
-        except OSError:
-            pass
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        st = _stat_pair(path)
+        _SETTINGS_CACHE = ((str(path), st[0], st[1]), dict(updated))
     return updated
 
 
@@ -2124,6 +2132,8 @@ def run_worker() -> int:
                 req_model = req.get("model") or None
                 req_query = req.get("q") or None
                 limit = number(req.get("limit", 0))
+                if req.get("ensure_page_fit") and limit > 0:
+                    limit = max(limit, int(load_ui_settings().get("rows_per_page", 15)))
                 offset = number(req.get("offset", 0))
                 payload = store.query_report(
                     period,
@@ -2145,7 +2155,7 @@ def run_worker() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Report local Antigravity Gemini usage")
-    parser.add_argument("--period", choices=("today", "7d", "30d", "all", "custom"), default="7d")
+    parser.add_argument("--period", choices=("today", "7d", "30d", "all", "custom", "default"), default="7d")
     parser.add_argument("--start", default=None, help="Custom inclusive start date (YYYY-MM-DD)")
     parser.add_argument("--end", default=None, help="Custom inclusive end date (YYYY-MM-DD)")
     parser.add_argument("--source", choices=("all", "app", "cli"), default="all")
@@ -2158,11 +2168,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.worker:
         return run_worker()
+    eff_period = load_ui_settings().get("default_period", "7d") if args.period == "default" else args.period
     if args.as_json:
         print(
             json.dumps(
                 _DEFAULT_STORE.query_report(
-                    args.period,
+                    eff_period,
                     args.source,
                     start_date=args.start,
                     end_date=args.end,
@@ -2177,7 +2188,7 @@ def main() -> int:
         )
     else:
         records, files, errors, side_duplicates = load_records()
-        data = aggregate(records, args.period, args.source, start_date=args.start, end_date=args.end)
+        data = aggregate(records, eff_period, args.source, start_date=args.start, end_date=args.end)
         if args.model or args.q:
             mf = (args.model or "").strip()
             qf = (args.q or "").strip().lower()

@@ -96,7 +96,11 @@ function ensureWorker() {
     pending.delete(msg.id);
     clearTimeout(entry.timer);
     if (msg.ok) entry.resolve(msg.data);
-    else entry.reject(new Error(msg.error || "usage worker error"));
+    else {
+      const appErr = new Error(msg.error || "usage worker error");
+      appErr.isWorkerAppError = true;
+      entry.reject(appErr);
+    }
   });
 
   let stderrBuf = "";
@@ -148,10 +152,30 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
   });
 }
 
-async function queryReport({ period = "7d", start = "", end = "", source = "all", limit = 400, offset = 0, model = "", q = "" } = {}) {
+function shouldRecycleWorker(err) {
+  if (!err || err.isWorkerAppError) return false;
+  const failedProc = err.workerProc;
+  if (!failedProc || workerProc !== failedProc) return false;
+  if (err.timedOut || failedProc.exitCode !== null || failedProc.killed) return true;
+  return ![...pending.values()].some((entry) => entry.proc === failedProc);
+}
+
+async function sendWorkerWithRetry(req) {
+  try {
+    return await sendWorkerRequest(req);
+  } catch (err) {
+    if (err?.isWorkerAppError) throw err;
+    if (shouldRecycleWorker(err)) {
+      stopWorker(err.workerProc);
+    }
+    return await sendWorkerRequest(req);
+  }
+}
+
+async function queryReport({ period = "default", start = "", end = "", source = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
-  const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
+  const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
   const numLimit = Number(limit);
   const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.min(5000, Math.floor(numLimit)) : 400;
@@ -159,7 +183,8 @@ async function queryReport({ period = "7d", start = "", end = "", source = "all"
   const selectedOffset = Number.isFinite(numOffset) && numOffset > 0 ? Math.floor(numOffset) : 0;
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${selectedModel}:${selectedQ}`;
+  const fitFlag = ensurePageFit ? 1 : 0;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
 
   const cached = getMicroCache(key);
   if (cached) return cached;
@@ -175,22 +200,12 @@ async function queryReport({ period = "7d", start = "", end = "", source = "all"
       source: selectedSource,
       limit: selectedLimit,
       offset: selectedOffset || undefined,
+      ensure_page_fit: ensurePageFit || undefined,
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
     try {
-      const data = await sendWorkerRequest(req);
-      setMicroCache(key, data);
-      return data;
-    } catch (err) {
-      const failedProc = err?.workerProc;
-      const otherPendingOnSame = failedProc
-        ? [...pending.values()].some((entry) => entry.proc === failedProc)
-        : false;
-      if (failedProc && workerProc === failedProc && (!otherPendingOnSame || err?.timedOut)) {
-        stopWorker(failedProc);
-      }
-      const data = await sendWorkerRequest(req);
+      const data = await sendWorkerWithRetry(req);
       setMicroCache(key, data);
       return data;
     } finally {
@@ -275,7 +290,7 @@ async function sendHydratedIndex(res, url, headOnly = false) {
     let bootTimer = null;
     try {
       bootData = await Promise.race([
-        queryReport({ period, start, end, source, model, q, limit }),
+        queryReport({ period, start, end, source, model, q, limit, ensurePageFit: true }),
         new Promise((resolve) => {
           bootTimer = setTimeout(() => resolve(null), 220);
         }),
@@ -336,45 +351,43 @@ function readJsonBody(req, maxBytes = 8192) {
 }
 
 async function getSettings() {
-  const req = { cmd: "get_settings" };
-  try {
-    return await sendWorkerRequest(req);
-  } catch (err) {
-    const failedProc = err?.workerProc;
-    if (failedProc && workerProc === failedProc) stopWorker(failedProc);
-    return await sendWorkerRequest(req);
-  }
+  return sendWorkerWithRetry({ cmd: "get_settings" });
 }
 
 async function saveSettings(patch, reset = false) {
-  const req = { cmd: "save_settings", settings: patch, reset: Boolean(reset) };
-  try {
-    const data = await sendWorkerRequest(req);
-    microCache.clear();
-    return data;
-  } catch (err) {
-    const failedProc = err?.workerProc;
-    if (failedProc && workerProc === failedProc) stopWorker(failedProc);
-    const data = await sendWorkerRequest(req);
-    microCache.clear();
-    return data;
-  }
+  const data = await sendWorkerWithRetry({ cmd: "save_settings", settings: patch, reset: Boolean(reset) });
+  microCache.clear();
+  return data;
 }
 
 export async function startServer({ port = 3498 } = {}) {
   // Start warming cache immediately in background while binding HTTP port
   setImmediate(() => {
-    void queryReport({ period: "7d", source: "all", limit: 400 }).catch(() => {});
+    void queryReport({ period: "default", source: "all", limit: 400, ensurePageFit: true }).catch(() => {});
   });
 
   let actualPort = port;
   const isAllowedOrigin = (origin) =>
     typeof origin === "string" &&
     (origin === `http://127.0.0.1:${actualPort}` || origin === `http://localhost:${actualPort}`);
+  const isAllowedHost = (host) => {
+    if (!host) return true;
+    const h = String(host).trim().toLowerCase();
+    return (
+      h === `127.0.0.1:${actualPort}` ||
+      h === `localhost:${actualPort}` ||
+      h === `[::1]:${actualPort}`
+    );
+  };
 
   const server = createServer(async (req, res) => {
     const method = (req.method || "GET").toUpperCase();
     const headOnly = method === "HEAD";
+    // DNS rebinding defense: only allow loopback Host headers matching our bound port
+    if (!isAllowedHost(req.headers.host)) {
+      sendJson(res, 403, { error: "forbidden host" }, "", headOnly);
+      return;
+    }
     const reqOrigin = isAllowedOrigin(req.headers.origin) ? req.headers.origin : "";
     let url;
     try {
@@ -394,8 +407,9 @@ export async function startServer({ port = 3498 } = {}) {
         return;
       }
       if (method === "POST") {
-        // Strict CSRF defense: reject any cross-origin browser POST
-        if (req.headers.origin && !reqOrigin) {
+        // Strict CSRF defense: reject any cross-origin / cross-site browser POST
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -434,7 +448,7 @@ export async function startServer({ port = 3498 } = {}) {
     if (url.pathname === "/api/data") {
       try {
         const data = await queryReport({
-          period: url.searchParams.get("period") || "7d",
+          period: url.searchParams.get("period") || "default",
           start: url.searchParams.get("start") || "",
           end: url.searchParams.get("end") || "",
           source: url.searchParams.get("source") || "all",

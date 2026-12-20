@@ -104,7 +104,11 @@ function ensureWorker() {
     pending.delete(msg.id);
     clearTimeout(entry.timer);
     if (msg.ok) entry.resolve(msg.data);
-    else entry.reject(new Error(msg.error || "usage worker error"));
+    else {
+      const appErr = new Error(msg.error || "usage worker error");
+      appErr.isWorkerAppError = true;
+      entry.reject(appErr);
+    }
   });
 
   let stderrBuf = "";
@@ -156,16 +160,37 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
   });
 }
 
-async function queryUsage({ period = "7d", start = "", end = "", source = "all", limit = 250, offset = 0, model = "", q = "", bypassCache = false } = {}) {
+function shouldRecycleWorker(err) {
+  if (!err || err.isWorkerAppError) return false;
+  const failedProc = err.workerProc;
+  if (!failedProc || workerProc !== failedProc) return false;
+  if (err.timedOut || failedProc.exitCode !== null || failedProc.killed) return true;
+  return ![...pending.values()].some((entry) => entry.proc === failedProc);
+}
+
+async function sendWorkerWithRetry(req) {
+  try {
+    return await sendWorkerRequest(req);
+  } catch (err) {
+    if (err?.isWorkerAppError) throw err;
+    if (shouldRecycleWorker(err)) {
+      stopWorker(err.workerProc);
+    }
+    return await sendWorkerRequest(req);
+  }
+}
+
+async function queryUsage({ period = "default", start = "", end = "", source = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
-  const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
+  const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
   const selectedLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(2000, Math.floor(Number(limit))) : 250;
   const selectedOffset = Number.isFinite(Number(offset)) && Number(offset) > 0 ? Math.floor(Number(offset)) : 0;
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${selectedModel}:${selectedQ}`;
+  const fitFlag = ensurePageFit ? 1 : 0;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
 
   if (!bypassCache) {
     const cached = getMicroCache(key);
@@ -183,24 +208,12 @@ async function queryUsage({ period = "7d", start = "", end = "", source = "all",
       source: selectedSource,
       limit: selectedLimit,
       offset: selectedOffset || undefined,
+      ensure_page_fit: ensurePageFit || undefined,
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
     try {
-      const data = await sendWorkerRequest(req);
-      setMicroCache(key, data);
-      return data;
-    } catch (err) {
-      // Only recycle the failed worker when no other concurrent requests are still active on it,
-      // or when the process itself already exited/timed out.
-      const failedProc = err?.workerProc;
-      const otherPendingOnSame = failedProc
-        ? [...pending.values()].some((entry) => entry.proc === failedProc)
-        : false;
-      if (failedProc && workerProc === failedProc && (!otherPendingOnSame || err?.timedOut)) {
-        stopWorker(failedProc);
-      }
-      const data = await sendWorkerRequest(req);
+      const data = await sendWorkerWithRetry(req);
       setMicroCache(key, data);
       return data;
     } finally {
@@ -219,7 +232,7 @@ async function queryUsage({ period = "7d", start = "", end = "", source = "all",
 function triggerWarmup() {
   if (warmupStarted) return;
   warmupStarted = true;
-  setImmediate(() => { void queryUsage({ period: "7d", source: "all", limit: 250 }).catch(() => {}); });
+  setImmediate(() => { void queryUsage({ period: "default", source: "all", limit: 250, ensurePageFit: true }).catch(() => {}); });
 }
 
 // --- Cached self-contained HTML loader (<1ms on resources/read) ---
@@ -296,7 +309,7 @@ const showTool = {
   inputSchema: {
     type: "object",
     properties: {
-      period: { type: "string", enum: ["today", "7d", "30d", "all", "custom"], default: "7d" },
+      period: { type: "string", enum: ["today", "7d", "30d", "all", "custom"], description: "Optional period override; omits to use the user's saved default period" },
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
@@ -306,7 +319,7 @@ const showTool = {
     ui: { resourceUri: RESOURCE_URI },
     "com.google.antigravity/ui": {
       entrypoints: [
-        { type: "aux_pane", title: "Gemini 用量" },
+        { type: "aux_pane", title: "Gemini 用量", hideFloatingComposer: true },
         { type: "global", title: "Gemini 用量" },
       ],
     },
@@ -314,18 +327,18 @@ const showTool = {
 };
 
 const appDataTool = {
-  name: "get_gemini_usage_data",
+  name: "get_usage_data",
   description: "App-only tool to fetch refreshed local Antigravity Gemini usage data for the interactive UI.",
   inputSchema: {
     type: "object",
     properties: {
-      period: { type: "string", enum: ["today", "7d", "30d", "all", "custom"], default: "7d" },
+      period: { type: "string", enum: ["today", "7d", "30d", "all", "custom", "default"], default: "default" },
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
       model: { type: "string", description: "Optional served model filter for the requests table" },
       q: { type: "string", description: "Optional search query for the requests table" },
-      limit: { type: "integer", minimum: 10, maximum: 2000, default: 250 },
+      limit: { type: "integer", minimum: 1, maximum: 2000, default: 250 },
       offset: { type: "integer", minimum: 0, default: 0 },
     },
   },
@@ -417,6 +430,7 @@ async function handle(message) {
           end: args.end || "",
           source: args.source || "all",
           limit: 250,
+          ensurePageFit: true,
         });
         const mdText = reportMarkdown(data);
         const mdBytes = Buffer.byteLength(mdText, "utf8");
@@ -439,9 +453,9 @@ async function handle(message) {
         process.stdout.write(encoded);
         return;
       }
-      if (name === appDataTool.name) {
+      if (name === appDataTool.name || name === "get_gemini_usage_data") {
         const data = await queryUsage({
-          period: args.period || "7d",
+          period: args.period || "default",
           start: args.start || "",
           end: args.end || "",
           source: args.source || "all",
@@ -458,19 +472,11 @@ async function handle(message) {
         return;
       }
       if (name === appSettingsTool.name) {
-        const req = {
+        const saved = await sendWorkerWithRetry({
           cmd: "save_settings",
           settings: args,
           reset: Boolean(args.reset),
-        };
-        let saved;
-        try {
-          saved = await sendWorkerRequest(req);
-        } catch (err) {
-          const failedProc = err?.workerProc;
-          if (failedProc && workerProc === failedProc) stopWorker(failedProc);
-          saved = await sendWorkerRequest(req);
-        }
+        });
         microCache.clear();
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify(saved) }],

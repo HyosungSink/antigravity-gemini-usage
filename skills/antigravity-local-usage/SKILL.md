@@ -26,7 +26,7 @@ Choose the period from the user's wording:
 - `all` for every readable local transcript
 - `--period custom --start YYYY-MM-DD --end YYYY-MM-DD` for an explicit local date range
 
-Optional filters: `--source all|app|cli`, `--model <served-model>`, `--q <search-term>`, `--limit <n>`, and `--json`.
+Optional filters: `--source all|app|cli`, `--model <served-model>`, `--q <search-term>`, `--limit <n>`, `--offset <n>`, and `--json`.
 
 Present the command output in the current conversation. The report includes a summary, model totals, daily totals, and recent requests (including context compaction `CHECKPOINT` calls). Keep the report's note that the cost is a local estimate (using standard and >200K long-context tiers) and that Google server-side remaining quota is not queried. Tool-only buffered calls keep end-to-end throughput in request details only and are excluded from aggregate average speed and speed charts.
 

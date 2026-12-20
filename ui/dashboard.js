@@ -21,52 +21,41 @@ const FEATURED_ELEMENTS = [
   { num: 22, sym: "Ti", key: "titanium", name: "Titanium", theme: "el-ti" },
 ];
 
-const PERIODIC_ELEMENTS = {
-  hydrogen: { num: 1, sym: "H", name: "Hydrogen", theme: "el-h" },
-  helium: { num: 2, sym: "He", name: "Helium", theme: "el-he" },
-  lithium: { num: 3, sym: "Li", name: "Lithium", theme: "el-generic" },
-  beryllium: { num: 4, sym: "Be", name: "Beryllium", theme: "el-generic" },
-  boron: { num: 5, sym: "B", name: "Boron", theme: "el-generic" },
-  carbon: { num: 6, sym: "C", name: "Carbon", theme: "el-c" },
-  nitrogen: { num: 7, sym: "N", name: "Nitrogen", theme: "el-generic" },
-  oxygen: { num: 8, sym: "O", name: "Oxygen", theme: "el-generic" },
-  fluorine: { num: 9, sym: "F", name: "Fluorine", theme: "el-generic" },
-  neon: { num: 10, sym: "Ne", name: "Neon", theme: "el-ne" },
-  sodium: { num: 11, sym: "Na", name: "Sodium", theme: "el-generic" },
-  magnesium: { num: 12, sym: "Mg", name: "Magnesium", theme: "el-generic" },
-  aluminum: { num: 13, sym: "Al", name: "Aluminum", theme: "el-generic" },
-  aluminium: { num: 13, sym: "Al", name: "Aluminium", theme: "el-generic" },
-  silicon: { num: 14, sym: "Si", name: "Silicon", theme: "el-generic" },
-  phosphorus: { num: 15, sym: "P", name: "Phosphorus", theme: "el-generic" },
-  sulfur: { num: 16, sym: "S", name: "Sulfur", theme: "el-generic" },
-  chlorine: { num: 17, sym: "Cl", name: "Chlorine", theme: "el-generic" },
-  argon: { num: 18, sym: "Ar", name: "Argon", theme: "el-ar" },
-  potassium: { num: 19, sym: "K", name: "Potassium", theme: "el-generic" },
-  calcium: { num: 20, sym: "Ca", name: "Calcium", theme: "el-generic" },
-  scandium: { num: 21, sym: "Sc", name: "Scandium", theme: "el-generic" },
-  titanium: { num: 22, sym: "Ti", name: "Titanium", theme: "el-ti" },
-  vanadium: { num: 23, sym: "V", name: "Vanadium", theme: "el-generic" },
-  chromium: { num: 24, sym: "Cr", name: "Chromium", theme: "el-generic" },
-  manganese: { num: 25, sym: "Mn", name: "Manganese", theme: "el-generic" },
-  iron: { num: 26, sym: "Fe", name: "Iron", theme: "el-generic" },
-  cobalt: { num: 27, sym: "Co", name: "Cobalt", theme: "el-generic" },
-  nickel: { num: 28, sym: "Ni", name: "Nickel", theme: "el-generic" },
-  copper: { num: 29, sym: "Cu", name: "Copper", theme: "el-generic" },
-  zinc: { num: 30, sym: "Zn", name: "Zinc", theme: "el-generic" },
-  gallium: { num: 31, sym: "Ga", name: "Gallium", theme: "el-generic" },
-  germanium: { num: 32, sym: "Ge", name: "Germanium", theme: "el-generic" },
-  selenium: { num: 34, sym: "Se", name: "Selenium", theme: "el-generic" },
-  bromine: { num: 35, sym: "Br", name: "Bromine", theme: "el-generic" },
-  krypton: { num: 36, sym: "Kr", name: "Krypton", theme: "el-generic" },
-  silver: { num: 47, sym: "Ag", name: "Silver", theme: "el-generic" },
-  xenon: { num: 54, sym: "Xe", name: "Xenon", theme: "el-generic" },
-  tungsten: { num: 74, sym: "W", name: "Tungsten", theme: "el-generic" },
-  iridium: { num: 77, sym: "Ir", name: "Iridium", theme: "el-generic" },
-  platinum: { num: 78, sym: "Pt", name: "Platinum", theme: "el-generic" },
-  gold: { num: 79, sym: "Au", name: "Gold", theme: "el-generic" },
-  mercury: { num: 80, sym: "Hg", name: "Mercury", theme: "el-generic" },
-  radon: { num: 86, sym: "Rn", name: "Radon", theme: "el-generic" },
-};
+const PERIODIC_ELEMENTS = (() => {
+  const rows = [
+    [1,"H","Hydrogen","el-h"],[2,"He","Helium","el-he"],[3,"Li","Lithium"],[4,"Be","Beryllium"],[5,"B","Boron"],
+    [6,"C","Carbon","el-c"],[7,"N","Nitrogen"],[8,"O","Oxygen"],[9,"F","Fluorine"],[10,"Ne","Neon","el-ne"],
+    [11,"Na","Sodium"],[12,"Mg","Magnesium"],[13,"Al","Aluminum"],[14,"Si","Silicon"],[15,"P","Phosphorus"],
+    [16,"S","Sulfur"],[17,"Cl","Chlorine"],[18,"Ar","Argon","el-ar"],[19,"K","Potassium"],[20,"Ca","Calcium"],
+    [21,"Sc","Scandium"],[22,"Ti","Titanium","el-ti"],[23,"V","Vanadium"],[24,"Cr","Chromium"],[25,"Mn","Manganese"],
+    [26,"Fe","Iron"],[27,"Co","Cobalt"],[28,"Ni","Nickel"],[29,"Cu","Copper"],[30,"Zn","Zinc"],
+    [31,"Ga","Gallium"],[32,"Ge","Germanium"],[33,"As","Arsenic"],[34,"Se","Selenium"],[35,"Br","Bromine"],
+    [36,"Kr","Krypton"],[37,"Rb","Rubidium"],[38,"Sr","Strontium"],[39,"Y","Yttrium"],[40,"Zr","Zirconium"],
+    [41,"Nb","Niobium"],[42,"Mo","Molybdenum"],[43,"Tc","Technetium"],[44,"Ru","Ruthenium"],[45,"Rh","Rhodium"],
+    [46,"Pd","Palladium"],[47,"Ag","Silver"],[48,"Cd","Cadmium"],[49,"In","Indium"],[50,"Sn","Tin"],
+    [51,"Sb","Antimony"],[52,"Te","Tellurium"],[53,"I","Iodine"],[54,"Xe","Xenon"],[55,"Cs","Cesium"],
+    [56,"Ba","Barium"],[57,"La","Lanthanum"],[58,"Ce","Cerium"],[59,"Pr","Praseodymium"],[60,"Nd","Neodymium"],
+    [61,"Pm","Promethium"],[62,"Sm","Samarium"],[63,"Eu","Europium"],[64,"Gd","Gadolinium"],[65,"Tb","Terbium"],
+    [66,"Dy","Dysprosium"],[67,"Ho","Holmium"],[68,"Er","Erbium"],[69,"Tm","Thulium"],[70,"Yb","Ytterbium"],
+    [71,"Lu","Lutetium"],[72,"Hf","Hafnium"],[73,"Ta","Tantalum"],[74,"W","Tungsten"],[75,"Re","Rhenium"],
+    [76,"Os","Osmium"],[77,"Ir","Iridium"],[78,"Pt","Platinum"],[79,"Au","Gold"],[80,"Hg","Mercury"],
+    [81,"Tl","Thallium"],[82,"Pb","Lead"],[83,"Bi","Bismuth"],[84,"Po","Polonium"],[85,"At","Astatine"],
+    [86,"Rn","Radon"],[87,"Fr","Francium"],[88,"Ra","Radium"],[89,"Ac","Actinium"],[90,"Th","Thorium"],
+    [91,"Pa","Protactinium"],[92,"U","Uranium"],[93,"Np","Neptunium"],[94,"Pu","Plutonium"],[95,"Am","Americium"],
+    [96,"Cm","Curium"],[97,"Bk","Berkelium"],[98,"Cf","Californium"],[99,"Es","Einsteinium"],[100,"Fm","Fermium"],
+    [101,"Md","Mendelevium"],[102,"No","Nobelium"],[103,"Lr","Lawrencium"],[104,"Rf","Rutherfordium"],[105,"Db","Dubnium"],
+    [106,"Sg","Seaborgium"],[107,"Bh","Bohrium"],[108,"Hs","Hassium"],[109,"Mt","Meitnerium"],[110,"Ds","Darmstadtium"],
+    [111,"Rg","Roentgenium"],[112,"Cn","Copernicium"],[113,"Nh","Nihonium"],[114,"Fl","Flerovium"],[115,"Mc","Moscovium"],
+    [116,"Lv","Livermorium"],[117,"Ts","Tennessine"],[118,"Og","Oganesson"],
+  ];
+  const map = {};
+  for (const [num, sym, name, theme] of rows) {
+    map[name.toLowerCase()] = { num, sym, name, theme: theme || "el-generic" };
+  }
+  map.aluminium = map.aluminum;
+  map.caesium = map.cesium;
+  return map;
+})();
 
 function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   const out = { ...base };
@@ -118,12 +107,20 @@ function parseModelElement(modelName) {
   const raw = String(modelName || "").trim().toLowerCase();
   if (!raw) return null;
   const tokens = raw.split(/[-_\s()]+/).filter(Boolean);
+  const variantTag = tokens.includes("trial")
+    ? "trial"
+    : tokens.includes("preview")
+      ? "preview"
+      : tokens.includes("exp")
+        ? "exp"
+        : "";
   for (let i = tokens.length - 1; i >= 0; i--) {
     const info = PERIODIC_ELEMENTS[tokens[i]];
     if (info) {
       return {
         ...info,
-        isTrial: tokens.includes("trial"),
+        isTrial: Boolean(variantTag),
+        variantTag,
         model: modelName,
       };
     }
@@ -827,11 +824,21 @@ export function createUsageDashboard(mount, adapter) {
   let fetchSeq = 0;
   let saveSeq = 0;
   let savedBadgeTimer = null;
+  let pageFetchTimer = null;
   let tooltipEl = null;
   let resizeObserver = null;
   let chartRenderTimer = null;
   let searchTimer = null;
   let hoverRafId = 0;
+  let isPointerDown = false;
+  let pendingBlurCommit = null;
+
+  function flushPendingBlurCommit() {
+    if (!pendingBlurCommit) return;
+    const fn = pendingBlurCommit;
+    pendingBlurCommit = null;
+    fn();
+  }
 
   function applySettingsToRuntime(nextSettings, { isHydration = false } = {}) {
     state.settings = sanitizeSettings(nextSettings);
@@ -844,12 +851,20 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function hydrateSettingsFromData(data) {
-    if (!data || !data.settings || state.settingsHydrated) return;
-    state.settingsHydrated = true;
-    applySettingsToRuntime(data.settings, { isHydration: true });
+    if (!data || !data.settings) return;
+    if (!state.settingsHydrated) {
+      state.settingsHydrated = true;
+      applySettingsToRuntime(data.settings, { isHydration: true });
+      return;
+    }
+    // Sync external settings changes on Refresh when no local save is in flight
+    if (state.settingsSaveState !== "saving") {
+      applySettingsToRuntime(data.settings, { isHydration: false });
+    }
   }
 
   async function updateSettings(patch, { reset = false } = {}) {
+    pendingBlurCommit = null;
     const prev = state.settings;
     const optimistic = reset ? { ...DEFAULT_SETTINGS } : sanitizeSettings(patch, prev);
     const rowsChanged = optimistic.rows_per_page !== prev.rows_per_page;
@@ -884,14 +899,20 @@ export function createUsageDashboard(mount, adapter) {
 
     const seq = ++saveSeq;
     try {
-      const saved = await adapter.saveSettings(reset ? { reset: true } : patch);
+      // Send full optimistic snapshot on non-reset saves so concurrent edits never lose earlier fields
+      const saved = await adapter.saveSettings(reset ? { reset: true } : { ...optimistic });
       if (seq !== saveSeq) return;
+      let changedFromOptimistic = false;
       if (saved && typeof saved === "object") {
-        applySettingsToRuntime(saved, { isHydration: false });
+        const sanitized = sanitizeSettings(saved);
+        changedFromOptimistic = JSON.stringify(sanitized) !== JSON.stringify(state.settings);
+        applySettingsToRuntime(sanitized, { isHydration: false });
         if (state.data) state.data.settings = { ...state.settings };
       }
       state.settingsSaveState = "saved";
-      render();
+      if (state.activeTab === "settings" || changedFromOptimistic) {
+        render();
+      }
       savedBadgeTimer = setTimeout(() => {
         if (seq === saveSeq && state.settingsSaveState === "saved") {
           state.settingsSaveState = "";
@@ -902,7 +923,7 @@ export function createUsageDashboard(mount, adapter) {
       if (seq !== saveSeq) return;
       state.settingsSaveState = "error";
       state.settingsSaveError = err?.message || String(err);
-      render();
+      if (state.activeTab === "settings") render();
     }
   }
 
@@ -1002,6 +1023,11 @@ export function createUsageDashboard(mount, adapter) {
 
   function isServerFilterSynced(data) {
     if (!data) return false;
+    if (state.selectedDay) {
+      if (data.period !== "custom" || data.start_date !== state.selectedDay || data.end_date !== state.selectedDay) {
+        return false;
+      }
+    }
     const rf = data.requests_filter || { model: "", q: "" };
     const want = getDesiredRequestFilter();
     return (rf.model || "") === want.model && (rf.q || "") === want.q;
@@ -1009,6 +1035,11 @@ export function createUsageDashboard(mount, adapter) {
 
   function needsServerRefetch(data) {
     if (!data) return true;
+    if (state.selectedDay) {
+      if (data.period !== "custom" || data.start_date !== state.selectedDay || data.end_date !== state.selectedDay) {
+        return true;
+      }
+    }
     const rf = data.requests_filter || { model: "", q: "" };
     const loadedModel = rf.model || "";
     const loadedQ = rf.q || "";
@@ -1027,6 +1058,17 @@ export function createUsageDashboard(mount, adapter) {
       return false;
     }
     return true;
+  }
+
+  /** Compute a page-aligned server window so winSize is ALWAYS an exact multiple of pageSize (<= 2000). */
+  function alignedPageWindow(sliceStart, pageSize) {
+    const safeSize = Math.max(1, Math.min(500, Math.floor(Number(pageSize) || 15)));
+    const maxPagesInCap = Math.max(1, Math.floor(2000 / safeSize));
+    const desiredPages = Math.max(5, Math.ceil(defaultFetchLimit / safeSize));
+    const pagesPerWin = Math.min(maxPagesInCap, desiredPages);
+    const winSize = pagesPerWin * safeSize;
+    const offset = Math.floor(Math.max(0, sliceStart) / winSize) * winSize;
+    return { offset, limit: winSize };
   }
 
   function buildPageItems(current, total) {
@@ -1136,22 +1178,31 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  function goToPage(targetPage, { scrollToTable = true } = {}) {
+  function goToPage(targetPage, { scrollToTable = true, debounceFetch = false } = {}) {
     if (!state.data) return;
     const cur = computeRequestsPagination(state.data);
     const next = Math.min(Math.max(1, Math.floor(Number(targetPage) || 1)), cur.totalPages);
     if (next === state.page && !cur.needsPageFetch) return;
     state.page = next;
     state.expandedKey = null;
+    clearTimeout(pageFetchTimer);
+    pageFetchTimer = null;
     const nextPg = computeRequestsPagination(state.data);
     if (nextPg.needsPageFetch) {
-      const winSize = Math.min(2000, Math.max(defaultFetchLimit, nextPg.pageSize * 5));
-      state.fetchOffset = Math.floor(nextPg.sliceStart / winSize) * winSize;
-      state.fetchLimit = winSize;
+      const win = alignedPageWindow(nextPg.sliceStart, nextPg.pageSize);
+      state.fetchOffset = win.offset;
+      state.fetchLimit = win.limit;
       state.loading = true;
       render();
       if (scrollToTable) scrollRequestsTopIfBelow();
-      void refresh({ keepScroll: true });
+      if (debounceFetch) {
+        pageFetchTimer = setTimeout(() => {
+          pageFetchTimer = null;
+          void refresh({ keepScroll: true });
+        }, 90);
+      } else {
+        void refresh({ keepScroll: true });
+      }
     } else {
       render();
       if (scrollToTable) scrollRequestsTopIfBelow();
@@ -1161,6 +1212,8 @@ export function createUsageDashboard(mount, adapter) {
   async function refresh({ keepScroll = true } = {}) {
     clearTimeout(searchTimer);
     searchTimer = null;
+    clearTimeout(pageFetchTimer);
+    pageFetchTimer = null;
     const seq = ++fetchSeq;
     state.loading = true;
     state.error = null;
@@ -1202,11 +1255,10 @@ export function createUsageDashboard(mount, adapter) {
         state.page = pgCheck.page;
       }
       if (pgCheck.needsPageFetch) {
-        const winSize = Math.min(2000, Math.max(defaultFetchLimit, pgCheck.pageSize * 5));
-        const nextOffset = Math.floor(pgCheck.sliceStart / winSize) * winSize;
-        if (nextOffset !== state.fetchOffset || winSize !== state.fetchLimit) {
-          state.fetchOffset = nextOffset;
-          state.fetchLimit = winSize;
+        const win = alignedPageWindow(pgCheck.sliceStart, pgCheck.pageSize);
+        if (win.offset !== state.fetchOffset || win.limit !== state.fetchLimit) {
+          state.fetchOffset = win.offset;
+          state.fetchLimit = win.limit;
           void refresh({ keepScroll });
           return;
         }
@@ -1240,9 +1292,20 @@ export function createUsageDashboard(mount, adapter) {
     if (state.selectedSeries && !(data.models || []).some((m) => m.model === state.selectedSeries)) {
       state.selectedSeries = null;
     }
-    state.loading = false;
     state.error = null;
     if (latencyMs != null) state.lastLatencyMs = latencyMs;
+    const pgCheck = computeRequestsPagination(data);
+    if (state.page !== pgCheck.page) state.page = pgCheck.page;
+    if (state.activeTab === "requests" && pgCheck.needsPageFetch) {
+      const win = alignedPageWindow(pgCheck.sliceStart, pgCheck.pageSize);
+      state.fetchOffset = win.offset;
+      state.fetchLimit = win.limit;
+      state.loading = true;
+      render();
+      void refresh({ keepScroll: true });
+      return;
+    }
+    state.loading = false;
     render();
   }
 
@@ -2479,9 +2542,9 @@ export function createUsageDashboard(mount, adapter) {
     const color = hashColor(modelName);
     const effortBadge = r.effort ? `<span class="effort-pill${getEffortClass(r.effort)}">${esc(r.effort)}</span>` : "";
     if (mode === "element" && el) {
-      const trialBadge = el.isTrial ? `<span class="trial-pill">trial</span>` : "";
+      const variantBadge = el.variantTag ? `<span class="trial-pill">${esc(el.variantTag)}</span>` : "";
       const tip = `${modelName} · #${el.num} ${el.name}`;
-      return `<span class="model-cell model-cell-tile" title="${esc(tip)}">${renderElementTile(el, { size: "tile", title: tip })}${trialBadge}${effortBadge}</span>`;
+      return `<span class="model-cell model-cell-tile" title="${esc(tip)}">${renderElementTile(el, { size: "tile", title: tip })}${variantBadge}${effortBadge}</span>`;
     }
     if (mode === "element_name" && el) {
       const tip = `#${el.num} ${el.name}`;
@@ -2515,7 +2578,7 @@ export function createUsageDashboard(mount, adapter) {
     const rowsHtml = shown.length
       ? shown
           .map((r, idx) => {
-            const rowKey = `${r.conversation}:${r.step ?? idx}:${r.time}`;
+            const rowKey = `${r.conversation}:${r.step ?? (pg.sliceStart + idx)}:${r.time}`;
             const isExpanded = state.expandedKey === rowKey;
             const inputAll = (r.input || 0) + (r.cache_read || 0) + (r.cache_write || 0);
             const den = (r.input || 0) + (r.cache_read || 0);
@@ -3206,9 +3269,9 @@ export function createUsageDashboard(mount, adapter) {
             const pg = state.data ? computeRequestsPagination(state.data) : null;
             if (needsServerRefetch(state.data) || (pg && pg.needsPageFetch)) {
               if (pg && pg.needsPageFetch) {
-                const winSize = Math.min(2000, Math.max(defaultFetchLimit, pg.pageSize * 5));
-                state.fetchOffset = Math.floor(pg.sliceStart / winSize) * winSize;
-                state.fetchLimit = winSize;
+                const win = alignedPageWindow(pg.sliceStart, pg.pageSize);
+                state.fetchOffset = win.offset;
+                state.fetchLimit = win.limit;
               } else {
                 state.page = 1;
                 state.fetchOffset = 0;
@@ -3372,67 +3435,72 @@ export function createUsageDashboard(mount, adapter) {
       });
     });
 
-    const applyCustomRowsPerPage = (inputEl, { refetchIfNeeded = false } = {}) => {
-      const parsed = parseInt(String(inputEl.value || "").trim(), 10);
+    const commitRowsPerPageValue = (rawValue, inputEl, { refetchIfNeeded = false } = {}) => {
+      const parsed = parseInt(String(rawValue || "").trim(), 10);
       if (!Number.isFinite(parsed) || parsed < 1) {
-        inputEl.value = String(state.settings.rows_per_page);
+        if (inputEl && inputEl.isConnected) inputEl.value = String(state.settings.rows_per_page);
         return;
       }
       const clamped = Math.min(500, Math.max(1, parsed));
-      inputEl.value = String(clamped);
+      if (inputEl && inputEl.isConnected) inputEl.value = String(clamped);
       if (clamped === state.settings.rows_per_page) return;
       state.page = 1;
       state.expandedKey = null;
-      void updateSettings({ rows_per_page: clamped });
-      if (refetchIfNeeded) {
-        const pg = state.data ? computeRequestsPagination(state.data) : null;
-        if (pg && pg.needsPageFetch) {
-          state.fetchOffset = 0;
-          state.fetchLimit = Math.min(2000, Math.max(defaultFetchLimit, clamped * 5));
-          void refresh({ keepScroll: false });
+      let needsFetch = false;
+      if ((refetchIfNeeded || state.activeTab === "requests") && state.data) {
+        // Check against the incoming page size BEFORE updateSettings renders so we never flash "No data"
+        const winStart = state.data.requests_offset || 0;
+        const winEnd = winStart + (state.data.requests || []).length;
+        const totalMatched = isServerFilterSynced(state.data)
+          ? (state.data.requests_matched ?? state.data.requests_total ?? 0)
+          : 0;
+        if (totalMatched > 0 && (winStart > 0 || Math.min(totalMatched, clamped) > winEnd)) {
+          const win = alignedPageWindow(0, clamped);
+          state.fetchOffset = win.offset;
+          state.fetchLimit = win.limit;
+          state.loading = true;
+          needsFetch = true;
         }
+      }
+      void updateSettings({ rows_per_page: clamped });
+      if (needsFetch) {
+        void refresh({ keepScroll: false });
       }
     };
 
-    const pageSizeInput = mount.querySelector("#req-page-size");
-    if (pageSizeInput) {
-      pageSizeInput.addEventListener("keydown", (ev) => {
+    const bindRowsInput = (inputEl, opts) => {
+      if (!inputEl) return;
+      const scheduleCommit = () => {
+        const val = inputEl.value;
+        if (isPointerDown) {
+          pendingBlurCommit = () => commitRowsPerPageValue(val, null, opts);
+        } else {
+          commitRowsPerPageValue(val, inputEl, opts);
+        }
+      };
+      inputEl.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
           ev.preventDefault();
-          applyCustomRowsPerPage(pageSizeInput, { refetchIfNeeded: true });
-          pageSizeInput.blur();
+          pendingBlurCommit = null;
+          commitRowsPerPageValue(inputEl.value, inputEl, opts);
+          if (inputEl.isConnected) inputEl.blur();
         } else if (ev.key === "Escape") {
-          pageSizeInput.value = String(state.settings.rows_per_page);
-          pageSizeInput.blur();
+          pendingBlurCommit = null;
+          inputEl.value = String(state.settings.rows_per_page);
+          inputEl.blur();
         }
       });
-      pageSizeInput.addEventListener("blur", () => {
-        applyCustomRowsPerPage(pageSizeInput, { refetchIfNeeded: true });
+      inputEl.addEventListener("change", scheduleCommit);
+      inputEl.addEventListener("blur", () => {
+        const parsed = parseInt(String(inputEl.value || "").trim(), 10);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          inputEl.value = String(state.settings.rows_per_page);
+        }
       });
-      pageSizeInput.addEventListener("change", () => {
-        applyCustomRowsPerPage(pageSizeInput, { refetchIfNeeded: true });
-      });
-    }
+    };
 
-    const settingRowsInput = mount.querySelector("#setting-rows-per-page");
-    if (settingRowsInput) {
-      settingRowsInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          applyCustomRowsPerPage(settingRowsInput);
-          settingRowsInput.blur();
-        } else if (ev.key === "Escape") {
-          settingRowsInput.value = String(state.settings.rows_per_page);
-          settingRowsInput.blur();
-        }
-      });
-      settingRowsInput.addEventListener("blur", () => {
-        applyCustomRowsPerPage(settingRowsInput);
-      });
-      settingRowsInput.addEventListener("change", () => {
-        applyCustomRowsPerPage(settingRowsInput);
-      });
-    }
+    bindRowsInput(mount.querySelector("#req-page-size"), { refetchIfNeeded: true });
+    bindRowsInput(mount.querySelector("#setting-rows-per-page"), { refetchIfNeeded: false });
 
     const pageJumpInput = mount.querySelector("#page-jump-input");
     if (pageJumpInput) {
@@ -3454,7 +3522,8 @@ export function createUsageDashboard(mount, adapter) {
         }
       });
       pageJumpInput.addEventListener("blur", () => {
-        if (pageJumpInput.value.trim()) commitJump();
+        const val = parseInt(pageJumpInput.value, 10);
+        if (!Number.isFinite(val) || val < 1) pageJumpInput.value = "";
       });
     }
 
@@ -3494,30 +3563,63 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
+  const onMountPointerDown = () => { isPointerDown = true; };
+  const onWindowPointerUp = () => {
+    if (!isPointerDown) return;
+    isPointerDown = false;
+    if (pendingBlurCommit) {
+      setTimeout(flushPendingBlurCommit, 0);
+    }
+  };
+  mount.addEventListener("pointerdown", onMountPointerDown, true);
+
   // Global Left/Right arrow-key pagination on the Requests page (registered once)
+  const onWindowKeyDown = (ev) => {
+    if (state.activeTab !== "requests" || !state.data) return;
+    if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+    const target = ev.target;
+    if (target) {
+      const tag = (target.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
+    }
+    if (ev.key === "ArrowLeft") {
+      const pg = computeRequestsPagination(state.data);
+      if (pg.page > 1) {
+        ev.preventDefault();
+        goToPage(pg.page - 1, { debounceFetch: Boolean(ev.repeat) });
+      }
+    } else if (ev.key === "ArrowRight") {
+      const pg = computeRequestsPagination(state.data);
+      if (pg.page < pg.totalPages) {
+        ev.preventDefault();
+        goToPage(pg.page + 1, { debounceFetch: Boolean(ev.repeat) });
+      }
+    }
+  };
   if (typeof window !== "undefined") {
-    window.addEventListener("keydown", (ev) => {
-      if (state.activeTab !== "requests" || !state.data) return;
-      if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
-      const target = ev.target;
-      if (target) {
-        const tag = (target.tagName || "").toUpperCase();
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
-      }
-      if (ev.key === "ArrowLeft") {
-        const pg = computeRequestsPagination(state.data);
-        if (pg.page > 1) {
-          ev.preventDefault();
-          goToPage(pg.page - 1);
-        }
-      } else if (ev.key === "ArrowRight") {
-        const pg = computeRequestsPagination(state.data);
-        if (pg.page < pg.totalPages) {
-          ev.preventDefault();
-          goToPage(pg.page + 1);
-        }
-      }
-    });
+    window.addEventListener("pointerup", onWindowPointerUp, true);
+    window.addEventListener("pointercancel", onWindowPointerUp, true);
+    window.addEventListener("keydown", onWindowKeyDown);
+  }
+
+  function destroy() {
+    clearTimeout(savedBadgeTimer);
+    clearTimeout(pageFetchTimer);
+    clearTimeout(chartRenderTimer);
+    clearTimeout(searchTimer);
+    if (hoverRafId) cancelAnimationFrame(hoverRafId);
+    if (resizeObserver) resizeObserver.disconnect();
+    mount.removeEventListener("pointerdown", onMountPointerDown, true);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pointerup", onWindowPointerUp, true);
+      window.removeEventListener("pointercancel", onWindowPointerUp, true);
+      window.removeEventListener("keydown", onWindowKeyDown);
+    }
+    if (tooltipEl) {
+      tooltipEl.remove();
+      tooltipEl = null;
+    }
   }
 
   return {
@@ -3526,6 +3628,7 @@ export function createUsageDashboard(mount, adapter) {
     setLang,
     redrawChart: renderChartCanvas,
     renderSkeleton,
+    destroy,
     getState: () => state,
   };
 }

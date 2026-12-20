@@ -57,7 +57,7 @@ async function boot() {
       if (model) args.model = model;
       if (q) args.q = q;
       const res = await app.callServerTool({
-        name: "get_gemini_usage_data",
+        name: "get_usage_data",
         arguments: args,
       });
       if (res && res.isError) {

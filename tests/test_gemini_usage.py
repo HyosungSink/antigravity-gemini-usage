@@ -89,8 +89,8 @@ class UsageTests(unittest.TestCase):
                 "kind": "cli",
                 "conversation": "c2",
                 "step": 1,
-                "model": "gemini-4-helium",  # unpriced
-                "raw_model": "gemini-4-helium-high",
+                "model": "gemini-4-unpriced-test",  # unpriced
+                "raw_model": "gemini-4-unpriced-test-high",
                 "effort": "high",
                 "input": 500,
                 "output": 600,
@@ -268,9 +268,19 @@ class UsageTests(unittest.TestCase):
                     self.assertEqual(init["result"]["serverInfo"]["name"], "antigravity-gemini-usage")
 
                     tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-                    names = {t["name"] for t in tools["result"]["tools"]}
+                    tool_map = {t["name"]: t for t in tools["result"]["tools"]}
+                    names = set(tool_map)
                     self.assertIn("show_gemini_usage", names)
-                    self.assertIn("get_gemini_usage_data", names)
+                    self.assertIn("get_usage_data", names)
+                    self.assertIn("save_settings", names)
+                    # aux_pane must hide floating composer so bottom pagination bar is never obscured
+                    aux_eps = [
+                        ep for ep in tool_map["show_gemini_usage"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+                        if ep.get("type") == "aux_pane"
+                    ]
+                    self.assertTrue(aux_eps and aux_eps[0].get("hideFloatingComposer") is True)
+                    # get_usage_data schema allows "default" period
+                    self.assertIn("default", tool_map["get_usage_data"]["inputSchema"]["properties"]["period"]["enum"])
 
                     t0 = time.perf_counter()
                     res = rpc({
@@ -300,7 +310,7 @@ class UsageTests(unittest.TestCase):
                         "id": 5,
                         "method": "tools/call",
                         "params": {
-                            "name": "get_gemini_usage_data",
+                            "name": "get_usage_data",
                             "arguments": {"period": "custom", "start": "2026-12-15", "end": "2026-12-20"},
                         },
                     })
@@ -609,7 +619,7 @@ class UsageTests(unittest.TestCase):
 
         # Global cross-conversation response_id dedup even with empty annotation links
         now = datetime.now().astimezone()
-        r1 = {"time": now, "ts": now.timestamp(), "day": now.date().isoformat(), "agent": "Antigravity", "kind": "app", "conversation": "main-a", "step": 1, "model": "gemini-4-helium", "raw_model": "", "effort": "", "input": 100, "output": 50, "cache_read": 0, "cache_write": 0, "cost": None, "ttft_ms": 0, "duration_ms": 0, "speed": 0.0, "response": "shared-resp-id"}
+        r1 = {"time": now, "ts": now.timestamp(), "day": now.date().isoformat(), "agent": "Antigravity", "kind": "app", "conversation": "main-a", "step": 1, "model": "gemini-4-unpriced-test", "raw_model": "", "effort": "", "input": 100, "output": 50, "cache_read": 0, "cache_write": 0, "cost": None, "ttft_ms": 0, "duration_ms": 0, "speed": 0.0, "response": "shared-resp-id"}
         r2 = {**r1, "conversation": "fork-b"}
         kept, removed = module.deduplicate_side_questions([r1, r2], {})
         self.assertEqual(removed, 1)
@@ -618,7 +628,7 @@ class UsageTests(unittest.TestCase):
         # Markdown renders "—" instead of "$0.000" for unpriced models
         agg = module.aggregate(kept, "all", "all")
         md = module.markdown(agg, 1, 0, 0)
-        self.assertIn("| gemini-4-helium | 1 | 150 | 0.00% | — |", md)
+        self.assertIn("| gemini-4-unpriced-test | 1 | 150 | 0.00% | — |", md)
 
     def test_round2_buffered_thinking_tool_streaming_merge_served_alias_and_cache_cleanup(self):
         import sqlite3
@@ -808,7 +818,21 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(reset_val, module.DEFAULT_UI_SETTINGS)
                 self.assertEqual(module.load_ui_settings(), module.DEFAULT_UI_SETTINGS)
 
-                # Worker mode: save_settings, get_settings, and period="default" resolution
+                # Unwritable settings path raises OSError instead of faking success
+                blocker = Path(tmp) / "not-a-dir"
+                blocker.write_text("x", encoding="utf-8")
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(blocker / "settings.json")
+                with self.assertRaises(OSError):
+                    module.save_ui_settings({"rows_per_page": 25})
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+
+                # gemini-4-helium flat pricing ($1.50/$7.50/$0.075 across 1M context) & aliases
+                self.assertEqual(module.normalize_model("gemini-titanium-high"), "gemini-4-titanium")
+                self.assertEqual(module.normalize_model("Orchestrator (Helium)"), "gemini-4-helium")
+                self.assertAlmostEqual(module.record_cost("gemini-4-helium", 100_000, 10_000, 50_000, 0), 0.22875, places=6)
+                self.assertAlmostEqual(module.record_cost("gemini-4-helium", 250_000, 10_000, 50_000, 0), 0.45375, places=6)
+
+                # Worker mode: save_settings, get_settings, period="default", and ensure_page_fit
                 worker_env = dict(os.environ)
                 worker_env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
                 worker_env["ANTIGRAVITY_USAGE_CACHE_DIR"] = "off"
@@ -826,7 +850,7 @@ class UsageTests(unittest.TestCase):
                         assert proc.stdin and proc.stdout
                         proc.stdin.write(json.dumps({"id": 1, "cmd": "save_settings", "settings": {"model_display": "text", "default_period": "30d"}}) + "\n")
                         proc.stdin.write(json.dumps({"id": 2, "cmd": "get_settings"}) + "\n")
-                        proc.stdin.write(json.dumps({"id": 3, "cmd": "query", "period": "default"}) + "\n")
+                        proc.stdin.write(json.dumps({"id": 3, "cmd": "query", "period": "default", "limit": 250, "ensure_page_fit": True}) + "\n")
                         proc.stdin.flush()
                         r1 = json.loads(proc.stdout.readline())
                         r2 = json.loads(proc.stdout.readline())
@@ -843,7 +867,7 @@ class UsageTests(unittest.TestCase):
                         proc.terminate()
                         proc.wait(timeout=5)
 
-                # MCP end-to-end: save_gemini_usage_settings + show_gemini_usage honoring default_period
+                # MCP end-to-end: save_settings, get_usage_data(period="default"), and 64-char limit
                 with subprocess.Popen(
                     ["node", str(MCP_SCRIPT)],
                     stdin=subprocess.PIPE,
@@ -861,10 +885,11 @@ class UsageTests(unittest.TestCase):
                         tools = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                         tool_names = {t["name"] for t in tools["result"]["tools"]}
                         self.assertIn("save_settings", tool_names)
+                        self.assertIn("get_usage_data", tool_names)
                         # Antigravity prefixes plugin MCP tools as mcp_<plugin>_<server>_<tool> (<= 64 chars)
                         for tname in tool_names:
                             full = f"mcp_antigravity-gemini-usage_gemini-usage_{tname}"
-                            self.assertLessEqual(len(full), 64, f"tool name too long: {full}")
+                            self.assertLessEqual(len(full), 60, f"tool name too close to 64-char cap: {full}")
 
                         saved_res = mcp_rpc({
                             "jsonrpc": "2.0",
@@ -890,6 +915,14 @@ class UsageTests(unittest.TestCase):
                         self.assertEqual(show_res["result"]["structuredContent"]["period"], "all")
                         self.assertEqual(show_res["result"]["structuredContent"]["settings"]["model_display"], "element")
                         self.assertFalse(show_res["result"]["structuredContent"]["settings"]["semantic_colors"])
+
+                        data_res = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {"name": "get_usage_data", "arguments": {"period": "default"}},
+                        })
+                        self.assertEqual(data_res["result"]["structuredContent"]["period"], "all")
                     finally:
                         mcp_proc.terminate()
                         mcp_proc.wait(timeout=5)
