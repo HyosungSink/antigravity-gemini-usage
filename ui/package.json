@@ -1,0 +1,9 @@
+{
+  "name": "antigravity-gemini-usage-ui-builder",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "esbuild": "^0.25.0"
+  }
+}

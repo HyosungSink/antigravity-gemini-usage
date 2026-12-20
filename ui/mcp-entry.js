@@ -1,0 +1,132 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import { createUsageDashboard } from "./dashboard.js";
+
+const mount = document.getElementById("app");
+const inIframe = typeof window !== "undefined" && window.parent && window.parent !== window;
+
+function applyHostContext(ctx, dashboard) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.setAttribute("data-theme", ctx.theme === "dark" ? "dark" : "light");
+  }
+  if (ctx.styles && ctx.styles.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+  if (ctx.locale && dashboard) {
+    dashboard.setLang(ctx.locale);
+  }
+}
+
+async function boot() {
+  if (!inIframe && window.__INITIAL_DATA__) {
+    const dashboard = createUsageDashboard(mount, {
+      initialLang: window.__INITIAL_LANG__ || "zh",
+      initialTheme: window.__INITIAL_THEME__ || null,
+      showThemeToggle: true,
+      fetchData: async () => window.__INITIAL_DATA__,
+    });
+    dashboard.setData(window.__INITIAL_DATA__, 4);
+    return;
+  }
+
+  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.0" }, {});
+  let receivedInput = false;
+  let receivedResult = false;
+  const bootStart = performance.now();
+
+  const dashboard = createUsageDashboard(mount, {
+    initialLang: navigator.language || "zh",
+    initialPeriod: "7d",
+    defaultLimit: 250,
+    showThemeToggle: false,
+    fetchData: async ({ period, start, end, limit }) => {
+      const args = { period, limit };
+      if (start) args.start = start;
+      if (end) args.end = end;
+      const res = await app.callServerTool({
+        name: "get_gemini_usage_data",
+        arguments: args,
+      });
+      if (res && res.isError) {
+        const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to load usage data";
+        throw new Error(msg);
+      }
+      if (res && res.structuredContent && res.structuredContent.totals) {
+        return res.structuredContent;
+      }
+      if (res && res.content && res.content[0] && res.content[0].text) {
+        return JSON.parse(res.content[0].text);
+      }
+      throw new Error("Empty response from usage server");
+    },
+  });
+
+  // Register ALL handlers BEFORE connect() so no host notification is missed.
+  app.ontoolinput = ({ arguments: args }) => {
+    receivedInput = true;
+    if (args) {
+      if (args.period) dashboard.getState().period = args.period;
+      if (args.start) {
+        dashboard.getState().customStart = args.start;
+        dashboard.getState().period = "custom";
+      }
+      if (args.end) dashboard.getState().customEnd = args.end;
+    }
+    if (!dashboard.getState().data) {
+      dashboard.renderSkeleton();
+    }
+  };
+
+  app.ontoolresult = (result) => {
+    receivedResult = true;
+    const elapsed = Math.max(1, Math.round(performance.now() - bootStart));
+    if (result && result.structuredContent && result.structuredContent.totals) {
+      dashboard.setData(result.structuredContent, elapsed);
+      return;
+    }
+    // Fallback if trajectory result omitted structuredContent (e.g. >1 MiB)
+    void dashboard.refresh();
+  };
+
+  app.ontoolcancelled = () => {
+    if (!dashboard.getState().data) {
+      void dashboard.refresh();
+    }
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    applyHostContext(ctx, dashboard);
+  };
+
+  dashboard.renderSkeleton();
+
+  try {
+    await app.connect();
+    applyHostContext(app.getHostContext(), dashboard);
+
+    // If opened directly without an incoming tool call, fetch immediately after a tiny grace window
+    setTimeout(() => {
+      if (!receivedResult && !receivedInput) {
+        void dashboard.refresh();
+      } else if (!receivedResult) {
+        setTimeout(() => {
+          if (!receivedResult) void dashboard.refresh();
+        }, 1800);
+      }
+    }, 160);
+  } catch (err) {
+    // Non-host fallback for local preview
+    if (window.__INITIAL_DATA__) {
+      dashboard.setData(window.__INITIAL_DATA__, 1);
+    } else {
+      mount.innerHTML = `<div class="shell"><div class="error-banner"><span>${String(err?.message || err)}</span></div></div>`;
+    }
+  }
+}
+
+void boot();

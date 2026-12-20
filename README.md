@@ -11,7 +11,21 @@ Antigravity 版本会出现在 Antigravity App 的 Plugins 侧栏，提供一个
 - `~/.gemini/antigravity-cli/brain`
 - `~/.gemini/antigravity-acp/brain`
 
-插件不登录 Google，不访问网络，不读取 OAuth、API Key 或其他凭据，也不写入 Antigravity 数据。统计内容包括请求数、输入/输出 Token、缓存命中率、模型拆分、每日用量、实际模型、首字耗时、总耗时、输出速度和本地费用估算。
+插件不登录 Google，不访问网络，不读取 OAuth、API Key 或其他凭据，也不写入 Antigravity 数据。统计内容包括请求数、输入/输出 Token、缓存命中率、加权输出速度、首字耗时、按模型拆分、近 8 周每日用量热力图、请求明细与本地费用估算。
+
+## 性能与缓存
+
+- 按会话维护增量解析缓存（默认位于 `~/.cache/antigravity-gemini-usage/`，校验 `transcript_full.jsonl`、`.db` 及 `.db-wal` 的修改时间与大小），只重解析发生变化的活跃会话。
+- Antigravity MCP 服务与 Magpie 本地服务均采用常驻异步 Python Worker、请求合并与后台预热，视图打开与范围切换通常在数十毫秒内完成。
+
+## 开发与构建 UI
+
+`assets/usage-app.html` 与 `magpie/static/*` 已预构建提交在仓库中，终端用户安装无需执行 `npm install`。修改 `ui/` 源码后重新构建：
+
+```sh
+npm --prefix ui install
+node scripts/build_ui.mjs
+```
 
 ## 安装
 
@@ -47,4 +61,4 @@ magpie plugin add /path/to/gemini-antigravity-usage-plugin/magpie
 
 在 Antigravity 的 Plugins 侧栏打开「Gemini 用量」即可进入独立统计页面。MCP App 也会在工具调用后提供会话旁的侧栏视图。
 
-支持 `today`、`7d`、`30d` 和 `all` 四个时间范围。Google 服务端的实时剩余额度需要在线 Code Assist API，本插件只统计本地会话消耗。
+支持 `today`、`7d`、`30d`、`all` 以及自主选择起止日期（`--start YYYY-MM-DD` / `--end YYYY-MM-DD`）。Google 服务端的实时剩余额度需要在线 Code Assist API，本插件只统计本地会话消耗。

@@ -1,54 +1,240 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTER = path.join(HERE, "scripts", "gemini_usage.py");
 const STATIC = path.join(HERE, "static");
+const PAGE_ICON = path.join(HERE, "page", "icon.svg");
+const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom"]);
+const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function report(period) {
-  const allowed = new Set(["today", "7d", "30d", "all"]);
-  const selected = allowed.has(period) ? period : "7d";
-  const result = spawnSync("python3", [REPORTER, "--period", selected, "--json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(result.stderr || "usage reporter failed");
-  return JSON.parse(result.stdout);
+function cleanDate(value) {
+  return typeof value === "string" && DATE_RE.test(value.trim()) ? value.trim() : "";
+}
+
+// --- Persistent async Python worker (Node & Bun compatible) ---
+let workerProc = null;
+let workerSeq = 0;
+const pending = new Map();
+const inflight = new Map();
+const microCache = new Map();
+const CACHE_TTL_MS = 1000;
+
+function stopWorker() {
+  if (workerProc && !workerProc.killed) {
+    try { workerProc.kill(); } catch {}
+  }
+  workerProc = null;
+}
+
+function rejectAllPending(err) {
+  for (const [, entry] of pending) {
+    clearTimeout(entry.timer);
+    entry.reject(err);
+  }
+  pending.clear();
+}
+
+function ensureWorker() {
+  if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
+    return workerProc;
+  }
+  const proc = spawn("python3", [REPORTER, "--worker"], {
+    cwd: HERE,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  workerProc = proc;
+
+  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    if (msg.ok) entry.resolve(msg.data);
+    else entry.reject(new Error(msg.error || "usage worker error"));
+  });
+
+  let stderrBuf = "";
+  proc.stderr.on("data", (chunk) => {
+    stderrBuf = (stderrBuf + String(chunk)).slice(-2048);
+  });
+
+  proc.on("error", (err) => {
+    if (workerProc === proc) workerProc = null;
+    rejectAllPending(err);
+  });
+
+  proc.on("exit", (code) => {
+    if (workerProc === proc) workerProc = null;
+    if (pending.size > 0) {
+      rejectAllPending(new Error((stderrBuf || `usage worker exited (${code})`).trim()));
+    }
+  });
+
+  return proc;
+}
+
+function sendWorkerRequest(payload, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let proc;
+    try { proc = ensureWorker(); } catch (err) { reject(err); return; }
+    const id = ++workerSeq;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("usage query timed out"));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    try {
+      proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+    } catch (err) {
+      pending.delete(id);
+      clearTimeout(timer);
+      reject(err);
+    }
+  });
+}
+
+async function queryReport({ period = "7d", start = "", end = "", source = "all", limit = 400 } = {}) {
+  const selectedStart = cleanDate(start);
+  const selectedEnd = cleanDate(end);
+  const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "7d");
+  const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
+  const numLimit = Number(limit);
+  const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.min(5000, Math.floor(numLimit)) : 400;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}`;
+
+  const cached = microCache.get(key);
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const existing = inflight.get(key);
+  if (existing) return existing;
+
+  const run = (async () => {
+    const req = {
+      cmd: "query",
+      period: selectedPeriod,
+      start: selectedStart || undefined,
+      end: selectedEnd || undefined,
+      source: selectedSource,
+      limit: selectedLimit,
+    };
+    try {
+      const data = await sendWorkerRequest(req);
+      microCache.set(key, { at: Date.now(), data });
+      return data;
+    } catch {
+      stopWorker();
+      const data = await sendWorkerRequest(req);
+      microCache.set(key, { at: Date.now(), data });
+      return data;
+    } finally {
+      inflight.delete(key);
+    }
+  })();
+
+  inflight.set(key, run);
+  return run;
+}
+
+// --- Static asset memory cache (mtime-checked) ---
+const staticCache = new Map();
+
+function readCachedFile(filePath) {
+  const st = statSync(filePath);
+  const prev = staticCache.get(filePath);
+  if (prev && prev.mtimeMs === st.mtimeMs) return prev.body;
+  const body = readFileSync(filePath);
+  staticCache.set(filePath, { mtimeMs: st.mtimeMs, body });
+  return body;
 }
 
 function sendJson(res, status, value) {
   const body = JSON.stringify(value);
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "Content-Length": Buffer.byteLength(body) });
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "*",
+    "Content-Length": Buffer.byteLength(body),
+  });
   res.end(body);
 }
 
-function sendStatic(res, file, type) {
+function sendStatic(res, filePath, type) {
   try {
-    const body = readFileSync(path.join(STATIC, file));
-    res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store", "Content-Length": body.length });
+    const body = readCachedFile(filePath);
+    res.writeHead(200, {
+      "Content-Type": type,
+      "Cache-Control": "no-cache",
+      "Content-Length": body.length,
+    });
     res.end(body);
-  } catch { sendJson(res, 404, { error: "not found" }); }
+  } catch {
+    sendJson(res, 404, { error: "not found" });
+  }
 }
 
 export async function startServer({ port = 3498 } = {}) {
-  const server = createServer((req, res) => {
+  // Start warming cache immediately in background while binding HTTP port
+  setImmediate(() => {
+    void queryReport({ period: "7d", source: "all", limit: 400 }).catch(() => {});
+  });
+
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     if (url.pathname === "/api/data") {
-      try { sendJson(res, 200, report(url.searchParams.get("period") || "7d")); }
-      catch (error) { sendJson(res, 500, { error: error?.message || String(error) }); }
+      try {
+        const data = await queryReport({
+          period: url.searchParams.get("period") || "7d",
+          start: url.searchParams.get("start") || "",
+          end: url.searchParams.get("end") || "",
+          source: url.searchParams.get("source") || "all",
+          limit: url.searchParams.get("limit") || 400,
+        });
+        sendJson(res, 200, data);
+      } catch (error) {
+        sendJson(res, 500, { error: error?.message || String(error) });
+      }
       return;
     }
-    if (url.pathname === "/api/health") { sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true }); return; }
-    if (url.pathname === "/" || url.pathname === "/index.html") return sendStatic(res, "index.html", "text/html; charset=utf-8");
-    if (url.pathname === "/app.js") return sendStatic(res, "app.js", "text/javascript; charset=utf-8");
-    if (url.pathname === "/style.css") return sendStatic(res, "style.css", "text/css; charset=utf-8");
-    if (url.pathname === "/icon.svg") return sendStatic(res, "icon.svg", "image/svg+xml");
+    if (url.pathname === "/api/health") {
+      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true });
+      return;
+    }
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      return sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8");
+    }
+    if (url.pathname === "/app.js") {
+      return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8");
+    }
+    if (url.pathname === "/style.css") {
+      return sendStatic(res, path.join(STATIC, "style.css"), "text/css; charset=utf-8");
+    }
+    if (url.pathname === "/icon.svg") {
+      return sendStatic(res, PAGE_ICON, "image/svg+xml");
+    }
     sendJson(res, 404, { error: "not found" });
   });
+
+  server.on("close", () => { stopWorker(); });
+  process.once("exit", () => { stopWorker(); });
+
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => { server.removeListener("error", reject); resolve(); });
+    server.listen(port, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
   });
+
   return { port, url: `http://127.0.0.1:${port}/` };
 }

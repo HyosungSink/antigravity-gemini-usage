@@ -1,11 +1,17 @@
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).parents[1] / "skills" / "antigravity-local-usage" / "scripts" / "gemini_usage.py"
+ROOT = Path(__file__).parents[1]
+SCRIPT = ROOT / "skills" / "antigravity-local-usage" / "scripts" / "gemini_usage.py"
+MCP_SCRIPT = ROOT / "scripts" / "gemini_usage_mcp.mjs"
 spec = importlib.util.spec_from_file_location("gemini_usage", SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -15,23 +21,26 @@ class UsageTests(unittest.TestCase):
     def test_normalize_model(self):
         self.assertEqual(module.normalize_model("gemini-4-hydrogen-high"), "gemini-4-hydrogen")
         self.assertEqual(module.normalize_model("gemini-4-hydrogen-d"), "gemini-4-hydrogen")
+        self.assertEqual(module.extract_effort("gemini-4-neon-xhigh"), "xhigh")
+        self.assertEqual(module.extract_effort("gemini-4-hydrogen-tiered-high"), "high")
+        self.assertEqual(module.extract_effort("gemini-4-neon"), "")
 
     def test_parse_file_deduplicates_step(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "transcript_full.jsonl"
             entries = [
-        {"step_index": 1, "source": "MODEL", "created_at": "2026-12-20T00:00:00Z", "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 20},
-        {"step_index": 1, "source": "MODEL", "created_at": "2026-12-20T00:00:01Z", "model": "gemini-4-neon-high", "input_tokens": 120, "cache_read_tokens": 880, "output_tokens": 22},
+                {"step_index": 1, "source": "MODEL", "created_at": "2026-12-20T00:00:00Z", "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 20},
+                {"step_index": 1, "source": "MODEL", "created_at": "2026-12-20T00:00:01Z", "model": "gemini-4-neon-high", "input_tokens": 120, "cache_read_tokens": 880, "output_tokens": 22},
             ]
             file.write_text("\n".join(json.dumps(item) for item in entries), encoding="utf-8")
             records = module.parse_file(file, "conversation", "Antigravity", "app")
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["input"], 120)
             self.assertEqual(records[0]["model"], "gemini-4-neon")
+            self.assertEqual(records[0]["effort"], "high")
+            self.assertIsNotNone(records[0]["cost"])
 
     def test_side_question_duplicate_is_removed_but_unique_call_stays(self):
-        from datetime import datetime, timezone
-
         base = {
             "time": datetime(2026, 12, 20, tzinfo=timezone.utc),
             "model": "gemini-4-neon",
@@ -47,3 +56,184 @@ class UsageTests(unittest.TestCase):
         records, removed = module.deduplicate_side_questions([base, duplicate, unique], {"main": {"side"}})
         self.assertEqual(removed, 1)
         self.assertEqual([record["conversation"] for record in records], ["main", "side"])
+
+    def test_aggregate_weighted_speed_series_and_heatmap(self):
+        now = datetime.now().astimezone()
+        day = now.date().isoformat()
+        records = [
+            {
+                "time": now,
+                "day": day,
+                "agent": "Antigravity",
+                "kind": "app",
+                "conversation": "c1",
+                "step": 1,
+                "model": "gemini-4-neon",
+                "raw_model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "input": 1000,
+                "output": 200,
+                "cache_read": 9000,
+                "cache_write": 0,
+                "cost": module.record_cost("gemini-4-neon", 1000, 200, 9000, 0),
+                "ttft_ms": 1000,
+                "duration_ms": 3000,  # decode = 2s -> 100 tok/s
+                "speed": 100.0,
+                "response": "r1",
+            },
+            {
+                "time": now,
+                "day": day,
+                "agent": "Antigravity CLI",
+                "kind": "cli",
+                "conversation": "c2",
+                "step": 1,
+                "model": "gemini-4-helium",  # unpriced
+                "raw_model": "gemini-4-helium-high",
+                "effort": "high",
+                "input": 500,
+                "output": 600,
+                "cache_read": 500,
+                "cache_write": 0,
+                "cost": None,
+                "ttft_ms": 2000,
+                "duration_ms": 4000,  # decode = 2s -> 300 tok/s
+                "speed": 300.0,
+                "response": "r2",
+            },
+        ]
+        agg = module.aggregate(records, "7d", "all")
+        self.assertEqual(agg["totals"]["requests"], 2)
+        self.assertEqual(agg["totals"]["cost_known"], 1)
+        self.assertEqual(agg["totals"]["cost_unknown"], 1)
+        # Weighted speed: (200 + 600) / (2s + 2s) = 200.0 tok/s
+        self.assertAlmostEqual(agg["totals"]["avg_speed"], 200.0, places=1)
+        self.assertEqual(agg["totals"]["avg_ttft_ms"], 1500)
+        self.assertEqual(agg["totals"]["conversations"], 2)
+        self.assertIn("gemini-4-neon", agg["series"]["by_model"])
+        self.assertEqual(agg["heatmap"]["weeks"], 8)
+        self.assertIn(day, agg["heatmap"]["days"])
+
+    def test_custom_date_range_and_single_day_hourly_series(self):
+        tz = datetime.now().astimezone().tzinfo
+        d1 = datetime(2026, 12, 10, 10, 0, tzinfo=tz)
+        d2 = datetime(2026, 12, 12, 15, 0, tzinfo=tz)
+        d3 = datetime(2026, 12, 15, 9, 0, tzinfo=tz)
+        make = lambda dt, idx: {
+            "time": dt,
+            "day": dt.date().isoformat(),
+            "agent": "Antigravity",
+            "kind": "app",
+            "conversation": f"c{idx}",
+            "step": 1,
+            "model": "gemini-4-neon",
+            "raw_model": "gemini-4-neon-high",
+            "effort": "high",
+            "input": 100,
+            "output": 50,
+            "cache_read": 900,
+            "cache_write": 0,
+            "cost": 0.01,
+            "ttft_ms": 1000,
+            "duration_ms": 2000,
+            "speed": 50.0,
+            "response": f"r{idx}",
+        }
+        records = [make(d1, 1), make(d2, 2), make(d3, 3)]
+        ranged = module.aggregate(records, "custom", "all", start_date="2026-12-10", end_date="2026-12-12")
+        self.assertEqual(ranged["period"], "custom")
+        self.assertEqual(ranged["start_date"], "2026-12-10")
+        self.assertEqual(ranged["end_date"], "2026-12-12")
+        self.assertEqual(ranged["totals"]["requests"], 2)
+        self.assertEqual(ranged["series"]["granularity"], "day")
+        self.assertEqual(ranged["series"]["buckets"], ["2026-12-10", "2026-12-11", "2026-12-12"])
+
+        single = module.aggregate(records, "custom", "all", start_date="2026-12-12", end_date="2026-12-12")
+        self.assertEqual(single["totals"]["requests"], 1)
+        self.assertEqual(single["series"]["granularity"], "hour")
+        self.assertEqual(single["series"]["by_model"]["gemini-4-neon"]["requests"][15], 1)
+
+    def test_file_signature_tracks_wal_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = "conv-1"
+            transcript = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}\n", encoding="utf-8")
+            db = root / "conversations" / f"{conv_id}.db"
+            db.parent.mkdir(parents=True)
+            db.write_bytes(b"db")
+            wal = Path(f"{db}-wal")
+            wal.write_bytes(b"w1")
+            sig1 = module._file_signature(transcript, conv_id, "app")
+            wal.write_bytes(b"w1-updated")
+            sig2 = module._file_signature(transcript, conv_id, "app")
+            self.assertNotEqual(sig1, sig2)
+
+    def test_worker_and_mcp_server_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmpcache:
+            env = {**os.environ, "ANTIGRAVITY_USAGE_CACHE_DIR": tmpcache}
+            with subprocess.Popen(
+                ["node", str(MCP_SCRIPT)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            ) as proc:
+                try:
+                    def rpc(msg):
+                        proc.stdin.write(json.dumps(msg) + "\n")
+                        proc.stdin.flush()
+                        return json.loads(proc.stdout.readline())
+
+                    init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                    self.assertEqual(init["result"]["serverInfo"]["name"], "antigravity-gemini-usage")
+
+                    tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                    names = {t["name"] for t in tools["result"]["tools"]}
+                    self.assertIn("show_gemini_usage", names)
+                    self.assertIn("get_gemini_usage_data", names)
+
+                    t0 = time.perf_counter()
+                    res = rpc({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "resources/read",
+                        "params": {"uri": "ui://antigravity-gemini-usage/usage.html"},
+                    })
+                    res_ms = (time.perf_counter() - t0) * 1000
+                    html = res["result"]["contents"][0]["text"]
+                    self.assertIn("<!doctype html>", html.lower())
+                    self.assertLess(res_ms, 200)
+
+                    call = rpc({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "show_gemini_usage", "arguments": {"period": "7d"}},
+                    })
+                    self.assertIn("structuredContent", call["result"])
+                    self.assertIn("totals", call["result"]["structuredContent"])
+                    self.assertEqual(call["result"]["structuredContent"]["heatmap"]["weeks"], 8)
+                    self.assertIn("series", call["result"]["structuredContent"])
+
+                    custom_call = rpc({
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "get_gemini_usage_data",
+                            "arguments": {"period": "custom", "start": "2026-12-15", "end": "2026-12-20"},
+                        },
+                    })
+                    self.assertEqual(custom_call["result"]["structuredContent"]["period"], "custom")
+                    self.assertEqual(custom_call["result"]["structuredContent"]["start_date"], "2026-12-15")
+                    self.assertEqual(custom_call["result"]["structuredContent"]["end_date"], "2026-12-20")
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

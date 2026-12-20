@@ -1,1 +1,14 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Gemini 用量</title><link rel="stylesheet" href="style.css"></head><body><main><header><div class="eyebrow">LOCAL ONLY</div><h1>Antigravity Gemini 本地用量</h1><p id="updated"></p><div class="controls"><select id="period"><option value="today">今天</option><option value="7d" selected>近 7 天</option><option value="30d">近 30 天</option><option value="all">全部</option></select><button id="refresh">刷新</button></div></header><section id="cards" class="cards"></section><section class="panel"><h2>按模型</h2><table><thead><tr><th>模型</th><th>请求</th><th>Token</th><th>缓存命中率</th><th>估算费用</th></tr></thead><tbody id="models"></tbody></table></section><section class="panel"><h2>每日用量</h2><table><thead><tr><th>日期</th><th>请求</th><th>Token</th></tr></thead><tbody id="days"></tbody></table></section><section class="panel"><h2>最近请求</h2><div class="scroll"><table><thead><tr><th>时间</th><th>模型</th><th>输入（含缓存）</th><th>输出</th><th>缓存命中率</th><th>首字</th><th>耗时</th><th>速度</th></tr></thead><tbody id="requests"></tbody></table></div></section><footer>数据来自本机 Antigravity 会话文件。Google 服务端剩余额度没有被查询。</footer></main><script src="app.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Antigravity Gemini 用量</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app"></div>
+<script src="app.js"></script>
+</body>
+</html>
