@@ -3,7 +3,7 @@ import { createUsageDashboard } from "./dashboard.js";
 const params = new URLSearchParams(location.search);
 const lang = params.get("lang") || navigator.language || "zh";
 const themeParam = params.get("theme");
-const periodParam = params.get("period") || "7d";
+const periodParam = params.get("period") || "";
 const sourceParam = params.get("source") || "all";
 const startParam = params.get("start") || "";
 const endParam = params.get("end") || "";
@@ -14,7 +14,7 @@ const mount = document.getElementById("app");
 const dashboard = createUsageDashboard(mount, {
   initialLang: lang,
   initialTheme: themeParam === "dark" || themeParam === "light" ? themeParam : null,
-  initialPeriod: startParam || endParam ? "custom" : (["today", "7d", "30d", "all", "custom"].includes(periodParam) ? periodParam : "7d"),
+  initialPeriod: startParam || endParam ? "custom" : (["today", "7d", "30d", "all", "custom"].includes(periodParam) ? periodParam : "default"),
   initialSource: ["all", "app", "cli"].includes(sourceParam) ? sourceParam : "all",
   initialStart: startParam,
   initialEnd: endParam,
@@ -24,7 +24,7 @@ const dashboard = createUsageDashboard(mount, {
   showThemeToggle: true,
   fetchData: async ({ period, start, end, source, limit, model, q }) => {
     const qs = new URLSearchParams({
-      period: period || "7d",
+      period: period || "default",
       limit: String(limit || 400),
     });
     if (start) qs.set("start", start);
@@ -33,6 +33,22 @@ const dashboard = createUsageDashboard(mount, {
     if (model) qs.set("model", model);
     if (q) qs.set("q", q);
     const res = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.error) detail = body.error;
+      } catch {}
+      throw new Error(detail);
+    }
+    return res.json();
+  },
+  saveSettings: async (patch) => {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {

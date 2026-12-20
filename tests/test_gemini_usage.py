@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -739,6 +740,140 @@ class UsageTests(unittest.TestCase):
             self.assertTrue(cur_cache.exists())
             self.assertFalse(old_v2.exists())
             self.assertFalse(old_v5.exists())
+
+    def test_ui_settings_persistence_sanitization_and_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            old_env = os.environ.get("ANTIGRAVITY_USAGE_SETTINGS_PATH")
+            os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+            try:
+                # Defaults when file does not exist
+                defaults = module.load_ui_settings()
+                self.assertEqual(defaults["model_display"], "element")
+                self.assertEqual(defaults["lang"], "auto")
+                self.assertEqual(defaults["default_period"], "7d")
+                self.assertEqual(defaults["rows_per_page"], 50)
+                self.assertEqual(defaults["default_x_scale"], "active")
+                self.assertEqual(defaults["default_additive_mode"], "cumulative")
+                self.assertTrue(defaults["semantic_colors"])
+
+                # Partial save + sanitization of invalid values & bool-as-int trap
+                saved = module.save_ui_settings({
+                    "model_display": "element_name",
+                    "default_period": "30d",
+                    "rows_per_page": 100,
+                    "semantic_colors": False,
+                    "lang": "invalid-lang",
+                    "default_x_scale": "bogus",
+                    "extra_key": "ignored",
+                })
+                self.assertEqual(saved["model_display"], "element_name")
+                self.assertEqual(saved["default_period"], "30d")
+                self.assertEqual(saved["rows_per_page"], 100)
+                self.assertFalse(saved["semantic_colors"])
+                self.assertEqual(saved["lang"], "auto")
+                self.assertEqual(saved["default_x_scale"], "active")
+                self.assertNotIn("extra_key", saved)
+                self.assertTrue(settings_file.is_file())
+
+                # Reload from disk reflects persisted values
+                reloaded = module.load_ui_settings()
+                self.assertEqual(reloaded, saved)
+
+                # Bool rows_per_page ignored
+                after_bool = module.save_ui_settings({"rows_per_page": True})
+                self.assertEqual(after_bool["rows_per_page"], 100)
+
+                # Reset restores defaults
+                reset_val = module.save_ui_settings({}, reset=True)
+                self.assertEqual(reset_val, module.DEFAULT_UI_SETTINGS)
+                self.assertEqual(module.load_ui_settings(), module.DEFAULT_UI_SETTINGS)
+
+                # Worker mode: save_settings, get_settings, and period="default" resolution
+                worker_env = dict(os.environ)
+                worker_env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                worker_env["ANTIGRAVITY_USAGE_CACHE_DIR"] = "off"
+                worker_env["ANTIGRAVITY_BRAIN_ROOT"] = str(Path(tmp) / "empty_brain")
+                worker_env["ANTIGRAVITY_DATA_ROOT"] = str(Path(tmp) / "empty_data")
+                with subprocess.Popen(
+                    [sys.executable, str(SCRIPT), "--worker"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=worker_env,
+                ) as proc:
+                    try:
+                        assert proc.stdin and proc.stdout
+                        proc.stdin.write(json.dumps({"id": 1, "cmd": "save_settings", "settings": {"model_display": "text", "default_period": "30d"}}) + "\n")
+                        proc.stdin.write(json.dumps({"id": 2, "cmd": "get_settings"}) + "\n")
+                        proc.stdin.write(json.dumps({"id": 3, "cmd": "query", "period": "default"}) + "\n")
+                        proc.stdin.flush()
+                        r1 = json.loads(proc.stdout.readline())
+                        r2 = json.loads(proc.stdout.readline())
+                        r3 = json.loads(proc.stdout.readline())
+                        self.assertTrue(r1["ok"])
+                        self.assertEqual(r1["data"]["model_display"], "text")
+                        self.assertEqual(r1["data"]["default_period"], "30d")
+                        self.assertTrue(r2["ok"])
+                        self.assertEqual(r2["data"]["model_display"], "text")
+                        self.assertTrue(r3["ok"])
+                        self.assertEqual(r3["data"]["period"], "30d")
+                        self.assertEqual(r3["data"]["settings"]["model_display"], "text")
+                    finally:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+
+                # MCP end-to-end: save_gemini_usage_settings + show_gemini_usage honoring default_period
+                with subprocess.Popen(
+                    ["node", str(MCP_SCRIPT)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=worker_env,
+                ) as mcp_proc:
+                    try:
+                        def mcp_rpc(msg):
+                            mcp_proc.stdin.write(json.dumps(msg) + "\n")
+                            mcp_proc.stdin.flush()
+                            return json.loads(mcp_proc.stdout.readline())
+
+                        tools = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                        tool_names = {t["name"] for t in tools["result"]["tools"]}
+                        self.assertIn("save_gemini_usage_settings", tool_names)
+
+                        saved_res = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "save_gemini_usage_settings",
+                                "arguments": {"model_display": "element", "default_period": "all", "semantic_colors": False},
+                            },
+                        })
+                        sc = saved_res["result"]["structuredContent"]
+                        self.assertEqual(sc["model_display"], "element")
+                        self.assertEqual(sc["default_period"], "all")
+                        self.assertFalse(sc["semantic_colors"])
+
+                        show_res = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "show_gemini_usage", "arguments": {}},
+                        })
+                        self.assertEqual(show_res["result"]["structuredContent"]["period"], "all")
+                        self.assertEqual(show_res["result"]["structuredContent"]["settings"]["model_display"], "element")
+                        self.assertFalse(show_res["result"]["structuredContent"]["settings"]["semantic_colors"])
+                    finally:
+                        mcp_proc.terminate()
+                        mcp_proc.wait(timeout=5)
+            finally:
+                if old_env is None:
+                    os.environ.pop("ANTIGRAVITY_USAGE_SETTINGS_PATH", None)
+                else:
+                    os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = old_env
 
 
 if __name__ == "__main__":

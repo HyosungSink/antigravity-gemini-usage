@@ -11,7 +11,7 @@ const REPORTER = path.join(ROOT, "skills", "antigravity-local-usage", "scripts",
 const APP_HTML_PATH = process.env.GEMINI_USAGE_APP_HTML || path.join(ROOT, "assets", "usage-app.html");
 const RESOURCE_URI = "ui://antigravity-gemini-usage/usage.html";
 const SERVER_NAME = "antigravity-gemini-usage";
-const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom"]);
+const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom", "default"]);
 const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -331,6 +331,27 @@ const appDataTool = {
   },
 };
 
+const appSettingsTool = {
+  name: "save_gemini_usage_settings",
+  description: "App-only tool to persist UI display preferences locally for the interactive dashboard.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      model_display: { type: "string", enum: ["element", "element_name", "text"] },
+      lang: { type: "string", enum: ["auto", "zh", "en"] },
+      default_period: { type: "string", enum: ["today", "7d", "30d", "all"] },
+      rows_per_page: { type: "integer", enum: [30, 50, 100] },
+      default_x_scale: { type: "string", enum: ["active", "linear"] },
+      default_additive_mode: { type: "string", enum: ["cumulative", "per_call"] },
+      semantic_colors: { type: "boolean" },
+      reset: { type: "boolean" },
+    },
+  },
+  _meta: {
+    ui: { visibility: ["app"] },
+  },
+};
+
 const uiResource = {
   uri: RESOURCE_URI,
   name: "Gemini usage dashboard",
@@ -359,7 +380,7 @@ async function handle(message) {
     return;
   }
   if (message.method === "tools/list") {
-    send(result(message.id, { tools: [showTool, appDataTool] }));
+    send(result(message.id, { tools: [showTool, appDataTool, appSettingsTool] }));
     return;
   }
   if (message.method === "resources/list") {
@@ -388,7 +409,7 @@ async function handle(message) {
     try {
       if (name === showTool.name) {
         const data = await queryUsage({
-          period: args.period || "7d",
+          period: args.period || "default",
           start: args.start || "",
           end: args.end || "",
           source: args.source || "all",
@@ -429,6 +450,27 @@ async function handle(message) {
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify({ ok: true, requests: data.totals?.requests || 0 }) }],
           structuredContent: data,
+        }));
+        return;
+      }
+      if (name === appSettingsTool.name) {
+        const req = {
+          cmd: "save_settings",
+          settings: args,
+          reset: Boolean(args.reset),
+        };
+        let saved;
+        try {
+          saved = await sendWorkerRequest(req);
+        } catch (err) {
+          const failedProc = err?.workerProc;
+          if (failedProc && workerProc === failedProc) stopWorker(failedProc);
+          saved = await sendWorkerRequest(req);
+        }
+        microCache.clear();
+        send(result(message.id, {
+          content: [{ type: "text", text: JSON.stringify(saved) }],
+          structuredContent: saved,
         }));
         return;
       }

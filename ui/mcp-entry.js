@@ -32,6 +32,7 @@ async function boot() {
       initialTheme: window.__INITIAL_THEME__ || null,
       showThemeToggle: true,
       fetchData: async () => window.__INITIAL_DATA__,
+      saveSettings: async (patch) => patch,
     });
     dashboard.setData(window.__INITIAL_DATA__, 4);
     return;
@@ -44,7 +45,7 @@ async function boot() {
 
   const dashboard = createUsageDashboard(mount, {
     initialLang: navigator.language || "zh",
-    initialPeriod: "7d",
+    initialPeriod: "default",
     defaultLimit: 250,
     showThemeToggle: false,
     fetchData: async ({ period, start, end, source, limit, model, q }) => {
@@ -69,6 +70,23 @@ async function boot() {
         return JSON.parse(res.content[0].text);
       }
       throw new Error("Empty response from usage server");
+    },
+    saveSettings: async (patch) => {
+      const res = await app.callServerTool({
+        name: "save_gemini_usage_settings",
+        arguments: patch,
+      });
+      if (res && res.isError) {
+        const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to save settings";
+        throw new Error(msg);
+      }
+      if (res && res.structuredContent) {
+        return res.structuredContent;
+      }
+      if (res && res.content && res.content[0] && res.content[0].text) {
+        return JSON.parse(res.content[0].text);
+      }
+      return patch;
     },
   });
 

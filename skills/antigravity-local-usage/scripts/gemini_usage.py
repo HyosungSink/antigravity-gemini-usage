@@ -101,6 +101,17 @@ CACHE_VERSION = 8
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 
+DEFAULT_UI_SETTINGS: dict[str, Any] = {
+    "model_display": "element",
+    "lang": "auto",
+    "default_period": "7d",
+    "rows_per_page": 50,
+    "default_x_scale": "active",
+    "default_additive_mode": "cumulative",
+    "semantic_colors": True,
+}
+_SETTINGS_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any]] = (None, dict(DEFAULT_UI_SETTINGS))
+
 
 def extract_effort(raw: Any) -> str:
     text = str(raw or "").strip().lower()
@@ -917,6 +928,89 @@ def _cache_file_path() -> Path | None:
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg) if xdg else Path.home() / ".cache"
     return base / "antigravity-gemini-usage" / f"records-cache-v{CACHE_VERSION}.json"
+
+
+def _settings_file_path() -> Path | None:
+    override = os.environ.get("ANTIGRAVITY_USAGE_SETTINGS_PATH")
+    if override is not None:
+        cleaned = override.strip()
+        if not cleaned or cleaned.lower() in ("0", "none", "off", "false"):
+            return None
+        return Path(cleaned)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "antigravity-gemini-usage" / "settings.json"
+
+
+def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
+    out = dict(DEFAULT_UI_SETTINGS if base is None else base)
+    if not isinstance(raw, dict):
+        return out
+    if raw.get("model_display") in ("element", "element_name", "text"):
+        out["model_display"] = raw["model_display"]
+    if raw.get("lang") in ("auto", "zh", "en"):
+        out["lang"] = raw["lang"]
+    if raw.get("default_period") in ("today", "7d", "30d", "all"):
+        out["default_period"] = raw["default_period"]
+    rpp = raw.get("rows_per_page")
+    if isinstance(rpp, int) and not isinstance(rpp, bool) and rpp in (30, 50, 100):
+        out["rows_per_page"] = rpp
+    if raw.get("default_x_scale") in ("active", "linear"):
+        out["default_x_scale"] = raw["default_x_scale"]
+    if raw.get("default_additive_mode") in ("cumulative", "per_call"):
+        out["default_additive_mode"] = raw["default_additive_mode"]
+    if isinstance(raw.get("semantic_colors"), bool):
+        out["semantic_colors"] = raw["semantic_colors"]
+    return out
+
+
+def load_ui_settings() -> dict[str, Any]:
+    global _SETTINGS_CACHE
+    path = _settings_file_path()
+    if path is None:
+        return dict(DEFAULT_UI_SETTINGS)
+    st = _stat_pair(path)
+    cache_key = (str(path), st[0], st[1])
+    if st == (0, 0):
+        _SETTINGS_CACHE = (cache_key, dict(DEFAULT_UI_SETTINGS))
+        return dict(DEFAULT_UI_SETTINGS)
+    cached_key, cached_val = _SETTINGS_CACHE
+    if cached_key == cache_key:
+        return dict(cached_val)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        raw = {}
+    parsed = _sanitize_ui_settings(raw)
+    _SETTINGS_CACHE = (cache_key, parsed)
+    return dict(parsed)
+
+
+def save_ui_settings(patch: Any, reset: bool = False) -> dict[str, Any]:
+    global _SETTINGS_CACHE
+    current = dict(DEFAULT_UI_SETTINGS) if reset else load_ui_settings()
+    updated = _sanitize_ui_settings(patch, base=current)
+    path = _settings_file_path()
+    if path is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(updated, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            st = _stat_pair(path)
+            _SETTINGS_CACHE = ((str(path), st[0], st[1]), dict(updated))
+        except OSError:
+            pass
+    return updated
 
 
 def _serialize_records_compact(
@@ -1894,6 +1988,7 @@ def serialize_report(
         "files": files,
         "errors": errors,
         "side_question_duplicates": side_duplicates,
+        "settings": load_ui_settings(),
     }
 
 
@@ -2003,8 +2098,15 @@ def run_worker() -> int:
             if cmd == "warm":
                 store.load()
                 resp: dict[str, Any] = {"id": req_id, "ok": True}
+            elif cmd == "get_settings":
+                resp = {"id": req_id, "ok": True, "data": load_ui_settings()}
+            elif cmd == "save_settings":
+                updated = save_ui_settings(req.get("settings"), reset=bool(req.get("reset")))
+                resp = {"id": req_id, "ok": True, "data": updated}
             else:
                 period = req.get("period", "7d")
+                if period == "default" or not period:
+                    period = load_ui_settings().get("default_period", "7d")
                 if period not in allowed_periods:
                     period = "7d"
                 source = req.get("source", "all")

@@ -9,7 +9,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTER = path.join(HERE, "scripts", "gemini_usage.py");
 const STATIC = path.join(HERE, "static");
 const PAGE_ICON = path.join(HERE, "page", "icon.svg");
-const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom"]);
+const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom", "default"]);
 const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -259,7 +259,7 @@ async function sendHydratedIndex(res, url, headOnly = false) {
   try {
     const css = readCachedFile(path.join(STATIC, "style.css")).toString("utf8").replace(/<\/style>/gi, "<\\/style>");
     const js = readCachedFile(path.join(STATIC, "app.js")).toString("utf8").replace(/<\/script>/gi, "<\\/script>");
-    const period = url.searchParams.get("period") || "7d";
+    const period = url.searchParams.get("period") || "default";
     const start = url.searchParams.get("start") || "";
     const end = url.searchParams.get("end") || "";
     const source = url.searchParams.get("source") || "all";
@@ -298,6 +298,66 @@ async function sendHydratedIndex(res, url, headOnly = false) {
   }
 }
 
+function readJsonBody(req, maxBytes = 8192) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    req.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        fail(new Error("request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(new Error("invalid json body"));
+      }
+    });
+    req.on("error", fail);
+  });
+}
+
+async function getSettings() {
+  const req = { cmd: "get_settings" };
+  try {
+    return await sendWorkerRequest(req);
+  } catch (err) {
+    const failedProc = err?.workerProc;
+    if (failedProc && workerProc === failedProc) stopWorker(failedProc);
+    return await sendWorkerRequest(req);
+  }
+}
+
+async function saveSettings(patch, reset = false) {
+  const req = { cmd: "save_settings", settings: patch, reset: Boolean(reset) };
+  try {
+    const data = await sendWorkerRequest(req);
+    microCache.clear();
+    return data;
+  } catch (err) {
+    const failedProc = err?.workerProc;
+    if (failedProc && workerProc === failedProc) stopWorker(failedProc);
+    const data = await sendWorkerRequest(req);
+    microCache.clear();
+    return data;
+  }
+}
+
 export async function startServer({ port = 3498 } = {}) {
   // Start warming cache immediately in background while binding HTTP port
   setImmediate(() => {
@@ -313,15 +373,59 @@ export async function startServer({ port = 3498 } = {}) {
     const method = (req.method || "GET").toUpperCase();
     const headOnly = method === "HEAD";
     const reqOrigin = isAllowedOrigin(req.headers.origin) ? req.headers.origin : "";
-    if (method !== "GET" && method !== "HEAD") {
-      sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "GET, HEAD" });
-      return;
-    }
     let url;
     try {
       url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
     } catch {
       sendJson(res, 400, { error: "invalid request url" }, reqOrigin, headOnly);
+      return;
+    }
+    if (url.pathname === "/api/settings") {
+      if (method === "GET" || method === "HEAD") {
+        try {
+          const data = await getSettings();
+          sendJson(res, 200, data, reqOrigin, headOnly);
+        } catch (error) {
+          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+        }
+        return;
+      }
+      if (method === "POST") {
+        // Strict CSRF defense: reject any cross-origin browser POST
+        if (req.headers.origin && !reqOrigin) {
+          sendJson(res, 403, { error: "forbidden origin" });
+          return;
+        }
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          sendJson(res, 415, { error: "content-type must be application/json" }, reqOrigin);
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          const status = /too large/i.test(error?.message) ? 413 : 400;
+          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+          return;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid settings payload" }, reqOrigin);
+          return;
+        }
+        try {
+          const saved = await saveSettings(body, Boolean(body.reset));
+          sendJson(res, 200, saved, reqOrigin);
+        } catch (error) {
+          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+        }
+        return;
+      }
+      sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "GET, HEAD, POST" });
+      return;
+    }
+    if (method !== "GET" && method !== "HEAD") {
+      sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "GET, HEAD" });
       return;
     }
     if (url.pathname === "/api/data") {
@@ -382,6 +486,9 @@ export async function startServer({ port = 3498 } = {}) {
   const stop = () => new Promise((resolve) => {
     stopWorker();
     server.close(() => resolve());
+    if (typeof server.closeAllConnections === "function") {
+      server.closeAllConnections();
+    }
   });
 
   return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, server, stop };

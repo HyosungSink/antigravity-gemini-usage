@@ -1,5 +1,141 @@
 // Shared Antigravity Gemini Usage Dashboard Renderer (Antigravity MCP App + Magpie)
 
+const DEFAULT_SETTINGS = {
+  model_display: "element",
+  lang: "auto",
+  default_period: "7d",
+  rows_per_page: 50,
+  default_x_scale: "active",
+  default_additive_mode: "cumulative",
+  semantic_colors: true,
+};
+
+const LS_SETTINGS_KEY = "antigravity_gemini_usage_settings_v1";
+
+const FEATURED_ELEMENTS = [
+  { num: 1, sym: "H", key: "hydrogen", name: "Hydrogen", theme: "el-h" },
+  { num: 2, sym: "He", key: "helium", name: "Helium", theme: "el-he" },
+  { num: 6, sym: "C", key: "carbon", name: "Carbon", theme: "el-c" },
+  { num: 10, sym: "Ne", key: "neon", name: "Neon", theme: "el-ne" },
+  { num: 18, sym: "Ar", key: "argon", name: "Argon", theme: "el-ar" },
+  { num: 22, sym: "Ti", key: "titanium", name: "Titanium", theme: "el-ti" },
+];
+
+const PERIODIC_ELEMENTS = {
+  hydrogen: { num: 1, sym: "H", name: "Hydrogen", theme: "el-h" },
+  helium: { num: 2, sym: "He", name: "Helium", theme: "el-he" },
+  lithium: { num: 3, sym: "Li", name: "Lithium", theme: "el-generic" },
+  beryllium: { num: 4, sym: "Be", name: "Beryllium", theme: "el-generic" },
+  boron: { num: 5, sym: "B", name: "Boron", theme: "el-generic" },
+  carbon: { num: 6, sym: "C", name: "Carbon", theme: "el-c" },
+  nitrogen: { num: 7, sym: "N", name: "Nitrogen", theme: "el-generic" },
+  oxygen: { num: 8, sym: "O", name: "Oxygen", theme: "el-generic" },
+  fluorine: { num: 9, sym: "F", name: "Fluorine", theme: "el-generic" },
+  neon: { num: 10, sym: "Ne", name: "Neon", theme: "el-ne" },
+  sodium: { num: 11, sym: "Na", name: "Sodium", theme: "el-generic" },
+  magnesium: { num: 12, sym: "Mg", name: "Magnesium", theme: "el-generic" },
+  aluminum: { num: 13, sym: "Al", name: "Aluminum", theme: "el-generic" },
+  aluminium: { num: 13, sym: "Al", name: "Aluminium", theme: "el-generic" },
+  silicon: { num: 14, sym: "Si", name: "Silicon", theme: "el-generic" },
+  phosphorus: { num: 15, sym: "P", name: "Phosphorus", theme: "el-generic" },
+  sulfur: { num: 16, sym: "S", name: "Sulfur", theme: "el-generic" },
+  chlorine: { num: 17, sym: "Cl", name: "Chlorine", theme: "el-generic" },
+  argon: { num: 18, sym: "Ar", name: "Argon", theme: "el-ar" },
+  potassium: { num: 19, sym: "K", name: "Potassium", theme: "el-generic" },
+  calcium: { num: 20, sym: "Ca", name: "Calcium", theme: "el-generic" },
+  scandium: { num: 21, sym: "Sc", name: "Scandium", theme: "el-generic" },
+  titanium: { num: 22, sym: "Ti", name: "Titanium", theme: "el-ti" },
+  vanadium: { num: 23, sym: "V", name: "Vanadium", theme: "el-generic" },
+  chromium: { num: 24, sym: "Cr", name: "Chromium", theme: "el-generic" },
+  manganese: { num: 25, sym: "Mn", name: "Manganese", theme: "el-generic" },
+  iron: { num: 26, sym: "Fe", name: "Iron", theme: "el-generic" },
+  cobalt: { num: 27, sym: "Co", name: "Cobalt", theme: "el-generic" },
+  nickel: { num: 28, sym: "Ni", name: "Nickel", theme: "el-generic" },
+  copper: { num: 29, sym: "Cu", name: "Copper", theme: "el-generic" },
+  zinc: { num: 30, sym: "Zn", name: "Zinc", theme: "el-generic" },
+  gallium: { num: 31, sym: "Ga", name: "Gallium", theme: "el-generic" },
+  germanium: { num: 32, sym: "Ge", name: "Germanium", theme: "el-generic" },
+  selenium: { num: 34, sym: "Se", name: "Selenium", theme: "el-generic" },
+  bromine: { num: 35, sym: "Br", name: "Bromine", theme: "el-generic" },
+  krypton: { num: 36, sym: "Kr", name: "Krypton", theme: "el-generic" },
+  silver: { num: 47, sym: "Ag", name: "Silver", theme: "el-generic" },
+  xenon: { num: 54, sym: "Xe", name: "Xenon", theme: "el-generic" },
+  tungsten: { num: 74, sym: "W", name: "Tungsten", theme: "el-generic" },
+  iridium: { num: 77, sym: "Ir", name: "Iridium", theme: "el-generic" },
+  platinum: { num: 78, sym: "Pt", name: "Platinum", theme: "el-generic" },
+  gold: { num: 79, sym: "Au", name: "Gold", theme: "el-generic" },
+  mercury: { num: 80, sym: "Hg", name: "Mercury", theme: "el-generic" },
+  radon: { num: 86, sym: "Rn", name: "Radon", theme: "el-generic" },
+};
+
+function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
+  const out = { ...base };
+  if (!raw || typeof raw !== "object") return out;
+  if (raw.model_display === "element" || raw.model_display === "element_name" || raw.model_display === "text") {
+    out.model_display = raw.model_display;
+  }
+  if (raw.lang === "auto" || raw.lang === "zh" || raw.lang === "en") {
+    out.lang = raw.lang;
+  }
+  if (raw.default_period === "today" || raw.default_period === "7d" || raw.default_period === "30d" || raw.default_period === "all") {
+    out.default_period = raw.default_period;
+  }
+  const rpp = Number(raw.rows_per_page);
+  if (rpp === 30 || rpp === 50 || rpp === 100) {
+    out.rows_per_page = rpp;
+  }
+  if (raw.default_x_scale === "active" || raw.default_x_scale === "linear") {
+    out.default_x_scale = raw.default_x_scale;
+  }
+  if (raw.default_additive_mode === "cumulative" || raw.default_additive_mode === "per_call") {
+    out.default_additive_mode = raw.default_additive_mode;
+  }
+  if (typeof raw.semantic_colors === "boolean") {
+    out.semantic_colors = raw.semantic_colors;
+  }
+  return out;
+}
+
+function readLocalSettings() {
+  try {
+    const raw = window.localStorage.getItem(LS_SETTINGS_KEY);
+    if (!raw) return null;
+    return sanitizeSettings(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalSettings(settings) {
+  try {
+    window.localStorage.setItem(LS_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {}
+}
+
+function parseModelElement(modelName) {
+  const raw = String(modelName || "").trim().toLowerCase();
+  if (!raw) return null;
+  const tokens = raw.split(/[-_\s()]+/).filter(Boolean);
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const info = PERIODIC_ELEMENTS[tokens[i]];
+    if (info) {
+      return {
+        ...info,
+        isTrial: tokens.includes("trial"),
+        model: modelName,
+      };
+    }
+  }
+  return null;
+}
+
+function renderElementTile(el, { size = "tile", title = "" } = {}) {
+  const tip = title || el.model || `${el.num} ${el.name}`;
+  const numHtml = size !== "xs" ? `<span class="elem-num">${el.num}</span>` : "";
+  const trialDot = el.isTrial && size !== "xs" ? `<span class="elem-trial-dot" aria-hidden="true"></span>` : "";
+  return `<span class="elem-tile elem-tile-${size} ${el.theme}${el.isTrial ? " is-trial" : ""}" title="${esc(tip)}" aria-label="${esc(tip)}">${numHtml}<span class="elem-sym">${esc(el.sym)}</span>${trialDot}</span>`;
+}
+
 const FIXED_COLORS = {
   "gemini-4-neon": "#d81b60",
   "gemini-4-hydrogen": "#0d9488",
@@ -7,6 +143,7 @@ const FIXED_COLORS = {
   "gemini-4-carbon": "#2563eb",
   "gemini-4-argon": "#ea580c",
   "gemini-4-argon-trial": "#f59e0b",
+  "gemini-4-titanium": "#475569",
   "gemini-flash-worker-agy": "#0891b2",
   "gemini-pro-orchestrator-g1-pro": "#6366f1",
   "Antigravity": "#4f46e5",
@@ -33,6 +170,7 @@ const I18N = {
     title: "Antigravity Gemini 本地用量",
     tabOverview: "概览",
     tabRequests: "请求明细",
+    tabSettings: "设置",
     allModels: "全部模型",
     localOnly: "仅本地数据",
     updatedAt: (t, ms) => `更新于 ${t}${ms != null ? ` · ${ms}ms` : ""}`,
@@ -114,6 +252,7 @@ const I18N = {
       fullTime: "完整时间",
       conversation: "会话 ID",
       step: "Step 序号",
+      servedModel: "实际模型",
       rawModel: "请求模型",
       effort: "推理强度",
       uncachedIn: "未缓存输入",
@@ -141,11 +280,56 @@ const I18N = {
     secUnit: "秒",
     retry: "重试",
     themeToggle: "切换明暗主题",
+    settings: {
+      title: "插件设置",
+      subtitle: "偏好自动保存至本机，在 Antigravity 与 Magpie 之间共享",
+      saved: "已保存",
+      saving: "保存中…",
+      saveError: "保存失败（仅当前会话生效）",
+      reset: "恢复默认",
+      secDisplay: "展示与界面",
+      secCharts: "图表与明细偏好",
+      secAbout: "数据来源与统计说明",
+      modelDisplayLabel: "请求明细模型样式",
+      modelDisplayDesc: "控制「请求明细」中实际模型列的展示风格，悬停或展开行可查看完整模型标识",
+      modelDisplayElement: "元素图标",
+      modelDisplayBoth: "图标 + 名称",
+      modelDisplayText: "经典圆点",
+      previewRowLabel: "明细列实时预览",
+      previewTableLabel: "Gemini 元素周期表",
+      langLabel: "界面语言",
+      langDesc: "覆盖宿主默认语言，或跟随 Antigravity / 浏览器系统语言",
+      langAuto: "跟随系统",
+      langZh: "简体中文",
+      langEn: "English",
+      defaultPeriodLabel: "默认时间范围",
+      defaultPeriodDesc: "下次打开插件时自动展示的默认统计区间",
+      rowsPerPageLabel: "明细默认显示条数",
+      rowsPerPageDesc: "请求明细列表初始展示以及每次点击「显示更多」的增量行数",
+      rowsUnit: (n) => `${n} 条`,
+      defaultXScaleLabel: "默认时间轴模式",
+      defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
+      defaultAdditiveLabel: "累加指标默认曲线",
+      defaultAdditiveDesc: "Token 与费用折线图的默认展示方式（可在图表工具栏随时切换）",
+      additiveCum: "累计曲线",
+      additivePerCall: "单次用量",
+      semanticColorsLabel: "明细表语义着色",
+      semanticColorsDesc: "按阈值用绿 / 橙 / 红区分缓存命中率（≥90% / 50–90% / <50%）、首字耗时（<6s / 6–15s / ≥15s）与总耗时（<10s / 10–25s / ≥25s）",
+      aboutReadTitle: "本地只读解析",
+      aboutReadDesc: "仅读取本机 Antigravity 会话日志与只读 SQLite，不修改任何原始数据，不请求远程额度接口。",
+      aboutSpeedTitle: "输出速度口径",
+      aboutSpeedDesc: "常规回复按解码阶段计算 tok/s；纯工具调用在明细保留端到端速度，不计入均速与速度图表。",
+      aboutCostTitle: "费用估算口径",
+      aboutCostDesc: "按公开价目与 >200K 长上下文阶梯价本地估算，包含缓存读写与系统压缩调用。",
+      aboutConfigTitle: "配置文件位置",
+      aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
+    },
   },
   en: {
     title: "Antigravity Gemini Usage",
     tabOverview: "Overview",
     tabRequests: "Requests",
+    tabSettings: "Settings",
     allModels: "All models",
     localOnly: "Local only",
     updatedAt: (t, ms) => `Updated ${t}${ms != null ? ` · ${ms}ms` : ""}`,
@@ -227,6 +411,7 @@ const I18N = {
       fullTime: "Timestamp",
       conversation: "Conversation ID",
       step: "Step Index",
+      servedModel: "Served Model",
       rawModel: "Requested Model",
       effort: "Effort",
       uncachedIn: "Uncached Input",
@@ -254,6 +439,50 @@ const I18N = {
     secUnit: "s",
     retry: "Retry",
     themeToggle: "Toggle light/dark theme",
+    settings: {
+      title: "Settings",
+      subtitle: "Saved locally and shared between Antigravity and Magpie",
+      saved: "Saved",
+      saving: "Saving…",
+      saveError: "Save failed (session only)",
+      reset: "Reset defaults",
+      secDisplay: "Display & Appearance",
+      secCharts: "Charts & Table Preferences",
+      secAbout: "Data Source & Methodology",
+      modelDisplayLabel: "Request model display",
+      modelDisplayDesc: "Style for the Served Model column in Requests; hover or expand a row for the full model ID",
+      modelDisplayElement: "Element tile",
+      modelDisplayBoth: "Tile + name",
+      modelDisplayText: "Classic dot",
+      previewRowLabel: "Live table preview",
+      previewTableLabel: "Gemini Periodic Table",
+      langLabel: "Interface language",
+      langDesc: "Override the host locale or follow Antigravity / browser language",
+      langAuto: "System",
+      langZh: "简体中文",
+      langEn: "English",
+      defaultPeriodLabel: "Default time range",
+      defaultPeriodDesc: "Initial range loaded the next time the dashboard opens",
+      rowsPerPageLabel: "Rows per page",
+      rowsPerPageDesc: "Initial rows shown in Requests and step size for Load more",
+      rowsUnit: (n) => `${n} rows`,
+      defaultXScaleLabel: "Default X-axis scale",
+      defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
+      defaultAdditiveLabel: "Default additive curve",
+      defaultAdditiveDesc: "Initial mode for Token & Cost line charts (switchable anytime on the chart)",
+      additiveCum: "Cumulative",
+      additivePerCall: "Per call",
+      semanticColorsLabel: "Table semantic colors",
+      semanticColorsDesc: "Color-code Cache Hit (≥90% / 50–90% / <50%), TTFT (<6s / 6–15s / ≥15s), and Duration (<10s / 10–25s / ≥25s)",
+      aboutReadTitle: "Local read-only access",
+      aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without modifying session files or calling remote quota APIs.",
+      aboutSpeedTitle: "Speed methodology",
+      aboutSpeedDesc: "Standard replies use decode-phase tok/s; tool-only calls keep E2E speed in Requests only and are excluded from speed aggregates.",
+      aboutCostTitle: "Cost estimation",
+      aboutCostDesc: "Estimated locally with list prices and >200K tiered pricing, including cache tokens and system compaction calls.",
+      aboutConfigTitle: "Settings file",
+      aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
+    },
   },
 };
 
@@ -517,6 +746,8 @@ const ICONS = {
   brand: `<svg width="17" height="17" viewBox="0 0 128 128" fill="none"><path d="M23 90l30-38c10-12 21-18 34-18h18" stroke="currentColor" stroke-width="13" stroke-linecap="round"/><path d="M96 90 65 52" stroke="#f59553" stroke-width="13" stroke-linecap="round"/><circle cx="32" cy="90" r="11" fill="currentColor"/><circle cx="96" cy="90" r="11" fill="#f59553"/></svg>`,
   overview: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
   list: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>`,
+  settings: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  check: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
   refresh: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
   bar: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="16" x2="5" y2="10"/><line x1="10" y1="16" x2="10" y2="5"/><line x1="15" y1="16" x2="15" y2="8"/></svg>`,
   area: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 14 7.5 9.5 11.5 12 17 5.5"/></svg>`,
@@ -529,15 +760,19 @@ const ICONS = {
 };
 
 export function createUsageDashboard(mount, adapter) {
-  const initialLang = (adapter.initialLang || (navigator.language || "zh")).toLowerCase().startsWith("zh") ? "zh" : "en";
+  let hostLang = (adapter.initialLang || (navigator.language || "zh")).toLowerCase().startsWith("zh") ? "zh" : "en";
+  const initialSettings = readLocalSettings() || { ...DEFAULT_SETTINGS };
 
   const defaultFetchLimit = adapter.defaultLimit || 250;
   const MAX_CHART_SERIES = 12;
 
   const state = {
-    lang: initialLang,
-    activeTab: "overview", // "overview" | "requests"
-    period: adapter.initialPeriod || "7d",
+    lang: initialSettings.lang === "auto" ? hostLang : initialSettings.lang,
+    activeTab: "overview", // "overview" | "requests" | "settings"
+    settings: initialSettings,
+    settingsHydrated: false,
+    settingsSaveState: "", // "" | "saving" | "saved" | "error"
+    period: adapter.initialPeriod || "default",
     prevPeriod: null,
     prevCustomStart: "",
     prevCustomEnd: "",
@@ -546,14 +781,14 @@ export function createUsageDashboard(mount, adapter) {
     customEnd: adapter.initialEnd || "",
     rangeOpen: adapter.initialPeriod === "custom",
     metric: "tokens",
-    additiveMode: "cumulative", // "cumulative" | "per_call" (for additive metrics)
-    xScale: "active", // "active" (compressed idle gaps) | "linear" (wall clock)
+    additiveMode: initialSettings.default_additive_mode, // "cumulative" | "per_call"
+    xScale: initialSettings.default_x_scale, // "active" | "linear"
     chartType: "area",
     heatmapMetric: "tokens",
     selectedSeries: adapter.initialModel || null,
     selectedDay: null,
     search: adapter.initialSearch || "",
-    visibleLimit: 50,
+    visibleLimit: initialSettings.rows_per_page,
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
     data: null,
@@ -570,11 +805,83 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   let fetchSeq = 0;
+  let saveSeq = 0;
+  let savedBadgeTimer = null;
   let tooltipEl = null;
   let resizeObserver = null;
   let chartRenderTimer = null;
   let searchTimer = null;
   let hoverRafId = 0;
+
+  function applySettingsToRuntime(nextSettings, { isHydration = false } = {}) {
+    state.settings = sanitizeSettings(nextSettings);
+    writeLocalSettings(state.settings);
+    state.lang = state.settings.lang === "auto" ? hostLang : state.settings.lang;
+    if (isHydration) {
+      state.visibleLimit = state.settings.rows_per_page;
+      state.xScale = state.settings.default_x_scale;
+      state.additiveMode = state.settings.default_additive_mode;
+    }
+  }
+
+  function hydrateSettingsFromData(data) {
+    if (!data || !data.settings || state.settingsHydrated) return;
+    state.settingsHydrated = true;
+    applySettingsToRuntime(data.settings, { isHydration: true });
+  }
+
+  async function updateSettings(patch, { reset = false } = {}) {
+    const prev = state.settings;
+    const optimistic = reset ? { ...DEFAULT_SETTINGS } : sanitizeSettings(patch, prev);
+    applySettingsToRuntime(optimistic, { isHydration: false });
+    if (reset || patch.rows_per_page !== undefined) {
+      state.visibleLimit = state.settings.rows_per_page;
+    }
+    if (reset || patch.default_x_scale !== undefined) {
+      state.xScale = state.settings.default_x_scale;
+    }
+    if (reset || patch.default_additive_mode !== undefined) {
+      state.additiveMode = state.settings.default_additive_mode;
+    }
+    if (state.data) {
+      state.data.settings = { ...state.settings };
+    }
+    state.settingsSaveState = adapter.saveSettings ? "saving" : "saved";
+    clearTimeout(savedBadgeTimer);
+    render();
+
+    if (!adapter.saveSettings) {
+      savedBadgeTimer = setTimeout(() => {
+        if (state.settingsSaveState === "saved") {
+          state.settingsSaveState = "";
+          if (state.activeTab === "settings") render();
+        }
+      }, 2000);
+      return;
+    }
+
+    const seq = ++saveSeq;
+    try {
+      const saved = await adapter.saveSettings(reset ? { reset: true } : patch);
+      if (seq !== saveSeq) return;
+      if (saved && typeof saved === "object") {
+        applySettingsToRuntime(saved, { isHydration: false });
+        if (state.data) state.data.settings = { ...state.settings };
+      }
+      state.settingsSaveState = "saved";
+      render();
+      savedBadgeTimer = setTimeout(() => {
+        if (seq === saveSeq && state.settingsSaveState === "saved") {
+          state.settingsSaveState = "";
+          if (state.activeTab === "settings") render();
+        }
+      }, 2200);
+    } catch {
+      if (seq !== saveSeq) return;
+      state.settingsSaveState = "error";
+      render();
+    }
+  }
 
   if (typeof window !== "undefined" && window.matchMedia) {
     try {
@@ -719,6 +1026,10 @@ export function createUsageDashboard(mount, adapter) {
       });
       if (seq !== fetchSeq) return;
       state.data = data;
+      hydrateSettingsFromData(data);
+      if (data.period && state.period === "default") {
+        state.period = data.period;
+      }
       if (data.period === "custom") {
         if (data.start_date) state.customStart = data.start_date;
         if (data.end_date) state.customEnd = data.end_date;
@@ -748,6 +1059,7 @@ export function createUsageDashboard(mount, adapter) {
     if (!data) return;
     fetchSeq++;
     state.data = data;
+    hydrateSettingsFromData(data);
     if (data.period) state.period = data.period;
     if (data.source) state.source = data.source;
     if (data.period === "custom") {
@@ -766,7 +1078,8 @@ export function createUsageDashboard(mount, adapter) {
 
   function setLang(lang) {
     const next = String(lang || "").toLowerCase().startsWith("zh") ? "zh" : "en";
-    if (next !== state.lang) {
+    hostLang = next;
+    if (state.settings.lang === "auto" && next !== state.lang) {
       state.lang = next;
       render();
     }
@@ -1977,6 +2290,24 @@ export function createUsageDashboard(mount, adapter) {
     };
   }
 
+  function renderRequestModelCell(r, modeOverride = null) {
+    const mode = modeOverride || state.settings.model_display || "element";
+    const modelName = r.model || "unknown";
+    const el = parseModelElement(modelName);
+    const color = hashColor(modelName);
+    const effortBadge = r.effort ? `<span class="effort-pill">${esc(r.effort)}</span>` : "";
+    if (mode === "element" && el) {
+      const trialBadge = el.isTrial ? `<span class="trial-pill">trial</span>` : "";
+      const tip = `${modelName} · #${el.num} ${el.name}`;
+      return `<span class="model-cell model-cell-tile" title="${esc(tip)}">${renderElementTile(el, { size: "tile", title: tip })}${trialBadge}${effortBadge}</span>`;
+    }
+    if (mode === "element_name" && el) {
+      const tip = `#${el.num} ${el.name}`;
+      return `<span class="model-cell model-cell-both" title="${esc(modelName)}">${renderElementTile(el, { size: "sm", title: tip })}<span>${esc(modelName)}</span>${effortBadge}</span>`;
+    }
+    return `<span class="model-cell"><span class="model-dot" style="background:${color}"></span><span>${esc(modelName)}</span>${effortBadge}</span>`;
+  }
+
   function renderRequestsSection(data) {
     const tr = t();
     const tot = data.totals || {};
@@ -2034,6 +2365,7 @@ export function createUsageDashboard(mount, adapter) {
       );
     }
 
+    const useColors = state.settings.semantic_colors !== false;
     const rowsHtml = shown.length
       ? shown
           .map((r, idx) => {
@@ -2042,15 +2374,13 @@ export function createUsageDashboard(mount, adapter) {
             const inputAll = (r.input || 0) + (r.cache_read || 0) + (r.cache_write || 0);
             const den = (r.input || 0) + (r.cache_read || 0);
             const hit = den ? (r.cache_read || 0) / den : 0;
-            const hitClass = !den ? "muted-cell" : hit >= 0.9 ? "lat-fast" : hit >= 0.5 ? "lat-med" : "lat-slow";
-            const color = hashColor(r.model);
+            const hitClass = !den ? "muted-cell" : !useColors ? "" : hit >= 0.9 ? "lat-fast" : hit >= 0.5 ? "lat-med" : "lat-slow";
             const ttftMs = r.ttft_ms || 0;
-            const ttftClass = !ttftMs ? "muted-cell" : ttftMs < 6000 ? "lat-fast" : ttftMs < 15000 ? "lat-med" : "lat-slow";
+            const ttftClass = !ttftMs ? "muted-cell" : !useColors ? "" : ttftMs < 6000 ? "lat-fast" : ttftMs < 15000 ? "lat-med" : "lat-slow";
             const durMs = r.duration_ms || 0;
-            const latClass = !durMs ? "muted-cell" : durMs < 10000 ? "lat-fast" : durMs < 25000 ? "lat-med" : "lat-slow";
+            const latClass = !durMs ? "muted-cell" : !useColors ? "" : durMs < 10000 ? "lat-fast" : durMs < 25000 ? "lat-med" : "lat-slow";
             const agentIcon = r.kind === "cli" ? ICONS.cliMark : ICONS.agyMark;
             const costCell = r.cost != null ? `<td class="num cost-cell">${esc(money(r.cost))}</td>` : `<td class="num muted-cell">—</td>`;
-            const effortBadge = r.effort ? `<span class="effort-pill">${esc(r.effort)}</span>` : "";
 
             let detailHtml = "";
             if (isExpanded) {
@@ -2067,6 +2397,7 @@ export function createUsageDashboard(mount, adapter) {
                       <div><div class="detail-item-label">${esc(tr.detail.fullTime)}</div><div class="detail-item-val">${esc(r.time)}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.conversation)}</div><div class="detail-item-val">${esc(r.conversation)}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.step)}</div><div class="detail-item-val">${esc(r.step != null ? `#${r.step}` : "—")}</div></div>
+                      <div><div class="detail-item-label">${esc(tr.detail.servedModel)}</div><div class="detail-item-val">${esc(r.model || "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.rawModel)}</div><div class="detail-item-val">${esc(r.raw_model || "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.effort)}</div><div class="detail-item-val">${esc(r.effort || "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.uncachedIn)}</div><div class="detail-item-val">${esc(String(r.input || 0))}</div></div>
@@ -2086,7 +2417,7 @@ export function createUsageDashboard(mount, adapter) {
               <tr class="req-row${isExpanded ? " expanded" : ""}" data-row="${esc(rowKey)}">
                 <td class="left num">${esc(formatReqTime(r.time))}</td>
                 <td class="left"><span class="agent-cell">${agentIcon}<span>${esc(r.agent || "Antigravity")}</span></span></td>
-                <td class="left"><span class="model-cell"><span class="model-dot" style="background:${color}"></span><span>${esc(r.model)}</span>${effortBadge}</span></td>
+                <td class="left">${renderRequestModelCell(r)}</td>
                 <td class="num">${esc(compact(inputAll))}</td>
                 <td class="num">${esc(compact(r.output || 0))}</td>
                 <td class="num ${hitClass}">${esc(pct(hit))}</td>
@@ -2104,10 +2435,17 @@ export function createUsageDashboard(mount, adapter) {
       : "";
 
     const models = data.models || [];
+    const usePillTiles = state.settings.model_display !== "text";
     const modelBarHtml = models.length > 1
       ? `<div class="model-filter-bar">
            <button class="model-pill-btn${!state.selectedSeries ? " active" : ""}" data-req-model="">${esc(tr.allModels)} (${esc(String(tot.requests || 0))})</button>
-           ${models.map((m) => `<button class="model-pill-btn${state.selectedSeries === m.model ? " active" : ""}" data-req-model="${esc(m.model)}"><span class="model-dot" style="background:${hashColor(m.model)}"></span>${esc(m.model)} (${m.requests})</button>`).join("")}
+           ${models.map((m) => {
+             const el = usePillTiles ? parseModelElement(m.model) : null;
+             const prefix = el
+               ? renderElementTile(el, { size: "xs", title: `#${el.num} ${el.name}` })
+               : `<span class="model-dot" style="background:${hashColor(m.model)}"></span>`;
+             return `<button class="model-pill-btn${el ? " has-tile" : ""}${state.selectedSeries === m.model ? " active" : ""}" data-req-model="${esc(m.model)}">${prefix}<span>${esc(m.model)} (${m.requests})</span></button>`;
+           }).join("")}
          </div>`
       : "";
 
@@ -2149,8 +2487,184 @@ export function createUsageDashboard(mount, adapter) {
       </section>`;
   }
 
+  function renderSettingsSection() {
+    const tr = t();
+    const st = tr.settings;
+    const cfg = state.settings;
+
+    let saveBadgeHtml = "";
+    if (state.settingsSaveState === "saving") {
+      saveBadgeHtml = `<span class="saved-badge saving">${esc(st.saving)}</span>`;
+    } else if (state.settingsSaveState === "saved") {
+      saveBadgeHtml = `<span class="saved-badge saved">${ICONS.check}<span>${esc(st.saved)}</span></span>`;
+    } else if (state.settingsSaveState === "error") {
+      saveBadgeHtml = `<span class="saved-badge error">${esc(st.saveError)}</span>`;
+    }
+
+    const previewSamples = [
+      { model: "gemini-4-hydrogen", effort: "xhigh" },
+      { model: "gemini-4-neon", effort: "xhigh" },
+      { model: "gemini-4-helium", effort: "high" },
+      { model: "gemini-4-argon-trial", effort: "medium" },
+    ];
+    const previewCellsHtml = previewSamples
+      .map((sample) => `<div class="preview-sample-row">${renderRequestModelCell(sample)}</div>`)
+      .join("");
+
+    const periodicLegendHtml = FEATURED_ELEMENTS
+      .map(
+        (el) => `
+          <div class="periodic-legend-item" title="${esc(`gemini-4-${el.key}`)}">
+            ${renderElementTile(el, { size: "md", title: `#${el.num} ${el.name} (gemini-4-${el.key})` })}
+            <span class="periodic-legend-name">${esc(el.name)}</span>
+          </div>`
+      )
+      .join("");
+
+    return `
+      <section class="settings-page">
+        <div class="settings-header">
+          <div class="settings-header-text">
+            <h2 class="settings-title">${esc(st.title)}</h2>
+            <p class="settings-subtitle">${esc(st.subtitle)}</p>
+          </div>
+          <div class="settings-header-actions">
+            ${saveBadgeHtml}
+            <button class="more-btn" data-action="reset-settings">${esc(st.reset)}</button>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <div class="settings-card-head">${esc(st.secDisplay)}</div>
+          <div class="settings-row settings-row-stack">
+            <div class="settings-row-top">
+              <div class="settings-row-info">
+                <div class="settings-row-label">${esc(st.modelDisplayLabel)}</div>
+                <div class="settings-row-desc">${esc(st.modelDisplayDesc)}</div>
+              </div>
+              <div class="seg" role="radiogroup" aria-label="${esc(st.modelDisplayLabel)}">
+                <button class="seg-btn${cfg.model_display === "element" ? " active" : ""}" data-setting="model_display" data-value="element">${esc(st.modelDisplayElement)}</button>
+                <button class="seg-btn${cfg.model_display === "element_name" ? " active" : ""}" data-setting="model_display" data-value="element_name">${esc(st.modelDisplayBoth)}</button>
+                <button class="seg-btn${cfg.model_display === "text" ? " active" : ""}" data-setting="model_display" data-value="text">${esc(st.modelDisplayText)}</button>
+              </div>
+            </div>
+            <div class="model-preview-box">
+              <div class="preview-col">
+                <div class="preview-col-label">${esc(st.previewRowLabel)}</div>
+                <div class="preview-sample-list">${previewCellsHtml}</div>
+              </div>
+              <div class="preview-col">
+                <div class="preview-col-label">${esc(st.previewTableLabel)}</div>
+                <div class="periodic-legend-grid">${periodicLegendHtml}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.langLabel)}</div>
+              <div class="settings-row-desc">${esc(st.langDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.langLabel)}">
+              <button class="seg-btn${cfg.lang === "auto" ? " active" : ""}" data-setting="lang" data-value="auto">${esc(st.langAuto)}</button>
+              <button class="seg-btn${cfg.lang === "zh" ? " active" : ""}" data-setting="lang" data-value="zh">${esc(st.langZh)}</button>
+              <button class="seg-btn${cfg.lang === "en" ? " active" : ""}" data-setting="lang" data-value="en">${esc(st.langEn)}</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.defaultPeriodLabel)}</div>
+              <div class="settings-row-desc">${esc(st.defaultPeriodDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.defaultPeriodLabel)}">
+              ${["today", "7d", "30d", "all"]
+                .map((p) => `<button class="seg-btn${cfg.default_period === p ? " active" : ""}" data-setting="default_period" data-value="${p}">${esc(tr.periods[p])}</button>`)
+                .join("")}
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.rowsPerPageLabel)}</div>
+              <div class="settings-row-desc">${esc(st.rowsPerPageDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.rowsPerPageLabel)}">
+              ${[30, 50, 100]
+                .map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-setting="rows_per_page" data-value="${n}">${esc(st.rowsUnit(n))}</button>`)
+                .join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <div class="settings-card-head">${esc(st.secCharts)}</div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.defaultXScaleLabel)}</div>
+              <div class="settings-row-desc">${esc(st.defaultXScaleDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.defaultXScaleLabel)}">
+              <button class="seg-btn${cfg.default_x_scale === "active" ? " active" : ""}" data-setting="default_x_scale" data-value="active">${esc(tr.scaleActive)}</button>
+              <button class="seg-btn${cfg.default_x_scale === "linear" ? " active" : ""}" data-setting="default_x_scale" data-value="linear">${esc(tr.scaleLinear)}</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.defaultAdditiveLabel)}</div>
+              <div class="settings-row-desc">${esc(st.defaultAdditiveDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.defaultAdditiveLabel)}">
+              <button class="seg-btn${cfg.default_additive_mode === "cumulative" ? " active" : ""}" data-setting="default_additive_mode" data-value="cumulative">${esc(st.additiveCum)}</button>
+              <button class="seg-btn${cfg.default_additive_mode === "per_call" ? " active" : ""}" data-setting="default_additive_mode" data-value="per_call">${esc(st.additivePerCall)}</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.semanticColorsLabel)}</div>
+              <div class="settings-row-desc">${esc(st.semanticColorsDesc)}</div>
+            </div>
+            <button
+              class="toggle-switch${cfg.semantic_colors ? " on" : ""}"
+              type="button"
+              role="switch"
+              aria-checked="${cfg.semantic_colors ? "true" : "false"}"
+              aria-label="${esc(st.semanticColorsLabel)}"
+              data-setting-toggle="semantic_colors"
+            >
+              <span class="toggle-knob"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <div class="settings-card-head">${esc(st.secAbout)}</div>
+          <div class="settings-about-grid">
+            <div class="about-item">
+              <div class="about-item-title">${esc(st.aboutReadTitle)}</div>
+              <div class="about-item-desc">${esc(st.aboutReadDesc)}</div>
+            </div>
+            <div class="about-item">
+              <div class="about-item-title">${esc(st.aboutSpeedTitle)}</div>
+              <div class="about-item-desc">${esc(st.aboutSpeedDesc)}</div>
+            </div>
+            <div class="about-item">
+              <div class="about-item-title">${esc(st.aboutCostTitle)}</div>
+              <div class="about-item-desc">${esc(st.aboutCostDesc)}</div>
+            </div>
+            <div class="about-item">
+              <div class="about-item-title">${esc(st.aboutConfigTitle)}</div>
+              <div class="about-item-desc mono">${esc(st.aboutConfigDesc)}</div>
+            </div>
+          </div>
+        </div>
+      </section>`;
+  }
+
   function renderCustomRangeBar(data) {
-    if (!state.rangeOpen) return "";
+    if (!state.rangeOpen || state.activeTab === "settings") return "";
     const tr = t();
     const bounds = data.data_bounds || {};
     const todayIso = (data.heatmap && data.heatmap.end_day) || new Date().toISOString().slice(0, 10);
@@ -2224,9 +2738,19 @@ export function createUsageDashboard(mount, adapter) {
     const searchSelEnd = activeSearchFocused ? document.activeElement.selectionEnd : null;
     const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
 
-    const pageBodyHtml = state.activeTab === "requests"
-      ? renderRequestsSection(data)
-      : `${renderOverviewBento(data)}${renderAnalyticsCard(data)}`;
+    const pageBodyHtml = state.activeTab === "settings"
+      ? renderSettingsSection()
+      : state.activeTab === "requests"
+        ? renderRequestsSection(data)
+        : `${renderOverviewBento(data)}${renderAnalyticsCard(data)}`;
+
+    const topControlsHtml = state.activeTab === "settings"
+      ? `${themeBtn}`
+      : `<div class="seg" role="tablist">${periodTabs}</div>
+         ${themeBtn}
+         <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
+           ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
+         </button>`;
 
     mount.innerHTML = `
       <div class="shell">
@@ -2239,6 +2763,9 @@ export function createUsageDashboard(mount, adapter) {
               <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" data-tab="requests" role="tab" aria-selected="${state.activeTab === "requests"}">
                 ${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count">${esc(String(reqTotalCount))}</span>
               </button>
+              <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" data-tab="settings" role="tab" aria-selected="${state.activeTab === "settings"}">
+                ${ICONS.settings}<span>${esc(tr.tabSettings)}</span>
+              </button>
             </nav>
             <div class="brand-inline">
               <span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>
@@ -2246,11 +2773,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
           </div>
           <div class="topbar-controls">
-            <div class="seg" role="tablist">${periodTabs}</div>
-            ${themeBtn}
-            <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
-              ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
-            </button>
+            ${topControlsHtml}
           </div>
         </header>
         ${errorHtml}
@@ -2290,11 +2813,11 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function clearDayFilter() {
-    const restorePeriod = state.prevPeriod || "7d";
+    const restorePeriod = state.prevPeriod || state.settings.default_period || "7d";
     const wasSingleCustom = state.period === "custom" && state.customStart && state.customStart === state.customEnd;
     state.selectedDay = null;
     state.rangeOpen = false;
-    state.visibleLimit = 50;
+    state.visibleLimit = state.settings.rows_per_page;
     state.fetchLimit = defaultFetchLimit;
     if (wasSingleCustom) {
       state.period = restorePeriod;
@@ -2325,7 +2848,7 @@ export function createUsageDashboard(mount, adapter) {
     state.customEnd = day;
     state.selectedDay = day;
     state.rangeOpen = false;
-    state.visibleLimit = 50;
+    state.visibleLimit = state.settings.rows_per_page;
     state.fetchLimit = defaultFetchLimit;
     refresh();
   }
@@ -2340,7 +2863,7 @@ export function createUsageDashboard(mount, adapter) {
     state.customStart = startVal || endVal;
     state.customEnd = endVal || (state.data && state.data.heatmap && state.data.heatmap.end_day) || new Date().toISOString().slice(0, 10);
     state.selectedDay = null;
-    state.visibleLimit = 50;
+    state.visibleLimit = state.settings.rows_per_page;
     state.fetchLimit = defaultFetchLimit;
     state.expandedKey = null;
     refresh();
@@ -2393,7 +2916,7 @@ export function createUsageDashboard(mount, adapter) {
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-series");
         state.selectedSeries = state.selectedSeries === key ? null : key;
-        state.visibleLimit = 50;
+        state.visibleLimit = state.settings.rows_per_page;
         updateAnalyticsOnly();
       });
     });
@@ -2506,7 +3029,7 @@ export function createUsageDashboard(mount, adapter) {
           state.period = p;
           state.rangeOpen = false;
           state.selectedDay = null;
-          state.visibleLimit = 50;
+          state.visibleLimit = state.settings.rows_per_page;
           state.fetchLimit = defaultFetchLimit;
           state.expandedKey = null;
           if (changed) refresh();
@@ -2563,7 +3086,7 @@ export function createUsageDashboard(mount, adapter) {
         const m = btn.getAttribute("data-req-model") || null;
         if (m === state.selectedSeries && !needsServerRefetch(state.data)) return;
         state.selectedSeries = m;
-        state.visibleLimit = 50;
+        state.visibleLimit = state.settings.rows_per_page;
         state.fetchLimit = defaultFetchLimit;
         if (needsServerRefetch(state.data)) {
           state.loading = true;
@@ -2580,7 +3103,7 @@ export function createUsageDashboard(mount, adapter) {
         const which = btn.getAttribute("data-clear");
         if (which === "series") {
           state.selectedSeries = null;
-          state.visibleLimit = 50;
+          state.visibleLimit = state.settings.rows_per_page;
           state.fetchLimit = defaultFetchLimit;
           if (needsServerRefetch(state.data)) {
             state.loading = true;
@@ -2609,7 +3132,7 @@ export function createUsageDashboard(mount, adapter) {
     if (searchEl) {
       searchEl.addEventListener("input", () => {
         state.search = searchEl.value;
-        state.visibleLimit = 50;
+        state.visibleLimit = state.settings.rows_per_page;
         state.fetchLimit = defaultFetchLimit;
         clearTimeout(searchTimer);
         searchTimer = null;
@@ -2626,7 +3149,7 @@ export function createUsageDashboard(mount, adapter) {
     const moreBtn = mount.querySelector("[data-action='more']");
     if (moreBtn) {
       moreBtn.addEventListener("click", () => {
-        state.visibleLimit += 60;
+        state.visibleLimit += state.settings.rows_per_page;
         const allReqs = (state.data && state.data.requests) || [];
         const serverTotal = state.data
           ? (isServerFilterSynced(state.data)
@@ -2639,6 +3162,32 @@ export function createUsageDashboard(mount, adapter) {
         } else {
           render();
         }
+      });
+    }
+
+    mount.querySelectorAll("[data-setting]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-setting");
+        const rawVal = btn.getAttribute("data-value");
+        if (!key) return;
+        const val = key === "rows_per_page" ? Number(rawVal) : rawVal;
+        if (state.settings[key] === val) return;
+        void updateSettings({ [key]: val });
+      });
+    });
+
+    mount.querySelectorAll("[data-setting-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-setting-toggle");
+        if (!key) return;
+        void updateSettings({ [key]: !state.settings[key] });
+      });
+    });
+
+    const resetSettingsBtn = mount.querySelector("[data-action='reset-settings']");
+    if (resetSettingsBtn) {
+      resetSettingsBtn.addEventListener("click", () => {
+        void updateSettings({}, { reset: true });
       });
     }
 
