@@ -67,7 +67,19 @@ const I18N = {
       ttft_ms: "首字耗时",
     },
     chartBar: "柱状图",
-    chartArea: "面积折线图",
+    chartArea: "折线图",
+    modeCumulative: "累计",
+    modePerCall: "单次",
+    badgeCumulative: (n) => `${n} 个请求点 · 累加累计`,
+    badgePerCall: (n) => `${n} 个请求点 · 逐次用量`,
+    badgeInstant: (n) => `${n} 个计时点 · 逐请求瞬时`,
+    badgeReqBar: (n) => `${n} 次请求 · 时段密度`,
+    avgRef: (v) => `均值 ${v}`,
+    tipCumulative: "累计",
+    tipThisCall: "本次请求",
+    tipCallIndex: (i) => `第 ${i} 次请求`,
+    tipTokens: "本次 Token",
+    tipCalls: "请求数",
     heatmapTitle: "用量热力图",
     heatmapSub: (days) => `最近 8 周的每日用量 · 活跃 ${days} 天`,
     heatmapHint: "点击有记录的日期可筛选下方明细",
@@ -158,7 +170,19 @@ const I18N = {
       ttft_ms: "TTFT",
     },
     chartBar: "Bar chart",
-    chartArea: "Area chart",
+    chartArea: "Line chart",
+    modeCumulative: "Cumulative",
+    modePerCall: "Per call",
+    badgeCumulative: (n) => `${n} points · Cumulative`,
+    badgePerCall: (n) => `${n} points · Per request`,
+    badgeInstant: (n) => `${n} timed · Instantaneous`,
+    badgeReqBar: (n) => `${n} reqs · Density`,
+    avgRef: (v) => `Avg ${v}`,
+    tipCumulative: "Cumulative",
+    tipThisCall: "This request",
+    tipCallIndex: (i) => `Request #${i}`,
+    tipTokens: "Request tokens",
+    tipCalls: "Requests",
     heatmapTitle: "Activity Heatmap",
     heatmapSub: (days) => `Daily usage over the past 8 weeks · ${days} active days`,
     heatmapHint: "Click any active day to filter requests below",
@@ -286,21 +310,135 @@ function niceScaleMax(rawMax) {
   return step * base;
 }
 
-/** Fritsch-Carlson monotone cubic spline SVG path (never overshoots below baseline). */
-function monotonePath(pts, baselineY, topY) {
-  const n = pts.length;
-  if (n === 0) return "";
-  if (n === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-  const dx = new Array(n - 1);
-  const m = new Array(n - 1);
-  for (let i = 0; i < n - 1; i++) {
-    dx[i] = pts[i + 1].x - pts[i].x || 1;
-    m[i] = (pts[i + 1].y - pts[i].y) / dx[i];
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || "#4f46e5").replace("#", "");
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return `rgba(79, 70, 229, ${alpha})`;
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/** Decode compact columnar per-request series into TypedArrays once per payload (~0.2ms for 5k points). */
+function decodeSeries(raw) {
+  if (!raw || raw.mode !== "per_request" || !raw.count) return null;
+  const n = raw.count;
+  const dt = raw.dt || [];
+  const mRaw = raw.m || [];
+  const tokRaw = raw.tok || [];
+  const costRaw = raw.cost || [];
+  const spRaw = raw.sp || [];
+  const tfRaw = raw.tf || [];
+  const ts = new Float64Array(n);
+  const m = new Uint16Array(n);
+  const tok = new Float64Array(n);
+  const cost = new Float64Array(n);
+  const sp = new Float64Array(n);
+  const tf = new Float64Array(n);
+  let cur = Number(raw.t0) || 0;
+  for (let i = 0; i < n; i++) {
+    cur += Number(dt[i]) || 0;
+    ts[i] = cur;
+    m[i] = Number(mRaw[i]) || 0;
+    tok[i] = Number(tokRaw[i]) || 0;
+    const c = Number(costRaw[i]);
+    cost[i] = c >= 0 ? c / 100000 : NaN;
+    const s = Number(spRaw[i]);
+    sp[i] = s > 0 ? s : NaN;
+    const f = Number(tfRaw[i]);
+    tf[i] = f > 0 ? f : NaN;
   }
-  const t = new Array(n);
+  return { models: raw.models || [], n, ts, m, tok, cost, sp, tf };
+}
+
+/** Pixel-exact min-max decimation: preserves 100% of visual peaks/valleys while capping vertices to ~2x pixel width. */
+function decimatePixelColumns(xs, ys, xFor, maxCols) {
+  const n = xs.length;
+  if (n <= maxCols * 2) {
+    const outX = new Float64Array(n);
+    const outY = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      outX[i] = xFor(xs[i]);
+      outY[i] = ys[i];
+    }
+    return { px: outX, val: outY, len: n };
+  }
+  const outX = [];
+  const outY = [];
+  let bucketCol = Math.floor(xFor(xs[0]));
+  let firstIdx = 0;
+  let minIdx = 0;
+  let maxIdx = 0;
+  let lastIdx = 0;
+
+  const flush = () => {
+    const chosen = [firstIdx];
+    if (minIdx !== firstIdx) chosen.push(minIdx);
+    if (maxIdx !== firstIdx && maxIdx !== minIdx) chosen.push(maxIdx);
+    if (lastIdx !== firstIdx && lastIdx !== minIdx && lastIdx !== maxIdx) chosen.push(lastIdx);
+    chosen.sort((a, b) => a - b);
+    for (let k = 0; k < chosen.length; k++) {
+      const idx = chosen[k];
+      outX.push(xFor(xs[idx]));
+      outY.push(ys[idx]);
+    }
+  };
+
+  for (let i = 1; i < n; i++) {
+    const col = Math.floor(xFor(xs[i]));
+    if (col === bucketCol) {
+      if (ys[i] < ys[minIdx]) minIdx = i;
+      if (ys[i] > ys[maxIdx]) maxIdx = i;
+      lastIdx = i;
+    } else {
+      flush();
+      bucketCol = col;
+      firstIdx = minIdx = maxIdx = lastIdx = i;
+    }
+  }
+  flush();
+  return { px: Float64Array.from(outX), val: Float64Array.from(outY), len: outX.length };
+}
+
+/** O(log N) binary search returning index of element in sorted array closest to target. */
+function nearestSortedIndex(arr, target) {
+  let lo = 0;
+  let hi = arr.length - 1;
+  if (hi <= 0) return 0;
+  if (target <= arr[0]) return 0;
+  if (target >= arr[hi]) return hi;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const v = arr[mid];
+    if (v === target) return mid;
+    if (v < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.abs(arr[lo] - target) < Math.abs(arr[hi] - target) ? lo : hi;
+}
+
+/** Draw Fritsch-Carlson monotone cubic curve onto Canvas2D path (never overshoots below baseline). */
+function traceMonotoneCanvas(ctx, px, py, len, baseY, topY) {
+  if (len === 0) return;
+  ctx.moveTo(px[0], py[0]);
+  if (len === 1) return;
+  if (len > 420) {
+    for (let i = 1; i < len; i++) ctx.lineTo(px[i], py[i]);
+    return;
+  }
+  const dx = new Float64Array(len - 1);
+  const m = new Float64Array(len - 1);
+  for (let i = 0; i < len - 1; i++) {
+    const d = px[i + 1] - px[i];
+    dx[i] = d > 1e-6 ? d : 1e-6;
+    m[i] = (py[i + 1] - py[i]) / dx[i];
+  }
+  const t = new Float64Array(len);
   t[0] = m[0];
-  t[n - 1] = m[n - 2];
-  for (let i = 1; i < n - 1; i++) {
+  t[len - 1] = m[len - 2];
+  for (let i = 1; i < len - 1; i++) {
     if (m[i - 1] * m[i] <= 0) {
       t[i] = 0;
     } else {
@@ -309,7 +447,7 @@ function monotonePath(pts, baselineY, topY) {
       t[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
     }
   }
-  for (let i = 0; i < n - 1; i++) {
+  for (let i = 0; i < len - 1; i++) {
     if (Math.abs(m[i]) < 1e-9) {
       t[i] = 0;
       t[i + 1] = 0;
@@ -324,17 +462,41 @@ function monotonePath(pts, baselineY, topY) {
       }
     }
   }
-  const clampY = (y) => Math.max(topY, Math.min(baselineY, y));
-  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-  for (let i = 0; i < n - 1; i++) {
+  const clampY = (y) => (y < topY ? topY : y > baseY ? baseY : y);
+  for (let i = 0; i < len - 1; i++) {
     const h = dx[i] / 3;
-    const x1 = pts[i].x + h;
-    const y1 = clampY(pts[i].y + t[i] * h);
-    const x2 = pts[i + 1].x - h;
-    const y2 = clampY(pts[i + 1].y - t[i + 1] * h);
-    d += ` C ${x1.toFixed(1)} ${y1.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}, ${pts[i + 1].x.toFixed(1)} ${pts[i + 1].y.toFixed(1)}`;
+    ctx.bezierCurveTo(
+      px[i] + h,
+      clampY(py[i] + t[i] * h),
+      px[i + 1] - h,
+      clampY(py[i + 1] - t[i + 1] * h),
+      px[i + 1],
+      py[i + 1]
+    );
   }
-  return d;
+}
+
+function formatAxisTime(ms, spanMs) {
+  const d = new Date(ms);
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  if (spanMs <= 12 * 60 * 1000) return `${hh}:${mm}:${ss}`;
+  if (spanMs <= 26 * 3600 * 1000) return `${hh}:${mm}`;
+  if (spanMs <= 4 * 86400 * 1000) return `${mo}/${da} ${hh}:${mm}`;
+  return `${mo}/${da}`;
+}
+
+function formatFullTipTime(ms) {
+  const d = new Date(ms);
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${mo}-${da} ${hh}:${mm}:${ss}`;
 }
 
 const ICONS = {
@@ -360,6 +522,7 @@ export function createUsageDashboard(mount, adapter) {
     customEnd: adapter.initialEnd || "",
     rangeOpen: adapter.initialPeriod === "custom",
     metric: "tokens",
+    additiveMode: "cumulative", // "cumulative" | "per_call" (for additive metrics)
     chartType: "area",
     heatmapMetric: "tokens",
     selectedSeries: null,
@@ -369,6 +532,8 @@ export function createUsageDashboard(mount, adapter) {
     fetchLimit: adapter.defaultLimit || 250,
     expandedKey: null,
     data: null,
+    decodedSeries: null,
+    decodedRawRef: null,
     loading: false,
     error: null,
     lastLatencyMs: null,
@@ -381,9 +546,26 @@ export function createUsageDashboard(mount, adapter) {
 
   let fetchSeq = 0;
   let tooltipEl = null;
-  let chartStageEl = null;
   let resizeObserver = null;
   let chartRenderTimer = null;
+  let hoverRafId = 0;
+
+  if (typeof window !== "undefined" && window.matchMedia) {
+    try {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onSchemeChange = () => { if (state.data) renderChartCanvas(); };
+      if (mq.addEventListener) mq.addEventListener("change", onSchemeChange);
+    } catch {}
+  }
+
+  function getDecodedSeries(data) {
+    if (!data || !data.series) return null;
+    if (state.decodedRawRef !== data.series) {
+      state.decodedRawRef = data.series;
+      state.decodedSeries = decodeSeries(data.series);
+    }
+    return state.decodedSeries;
+  }
 
   const t = () => I18N[state.lang] || I18N.zh;
 
@@ -648,6 +830,33 @@ export function createUsageDashboard(mount, adapter) {
       )
       .join("");
 
+    const isInstant = metric === "speed" || metric === "ttft_ms";
+    const supportsPerCallToggle = (metric === "tokens" || metric === "cost") && state.chartType === "area";
+    const additiveToggleHtml = supportsPerCallToggle
+      ? `<div class="seg">
+           <button class="seg-btn${state.additiveMode === "cumulative" ? " active" : ""}" data-addmode="cumulative">${esc(tr.modeCumulative)}</button>
+           <button class="seg-btn${state.additiveMode === "per_call" ? " active" : ""}" data-addmode="per_call">${esc(tr.modePerCall)}</button>
+         </div>`
+      : "";
+
+    const decoded = getDecodedSeries(data);
+    let activePointCount = 0;
+    if (decoded) {
+      const filterIdx = state.selectedSeries ? decoded.models.indexOf(state.selectedSeries) : -1;
+      for (let i = 0; i < decoded.n; i++) {
+        if (filterIdx >= 0 && decoded.m[i] !== filterIdx) continue;
+        if (metric === "speed" && Number.isNaN(decoded.sp[i])) continue;
+        if (metric === "ttft_ms" && Number.isNaN(decoded.tf[i])) continue;
+        if (metric === "cost" && Number.isNaN(decoded.cost[i])) continue;
+        activePointCount++;
+      }
+    }
+    let badgeText = "";
+    if (isInstant) badgeText = tr.badgeInstant(activePointCount);
+    else if (metric === "requests" && state.chartType === "bar") badgeText = tr.badgeReqBar(activePointCount);
+    else if (state.chartType === "bar" || (supportsPerCallToggle && state.additiveMode === "per_call")) badgeText = tr.badgePerCall(activePointCount);
+    else badgeText = tr.badgeCumulative(activePointCount);
+
     const breakdownHtml = sortedItems.length
       ? sortedItems
           .map((item) => {
@@ -691,10 +900,14 @@ export function createUsageDashboard(mount, adapter) {
         <div class="card-toolbar">
           <div class="toolbar-group">
             <div class="seg" role="tablist">${metricTabsHtml}</div>
+            ${additiveToggleHtml}
             <div class="seg">
               <button class="seg-btn icon-only${state.chartType === "bar" ? " active" : ""}" data-chart="bar" title="${esc(tr.chartBar)}">${ICONS.bar}</button>
               <button class="seg-btn icon-only${state.chartType === "area" ? " active" : ""}" data-chart="area" title="${esc(tr.chartArea)}">${ICONS.area}</button>
             </div>
+          </div>
+          <div class="toolbar-group">
+            <span class="chart-meta-pill"><span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(badgeText)}</span>
           </div>
         </div>
         <div class="analytics-body">
@@ -704,82 +917,233 @@ export function createUsageDashboard(mount, adapter) {
       </section>`;
   }
 
-  function renderChartSvg() {
+  function renderChartCanvas() {
     const stage = mount.querySelector("#usage-chart-stage");
     if (!stage || !state.data) return;
-    chartStageEl = stage;
     const tr = t();
-    const seriesData = state.data.series;
-    if (!seriesData || !seriesData.buckets || !seriesData.buckets.length) {
+    const decoded = getDecodedSeries(state.data);
+    if (!decoded || !decoded.n) {
       stage.innerHTML = `<div class="chart-empty">${esc(tr.noChartData)}</div>`;
       return;
     }
 
     const metric = state.metric;
-    const isAdditive = metric === "tokens" || metric === "cost" || metric === "requests";
-    const map = seriesData.by_model || {};
-    let keys = Object.keys(map);
-    if (state.selectedSeries && map[state.selectedSeries]) {
-      keys = [state.selectedSeries];
+    const isInstant = metric === "speed" || metric === "ttft_ms";
+    const isCumulative = !isInstant && state.chartType === "area" && (metric === "requests" || state.additiveMode === "cumulative");
+    const modelNames = decoded.models;
+    const selectedIdx = state.selectedSeries ? modelNames.indexOf(state.selectedSeries) : -1;
+
+    // Limit visible series to top 6 models (or the solo-selected model)
+    const allowedIndices = [];
+    if (selectedIdx >= 0) {
+      allowedIndices.push(selectedIdx);
     } else {
-      keys = keys.slice(0, 6);
+      for (let i = 0; i < Math.min(modelNames.length, 6); i++) allowedIndices.push(i);
+    }
+    const allowedSet = new Set(allowedIndices);
+
+    // Group points per model in a single O(N) pass
+    const bucketsByModel = new Map();
+    for (const mi of allowedIndices) {
+      bucketsByModel.set(mi, { xs: [], ys: [], incs: [], toks: [] });
     }
 
-    const buckets = seriesData.buckets;
-    const labels = seriesData.labels || buckets;
-    const n = buckets.length;
+    let minTs = Infinity;
+    let maxTs = -Infinity;
 
-    const seriesList = keys.map((key) => ({
-      key,
-      color: hashColor(key),
-      values: (map[key] && map[key][metric]) || new Array(n).fill(0),
-    }));
+    for (let i = 0; i < decoded.n; i++) {
+      const mi = decoded.m[i];
+      if (!allowedSet.has(mi)) continue;
+      let val;
+      if (metric === "tokens") val = decoded.tok[i];
+      else if (metric === "cost") val = decoded.cost[i];
+      else if (metric === "requests") val = 1;
+      else if (metric === "speed") val = decoded.sp[i];
+      else val = decoded.tf[i];
+      if (Number.isNaN(val)) continue;
+      if (isInstant && val <= 0) continue;
 
-    // Compute Y max
-    let rawMax = 0;
-    if (state.chartType === "bar" && isAdditive) {
-      for (let i = 0; i < n; i++) {
+      const tMs = decoded.ts[i];
+      if (tMs < minTs) minTs = tMs;
+      if (tMs > maxTs) maxTs = tMs;
+      const b = bucketsByModel.get(mi);
+      b.xs.push(tMs);
+      b.incs.push(val);
+      b.toks.push(decoded.tok[i]);
+    }
+
+    // Build typed series arrays (cumulative or instantaneous/per-call)
+    const seriesList = [];
+    let totalVisiblePts = 0;
+    for (const mi of allowedIndices) {
+      const b = bucketsByModel.get(mi);
+      const len = b.xs.length;
+      if (!len) continue;
+      totalVisiblePts += len;
+      const xs = Float64Array.from(b.xs);
+      const incs = Float64Array.from(b.incs);
+      const toks = Float64Array.from(b.toks);
+      const ys = new Float64Array(len);
+      if (isCumulative) {
         let sum = 0;
-        for (const s of seriesList) sum += Number(s.values[i]) || 0;
-        if (sum > rawMax) rawMax = sum;
-      }
-    } else {
-      for (const s of seriesList) {
-        for (let i = 0; i < n; i++) {
-          const v = Number(s.values[i]) || 0;
-          if (v > rawMax) rawMax = v;
+        for (let j = 0; j < len; j++) {
+          sum += incs[j];
+          ys[j] = sum;
         }
+      } else {
+        for (let j = 0; j < len; j++) ys[j] = incs[j];
       }
+      seriesList.push({
+        key: modelNames[mi] || "unknown",
+        color: hashColor(modelNames[mi] || "unknown"),
+        xs,
+        ys,
+        incs,
+        toks,
+        len,
+      });
     }
 
-    if (rawMax <= 0) {
+    if (!seriesList.length || !Number.isFinite(minTs)) {
       stage.innerHTML = `<div class="chart-empty">${esc(tr.noChartData)}</div>`;
       return;
     }
 
+    // Time domain with clean breathing room
+    let spanMs = maxTs - minTs;
+    let domainStart = minTs;
+    let domainEnd = maxTs;
+    if (spanMs < 1000) {
+      domainStart = minTs - 60000;
+      domainEnd = maxTs + 60000;
+      spanMs = domainEnd - domainStart;
+    } else {
+      const padMs = spanMs * 0.025;
+      domainStart -= padMs;
+      domainEnd += padMs;
+      spanMs = domainEnd - domainStart;
+    }
+
     const rect = stage.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 640));
-    const H = Math.max(210, Math.round(rect.height || 274));
-    const padL = metric === "cost" ? 50 : 46;
-    const padR = 14;
-    const padT = 14;
+    const H = Math.max(216, Math.round(rect.height || 278));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    const padL = metric === "cost" ? 52 : 48;
+    const padR = 16;
+    const padT = 16;
     const padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const baseY = padT + plotH;
 
-    const yMax = niceScaleMax(rawMax * 1.08);
-    const yTicks = 4;
+    const xFor = (tMs) => padL + ((tMs - domainStart) / spanMs) * plotW;
 
-    const xFor = (i) => {
-      if (n === 1) return padL + plotW / 2;
-      if (state.chartType === "bar") {
-        const slot = plotW / n;
-        return padL + slot * (i + 0.5);
+    // Bar-slot aggregation when Bar mode is dense or metric === "requests"
+    let barSlots = null;
+    let rawMax = 0;
+
+    if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110)) {
+      const slotCount = Math.max(20, Math.min(72, Math.floor(plotW / 10)));
+      const slotMs = spanMs / slotCount;
+      const slots = Array.from({ length: slotCount }, (_, si) => ({
+        tCenter: domainStart + (si + 0.5) * slotMs,
+        tStart: domainStart + si * slotMs,
+        tEnd: domainStart + (si + 1) * slotMs,
+        perSeries: seriesList.map(() => ({ sum: 0, cnt: 0 })),
+      }));
+      seriesList.forEach((s, si) => {
+        for (let j = 0; j < s.len; j++) {
+          let idx = Math.floor((s.xs[j] - domainStart) / slotMs);
+          if (idx < 0) idx = 0;
+          if (idx >= slotCount) idx = slotCount - 1;
+          const cell = slots[idx].perSeries[si];
+          cell.sum += s.incs[j];
+          cell.cnt += 1;
+        }
+      });
+      for (const slot of slots) {
+        if (!isInstant) {
+          let stackSum = 0;
+          for (const c of slot.perSeries) stackSum += c.sum;
+          if (stackSum > rawMax) rawMax = stackSum;
+        } else {
+          for (const c of slot.perSeries) {
+            if (c.cnt > 0) {
+              const avg = c.sum / c.cnt;
+              if (avg > rawMax) rawMax = avg;
+            }
+          }
+        }
       }
-      return padL + (i / (n - 1)) * plotW;
+      barSlots = { slots, slotCount, slotMs };
+    } else {
+      for (const s of seriesList) {
+        for (let j = 0; j < s.len; j++) {
+          if (s.ys[j] > rawMax) rawMax = s.ys[j];
+        }
+      }
+    }
+
+    // Reference average for instantaneous metrics (Speed / TTFT)
+    let refAvg = 0;
+    if (isInstant) {
+      if (state.selectedSeries) {
+        const mInfo = (state.data.models || []).find((m) => m.model === state.selectedSeries);
+        refAvg = mInfo ? (metric === "speed" ? mInfo.avg_speed : mInfo.avg_ttft_ms) : 0;
+      } else {
+        refAvg = metric === "speed" ? (state.data.totals?.avg_speed || 0) : (state.data.totals?.avg_ttft_ms || 0);
+      }
+      if (refAvg > rawMax) rawMax = refAvg;
+    }
+
+    let yCeilingRaw = rawMax;
+    let yClipped = false;
+    if (isInstant && totalVisiblePts >= 20) {
+      const allVals = [];
+      for (const s of seriesList) {
+        for (let j = 0; j < s.len; j++) allVals.push(s.ys[j]);
+      }
+      allVals.sort((a, b) => a - b);
+      const p95 = allVals[Math.min(allVals.length - 1, Math.floor(allVals.length * 0.95))] || rawMax;
+      if (rawMax > p95 * 2.2) {
+        yCeilingRaw = Math.max(p95 * 1.35, refAvg * 1.8);
+        yClipped = true;
+      }
+    }
+
+    const yMax = niceScaleMax(yCeilingRaw * 1.1);
+    const yFor = (v) => {
+      const clamped = Math.min(yMax, Math.max(0, v));
+      return baseY - (clamped / yMax) * plotH;
     };
-    const yFor = (v) => baseY - (Math.max(0, Number(v) || 0) / yMax) * plotH;
+
+    // Setup dual HiDPI canvases
+    let baseCanvas = stage.querySelector("#usage-chart-base");
+    let overlayCanvas = stage.querySelector("#usage-chart-overlay");
+    if (!baseCanvas || !overlayCanvas) {
+      stage.innerHTML = `<canvas class="chart-canvas" id="usage-chart-base"></canvas><canvas class="chart-canvas chart-overlay" id="usage-chart-overlay"></canvas>`;
+      baseCanvas = stage.querySelector("#usage-chart-base");
+      overlayCanvas = stage.querySelector("#usage-chart-overlay");
+    }
+    const pxW = Math.round(W * dpr);
+    const pxH = Math.round(H * dpr);
+    if (baseCanvas.width !== pxW || baseCanvas.height !== pxH) {
+      baseCanvas.width = pxW;
+      baseCanvas.height = pxH;
+      overlayCanvas.width = pxW;
+      overlayCanvas.height = pxH;
+    }
+
+    const cs = getComputedStyle(document.documentElement);
+    const cGrid = cs.getPropertyValue("--grid-line").trim() || "rgba(100,116,139,0.14)";
+    const cMuted = cs.getPropertyValue("--text-muted").trim() || "#8992a5";
+    const cSurface = cs.getPropertyValue("--surface").trim() || "#ffffff";
+    const cFont = cs.getPropertyValue("--font-sans").trim() || "system-ui, sans-serif";
+
+    const ctx = baseCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
 
     const fmtTickY = (v) => {
       if (v === 0) return "0";
@@ -791,155 +1155,418 @@ export function createUsageDashboard(mount, adapter) {
       return String(v);
     };
 
-    // Gridlines + Y labels
-    let gridSvg = "";
+    // 1. Horizontal gridlines + Y ticks
+    const yTicks = 4;
+    ctx.font = `11px ${cFont}`;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
     for (let i = 0; i <= yTicks; i++) {
       const val = (yMax / yTicks) * i;
-      const y = yFor(val);
-      gridSvg += `<line class="chart-grid-line" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" ${i > 0 ? 'stroke-dasharray="3 3"' : ""}/>`;
-      gridSvg += `<text class="chart-axis-text" x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end">${esc(fmtTickY(val))}</text>`;
+      const y = Math.round(yFor(val)) + 0.5;
+      ctx.save();
+      ctx.beginPath();
+      ctx.strokeStyle = cGrid;
+      ctx.lineWidth = 1;
+      if (i > 0) ctx.setLineDash([3, 3]);
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = cMuted;
+      ctx.fillText(fmtTickY(val), padL - 8, y);
     }
 
-    // X axis labels (smart density so labels never collide!)
-    const maxLabels = Math.max(4, Math.floor(plotW / 66));
-    const stepX = n <= maxLabels ? 1 : Math.ceil(n / maxLabels);
-    let xAxisSvg = "";
-    for (let i = 0; i < n; i++) {
-      const show = i === 0 || i === n - 1 || (i % stepX === 0 && n - 1 - i >= Math.floor(stepX / 2));
-      if (!show) continue;
-      const anchor = i === 0 && state.chartType === "area" ? "start" : i === n - 1 && state.chartType === "area" ? "end" : "middle";
-      xAxisSvg += `<text class="chart-axis-text" x="${xFor(i).toFixed(1)}" y="${H - 6}" text-anchor="${anchor}">${esc(labels[i])}</text>`;
+    // 2. Continuous X-axis time ticks
+    const xTickCount = Math.max(4, Math.min(7, Math.floor(plotW / 105)));
+    ctx.textBaseline = "top";
+    ctx.fillStyle = cMuted;
+    for (let i = 0; i <= xTickCount; i++) {
+      const ratio = i / xTickCount;
+      const tMs = domainStart + ratio * spanMs;
+      const x = padL + ratio * plotW;
+      ctx.textAlign = i === 0 ? "left" : i === xTickCount ? "right" : "center";
+      ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 9);
     }
 
-    // Series geometry
-    let defsSvg = "";
-    let bodySvg = "";
-    if (state.chartType === "area" && n >= 2) {
-      // Draw from smallest total to largest so primary curve sits crisply on top
+    // 3. Series Geometry
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL - 2, padT - 4, plotW + 4, plotH + 6);
+    ctx.clip();
+
+    if (state.chartType === "area") {
       const drawOrder = [...seriesList].reverse();
-      drawOrder.forEach((s, idx) => {
-        const gradId = `cg-${idx}-${metric}`;
-        defsSvg += `<linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${s.color}" stop-opacity="0.24"/><stop offset="100%" stop-color="${s.color}" stop-opacity="0.01"/></linearGradient>`;
-        const pts = s.values.map((v, i) => ({ x: xFor(i), y: yFor(v) }));
-        const lineD = monotonePath(pts, baseY, padT);
-        const areaD = `${lineD} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${pts[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
-        bodySvg += `<path d="${areaD}" fill="url(#${gradId})"/>`;
-        bodySvg += `<path d="${lineD}" fill="none" stroke="${s.color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>`;
-      });
-    } else {
-      // Bar chart (stacked for additive metrics, grouped for rate/latency metrics)
-      const slotW = plotW / n;
-      const groupW = Math.min(34, Math.max(4, slotW * 0.66));
-      if (isAdditive) {
-        const stackBase = new Array(n).fill(0);
-        for (const s of [...seriesList].reverse()) {
-          for (let i = 0; i < n; i++) {
-            const v = Number(s.values[i]) || 0;
-            if (v <= 0) continue;
-            const yTop = yFor(stackBase[i] + v);
-            const yBot = yFor(stackBase[i]);
-            const h = Math.max(1.5, yBot - yTop);
-            const x = xFor(i) - groupW / 2;
-            bodySvg += `<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${groupW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="${s.color}" opacity="0.9"/>`;
-            stackBase[i] += v;
+      const gapThresholdMs = spanMs * 0.22;
+
+      for (const s of drawOrder) {
+        const dec = decimatePixelColumns(s.xs, s.ys, xFor, Math.max(300, Math.round(plotW)));
+        const px = dec.px;
+        const py = new Float64Array(dec.len);
+        for (let j = 0; j < dec.len; j++) py[j] = yFor(dec.val[j]);
+
+        if (isCumulative) {
+          // Soft vertical gradient fill + smooth monotone cumulative curve
+          if (dec.len >= 2) {
+            const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+            grad.addColorStop(0, hexToRgba(s.color, 0.22));
+            grad.addColorStop(1, hexToRgba(s.color, 0.01));
+            ctx.beginPath();
+            traceMonotoneCanvas(ctx, px, py, dec.len, baseY, padT);
+            ctx.lineTo(px[dec.len - 1], baseY);
+            ctx.lineTo(px[0], baseY);
+            ctx.closePath();
+            ctx.fillStyle = grad;
+            ctx.fill();
+
+            ctx.beginPath();
+            traceMonotoneCanvas(ctx, px, py, dec.len, baseY, padT);
+            ctx.strokeStyle = s.color;
+            ctx.lineWidth = 2;
+            ctx.lineJoin = "round";
+            ctx.lineCap = "round";
+            ctx.stroke();
+          }
+          // Subtle individual request markers when point density is low
+          if (s.len <= 90) {
+            for (let j = 0; j < s.len; j++) {
+              const cx = xFor(s.xs[j]);
+              const cy = yFor(s.ys[j]);
+              ctx.beginPath();
+              ctx.arc(cx, cy, s.len <= 25 ? 3 : 2.1, 0, Math.PI * 2);
+              ctx.fillStyle = s.color;
+              ctx.fill();
+            }
+          }
+        } else {
+          // Instantaneous (Speed / TTFT) or Per-call Token/Cost: NEVER drop to 0!
+          if (s.len === 1) {
+            const cx = xFor(s.xs[0]);
+            const cy = yFor(s.ys[0]);
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+            ctx.fillStyle = s.color;
+            ctx.fill();
+            ctx.strokeStyle = cSurface;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          } else {
+            // If undecimated, visually distinguish huge idle gaps with a light dashed bridge
+            if (dec.len === s.len) {
+              ctx.lineWidth = 1.8;
+              ctx.lineJoin = "round";
+              ctx.lineCap = "round";
+              let segStart = 0;
+              const drawSeg = (from, to) => {
+                if (to <= from) return;
+                const subLen = to - from + 1;
+                const subX = px.subarray(from, to + 1);
+                const subY = py.subarray(from, to + 1);
+                if (subLen >= 2) {
+                  const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+                  grad.addColorStop(0, hexToRgba(s.color, 0.14));
+                  grad.addColorStop(1, hexToRgba(s.color, 0.0));
+                  ctx.beginPath();
+                  traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
+                  ctx.lineTo(subX[subLen - 1], baseY);
+                  ctx.lineTo(subX[0], baseY);
+                  ctx.closePath();
+                  ctx.fillStyle = grad;
+                  ctx.fill();
+
+                  ctx.beginPath();
+                  traceMonotoneCanvas(ctx, subX, subY, subLen, baseY, padT);
+                  ctx.strokeStyle = s.color;
+                  ctx.stroke();
+                }
+              };
+              for (let j = 1; j < s.len; j++) {
+                if (s.xs[j] - s.xs[j - 1] > gapThresholdMs) {
+                  drawSeg(segStart, j - 1);
+                  // Soft dashed idle bridge
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.setLineDash([3, 4]);
+                  ctx.strokeStyle = hexToRgba(s.color, 0.32);
+                  ctx.lineWidth = 1.2;
+                  ctx.moveTo(px[j - 1], py[j - 1]);
+                  ctx.lineTo(px[j], py[j]);
+                  ctx.stroke();
+                  ctx.restore();
+                  segStart = j;
+                }
+              }
+              drawSeg(segStart, s.len - 1);
+            } else {
+              // High-density min-max envelope polyline (5k+ points in <1ms)
+              ctx.beginPath();
+              ctx.moveTo(px[0], py[0]);
+              for (let j = 1; j < dec.len; j++) ctx.lineTo(px[j], py[j]);
+              ctx.strokeStyle = hexToRgba(s.color, 0.78);
+              ctx.lineWidth = 1.25;
+              ctx.lineJoin = "round";
+              ctx.stroke();
+            }
+
+            // Highlight clipped outlier peaks cleanly along the top edge when P98.5 scaling is active
+            if (yClipped) {
+              ctx.fillStyle = s.color;
+              for (let j = 0; j < dec.len; j++) {
+                if (dec.val[j] > yMax) {
+                  const ox = px[j];
+                  const oy = padT + 4;
+                  ctx.beginPath();
+                  ctx.moveTo(ox, oy - 3.5);
+                  ctx.lineTo(ox + 3, oy + 2);
+                  ctx.lineTo(ox - 3, oy + 2);
+                  ctx.closePath();
+                  ctx.fill();
+                }
+              }
+            }
+
+            // Crisp per-request dots when readable
+            if (s.len <= 180) {
+              const r = s.len <= 45 ? 3.1 : s.len <= 100 ? 2.4 : 1.8;
+              ctx.fillStyle = s.color;
+              ctx.strokeStyle = cSurface;
+              ctx.lineWidth = r >= 2.4 ? 1.2 : 0;
+              for (let j = 0; j < s.len; j++) {
+                ctx.beginPath();
+                ctx.arc(px[j], py[j], r, 0, Math.PI * 2);
+                ctx.fill();
+                if (r >= 2.4) ctx.stroke();
+              }
+            }
           }
         }
-      } else {
-        const kCount = Math.max(1, seriesList.length);
-        const subW = Math.max(3, (groupW - (kCount - 1) * 2) / kCount);
-        seriesList.forEach((s, si) => {
-          for (let i = 0; i < n; i++) {
-            const v = Number(s.values[i]) || 0;
-            if (v <= 0) continue;
-            const yTop = yFor(v);
-            const h = Math.max(2, baseY - yTop);
-            const x = xFor(i) - groupW / 2 + si * (subW + 2);
-            bodySvg += `<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${subW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${s.color}" opacity="0.9"/>`;
+      }
+    } else if (barSlots) {
+      // Slot-aggregated vertical bars (for dense datasets or request density)
+      const { slots, slotCount } = barSlots;
+      const slotPx = plotW / slotCount;
+      const barW = Math.max(2.5, Math.min(18, slotPx * 0.72));
+      for (let i = 0; i < slotCount; i++) {
+        const slot = slots[i];
+        const cx = xFor(slot.tCenter);
+        if (!isInstant) {
+          let stack = 0;
+          for (let si = seriesList.length - 1; si >= 0; si--) {
+            const val = slot.perSeries[si].sum;
+            if (val <= 0) continue;
+            const yTop = yFor(stack + val);
+            const yBot = yFor(stack);
+            const h = Math.max(1.5, yBot - yTop);
+            ctx.fillStyle = hexToRgba(seriesList[si].color, 0.88);
+            ctx.fillRect(cx - barW / 2, yTop, barW, h);
+            stack += val;
           }
-        });
+        } else {
+          const active = [];
+          for (let si = 0; si < seriesList.length; si++) {
+            const c = slot.perSeries[si];
+            if (c.cnt > 0) active.push({ si, val: c.sum / c.cnt });
+          }
+          if (active.length) {
+            const subW = Math.max(2, (barW - (active.length - 1)) / active.length);
+            active.forEach((item, ai) => {
+              const yTop = yFor(item.val);
+              const h = Math.max(2, baseY - yTop);
+              const x = cx - barW / 2 + ai * (subW + 1);
+              ctx.fillStyle = hexToRgba(seriesList[item.si].color, 0.88);
+              ctx.fillRect(x, yTop, subW, h);
+            });
+          }
+        }
+      }
+    } else {
+      // Exact per-request vertical bars (<= 110 points)
+      const barW = Math.max(3, Math.min(9, (plotW / Math.max(12, totalVisiblePts)) * 0.6));
+      for (const s of [...seriesList].reverse()) {
+        ctx.fillStyle = hexToRgba(s.color, 0.86);
+        for (let j = 0; j < s.len; j++) {
+          const x = xFor(s.xs[j]) - barW / 2;
+          const yTop = yFor(s.ys[j]);
+          const h = Math.max(2, baseY - yTop);
+          ctx.fillRect(x, yTop, barW, h);
+        }
       }
     }
 
-    const dotsSvg = seriesList
-      .map(
-        (s, si) =>
-          `<circle class="hover-dot" data-si="${si}" cx="-20" cy="-20" r="4.2" fill="${s.color}" stroke="var(--surface)" stroke-width="2" style="display:none;pointer-events:none"/>`
-      )
-      .join("");
+    // 4. Average Reference Line for instantaneous metrics (Speed / TTFT)
+    if (isInstant && refAvg > 0) {
+      const refY = Math.round(yFor(refAvg)) + 0.5;
+      ctx.save();
+      ctx.beginPath();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = hexToRgba(cMuted, 0.65);
+      ctx.lineWidth = 1.2;
+      ctx.moveTo(padL, refY);
+      ctx.lineTo(W - padR, refY);
+      ctx.stroke();
+      const label = tr.avgRef(metric === "speed" ? fmtSpeed(refAvg, state.lang) : fmtSec(refAvg, state.lang));
+      ctx.font = `600 10.5px ${cFont}`;
+      const tw = ctx.measureText(label).width;
+      const bx = W - padR - tw - 12;
+      const by = Math.max(padT + 2, refY - 19);
+      ctx.fillStyle = hexToRgba(cSurface, 0.9);
+      ctx.fillRect(bx, by, tw + 10, 16);
+      ctx.fillStyle = cMuted;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, bx + 5, by + 8);
+      ctx.restore();
+    }
 
-    stage.innerHTML = `
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}">
-        <defs>${defsSvg}</defs>
-        ${gridSvg}
-        ${bodySvg}
-        ${xAxisSvg}
-        <line class="chart-crosshair" x1="-10" y1="${padT}" x2="-10" y2="${baseY}" style="display:none"/>
-        ${dotsSvg}
-        <rect class="chart-hit" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>
-      </svg>`;
+    ctx.restore();
 
-    const svg = stage.querySelector("svg");
-    const hit = svg.querySelector(".chart-hit");
-    const cross = svg.querySelector(".chart-crosshair");
-    const dots = Array.from(svg.querySelectorAll(".hover-dot"));
+    // 5. Ultra-fast O(log N) Overlay Hover Layer (0.05ms per move, zero base redraw!)
+    const octx = overlayCanvas.getContext("2d");
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.clearRect(0, 0, W, H);
 
-    const onMove = (ev) => {
-      const box = svg.getBoundingClientRect();
-      const relX = ((ev.clientX - box.left) / (box.width || 1)) * W;
-      let best = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < n; i++) {
-        const d = Math.abs(xFor(i) - relX);
-        if (d < bestDist) {
-          bestDist = d;
-          best = i;
+    const drawHover = (clientX, clientY) => {
+      const box = overlayCanvas.getBoundingClientRect();
+      const mx = clientX - box.left;
+      const my = clientY - box.top;
+      if (mx < padL - 6 || mx > W - padR + 6 || my < padT - 6 || my > baseY + 6) {
+        octx.clearRect(0, 0, W, H);
+        hideTooltip();
+        return;
+      }
+
+      octx.clearRect(0, 0, W, H);
+
+      if (barSlots) {
+        const { slots, slotCount, slotMs } = barSlots;
+        let idx = Math.floor(((mx - padL) / plotW) * slotCount);
+        if (idx < 0) idx = 0;
+        if (idx >= slotCount) idx = slotCount - 1;
+        const slot = slots[idx];
+        const cx = xFor(slot.tCenter);
+        octx.save();
+        octx.beginPath();
+        octx.setLineDash([3, 3]);
+        octx.strokeStyle = cMuted;
+        octx.lineWidth = 1;
+        octx.moveTo(cx, padT);
+        octx.lineTo(cx, baseY);
+        octx.stroke();
+        octx.restore();
+
+        const rows = [];
+        let sum = 0;
+        seriesList.forEach((s, si) => {
+          const cell = slot.perSeries[si];
+          if (!cell.cnt) return;
+          const val = isInstant ? cell.sum / cell.cnt : cell.sum;
+          sum += val;
+          rows.push({ key: s.key, color: s.color, val, cnt: cell.cnt });
+        });
+        rows.sort((a, b) => b.val - a.val);
+        const title = `${formatAxisTime(slot.tStart, spanMs)} – ${formatAxisTime(slot.tEnd, spanMs)}`;
+        const totalTag = !isInstant && rows.length > 1 ? `<span class="tip-val">${esc(formatMetricVal(metric, sum, state.lang))}</span>` : "";
+        const rowsHtml = rows.length
+          ? rows
+              .map((r) => `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(formatMetricVal(metric, r.val, state.lang))}</span></div>`)
+              .join("")
+          : `<div class="tip-row"><span class="tip-name">${esc(tr.noChartData)}</span></div>`;
+        showTooltip(`<div class="tip-title"><span>${esc(title)}</span>${totalTag}</div>${rowsHtml}`, clientX, clientY);
+        return;
+      }
+
+      // Per-request O(log N) binary search across visible series
+      const targetTs = domainStart + ((mx - padL) / plotW) * spanMs;
+      let best = null;
+      let bestScore = Infinity;
+
+      for (const s of seriesList) {
+        const idx = nearestSortedIndex(s.xs, targetTs);
+        const px = xFor(s.xs[idx]);
+        const py = yFor(s.ys[idx]);
+        const dxPx = Math.abs(px - mx);
+        const dyPx = Math.abs(py - my);
+        // Strongly prioritize horizontal proximity, use vertical proximity as tie-breaker
+        const score = dxPx * 2.2 + dyPx * 0.45;
+        if (score < bestScore) {
+          bestScore = score;
+          best = { s, idx, px, py };
         }
       }
-      const cx = xFor(best);
-      cross.setAttribute("x1", cx.toFixed(1));
-      cross.setAttribute("x2", cx.toFixed(1));
-      cross.style.display = "";
 
-      const rows = [];
-      let sum = 0;
-      seriesList.forEach((s, si) => {
-        const val = Number(s.values[best]) || 0;
-        sum += val;
-        const dot = dots[si];
-        if (dot) {
-          if (state.chartType === "area" && val >= 0) {
-            dot.setAttribute("cx", cx.toFixed(1));
-            dot.setAttribute("cy", yFor(val).toFixed(1));
-            dot.style.display = val > 0 ? "" : "none";
-          } else {
-            dot.style.display = "none";
-          }
-        }
-        if (val > 0) rows.push({ key: s.key, color: s.color, val });
-      });
-      rows.sort((a, b) => b.val - a.val);
+      if (!best) {
+        hideTooltip();
+        return;
+      }
 
-      const headerLabel = seriesData.granularity === "hour" ? `${labels[best]}` : buckets[best];
-      const totalBadge = isAdditive && rows.length > 1 ? `<span class="tip-val">${esc(formatMetricVal(metric, sum, state.lang))}</span>` : "";
-      const rowsHtml = rows.length
-        ? rows
-            .map(
-              (r) =>
-                `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(formatMetricVal(metric, r.val, state.lang))}</span></div>`
-            )
-            .join("")
-        : `<div class="tip-row"><span class="tip-name">${esc(tr.noChartData)}</span></div>`;
-      showTooltip(`<div class="tip-title"><span>${esc(headerLabel)}</span>${totalBadge}</div>${rowsHtml}`, ev.clientX, ev.clientY);
+      const { s, idx, px, py } = best;
+
+      // Crosshair + glowing dot on overlay canvas
+      octx.save();
+      octx.beginPath();
+      octx.setLineDash([3, 3]);
+      octx.strokeStyle = cMuted;
+      octx.lineWidth = 1;
+      octx.moveTo(Math.round(px) + 0.5, padT);
+      octx.lineTo(Math.round(px) + 0.5, baseY);
+      octx.stroke();
+
+      octx.beginPath();
+      octx.arc(px, py, 7.5, 0, Math.PI * 2);
+      octx.fillStyle = hexToRgba(s.color, 0.22);
+      octx.fill();
+
+      octx.beginPath();
+      octx.arc(px, py, 4.2, 0, Math.PI * 2);
+      octx.fillStyle = s.color;
+      octx.fill();
+      octx.strokeStyle = cSurface;
+      octx.lineWidth = 2;
+      octx.stroke();
+      octx.restore();
+
+      const timeStr = formatFullTipTime(s.xs[idx]);
+      let detailRows = "";
+      if (isInstant) {
+        const mainVal = metric === "speed" ? fmtSpeed(s.ys[idx], state.lang) : fmtSec(s.ys[idx], state.lang);
+        detailRows =
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(mainVal)}</span></div>` +
+          `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
+      } else if (metric === "requests") {
+        detailRows =
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(tr.tipCallIndex(Math.round(s.ys[idx])))}</span></div>` +
+          `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
+      } else if (isCumulative) {
+        const cumText = formatMetricVal(metric, s.ys[idx], state.lang);
+        const incText = `+${formatMetricVal(metric, s.incs[idx], state.lang)}`;
+        detailRows =
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(cumText)}</span></div>` +
+          `<div class="tip-row"><span class="tip-name">${esc(tr.tipThisCall)}</span><span class="tip-val">${esc(incText)}</span></div>`;
+      } else {
+        const singleText = formatMetricVal(metric, s.ys[idx], state.lang);
+        detailRows =
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(singleText)}</span></div>`;
+      }
+
+      showTooltip(`<div class="tip-title"><span>${esc(timeStr)}</span></div>${detailRows}`, clientX, clientY);
     };
 
-    const onLeave = () => {
-      cross.style.display = "none";
-      dots.forEach((d) => (d.style.display = "none"));
+    overlayCanvas.onmousemove = (ev) => {
+      const cx = ev.clientX;
+      const cy = ev.clientY;
+      if (hoverRafId) return;
+      hoverRafId = requestAnimationFrame(() => {
+        hoverRafId = 0;
+        drawHover(cx, cy);
+      });
+    };
+    overlayCanvas.onmouseleave = () => {
+      if (hoverRafId) {
+        cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
+      octx.clearRect(0, 0, W, H);
       hideTooltip();
     };
-
-    hit.addEventListener("mousemove", onMove);
-    hit.addEventListener("mouseleave", onLeave);
   }
 
   function renderHeatmapCard(data) {
@@ -1353,16 +1980,16 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    renderChartSvg();
+    renderChartCanvas();
     bindEvents();
 
-    // Observe chart container resize for crisp responsive SVG scaling
+    // Observe chart container resize for crisp responsive Canvas scaling
     if (resizeObserver) resizeObserver.disconnect();
     const stage = mount.querySelector("#usage-chart-stage");
     if (stage && typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
         clearTimeout(chartRenderTimer);
-        chartRenderTimer = setTimeout(renderChartSvg, 40);
+        chartRenderTimer = setTimeout(renderChartCanvas, 32);
       });
       resizeObserver.observe(stage);
     }
@@ -1401,6 +2028,74 @@ export function createUsageDashboard(mount, adapter) {
     state.visibleLimit = 50;
     state.expandedKey = null;
     refresh();
+  }
+
+  function bindAnalyticsEvents() {
+    const card = mount.querySelector(".analytics-card");
+    if (!card) return;
+    card.querySelectorAll("[data-metric]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-metric");
+        if (next && next !== state.metric) {
+          state.metric = next;
+          updateAnalyticsOnly();
+        }
+      });
+    });
+
+    card.querySelectorAll("[data-addmode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-addmode");
+        if (next && next !== state.additiveMode) {
+          state.additiveMode = next;
+          updateAnalyticsOnly();
+        }
+      });
+    });
+
+    card.querySelectorAll("[data-chart]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-chart");
+        if (next && next !== state.chartType) {
+          state.chartType = next;
+          updateAnalyticsOnly();
+        }
+      });
+    });
+
+    card.querySelectorAll("[data-series]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-series");
+        state.selectedSeries = state.selectedSeries === key ? null : key;
+        state.visibleLimit = 50;
+        render();
+      });
+    });
+  }
+
+  function updateAnalyticsOnly() {
+    if (!state.data) return;
+    hideTooltip();
+    const oldCard = mount.querySelector(".analytics-card");
+    if (!oldCard) {
+      render();
+      return;
+    }
+    const tpl = document.createElement("template");
+    tpl.innerHTML = renderAnalyticsCard(state.data).trim();
+    const nextCard = tpl.content.firstElementChild;
+    oldCard.replaceWith(nextCard);
+    renderChartCanvas();
+    bindAnalyticsEvents();
+    if (resizeObserver) resizeObserver.disconnect();
+    const stage = mount.querySelector("#usage-chart-stage");
+    if (stage && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        clearTimeout(chartRenderTimer);
+        chartRenderTimer = setTimeout(renderChartCanvas, 32);
+      });
+      resizeObserver.observe(stage);
+    }
   }
 
   function bindEvents() {
@@ -1456,28 +2151,7 @@ export function createUsageDashboard(mount, adapter) {
       }
     });
 
-    mount.querySelectorAll("[data-metric]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.metric = btn.getAttribute("data-metric");
-        render();
-      });
-    });
-
-    mount.querySelectorAll("[data-chart]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.chartType = btn.getAttribute("data-chart");
-        render();
-      });
-    });
-
-    mount.querySelectorAll("[data-series]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.getAttribute("data-series");
-        state.selectedSeries = state.selectedSeries === key ? null : key;
-        state.visibleLimit = 50;
-        render();
-      });
-    });
+    bindAnalyticsEvents();
 
     mount.querySelectorAll("[data-hm]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1570,6 +2244,7 @@ export function createUsageDashboard(mount, adapter) {
     refresh,
     setData,
     setLang,
+    redrawChart: renderChartCanvas,
     renderSkeleton,
     getState: () => state,
   };

@@ -10,6 +10,7 @@ only to enrich model and timing fields.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
@@ -563,6 +564,7 @@ def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dic
         response = from_database.get("response") if from_database else ""
         record = {
             "time": at,
+            "ts": at.timestamp(),
             "day": at.date().isoformat(),
             "agent": agent,
             "kind": kind,
@@ -647,7 +649,8 @@ def _serialize_record(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _deserialize_record(raw: dict[str, Any], local_tz: Any) -> dict[str, Any]:
-    at = datetime.fromtimestamp(float(raw["ts"]), timezone.utc).astimezone(local_tz)
+    ts = float(raw["ts"])
+    at = datetime.fromtimestamp(ts, timezone.utc).astimezone(local_tz)
     model = raw["model"]
     inp = int(raw["input"])
     out = int(raw["output"])
@@ -655,6 +658,7 @@ def _deserialize_record(raw: dict[str, Any], local_tz: Any) -> dict[str, Any]:
     cache_write = int(raw["cache_write"])
     return {
         "time": at,
+        "ts": ts,
         "day": at.date().isoformat(),
         "agent": raw["agent"],
         "kind": raw["kind"],
@@ -686,6 +690,10 @@ class UsageStore:
         self._links_cache: dict[str, set[str]] = {}
         self._dedup_cache: tuple[list[dict[str, Any]], int, int, int] | None = None
         self._dedup_links_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._gemini_sorted: list[dict[str, Any]] = []
+        self._gemini_ts: list[float] = []
+        self._data_bounds: dict[str, str] | None = None
+        self._heatmap_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _load_disk_cache(self) -> None:
         if self._disk_loaded:
@@ -855,7 +863,52 @@ class UsageStore:
         result = (records, len(files), errors, side_duplicates)
         self._dedup_cache = result
         self._dedup_links_sig = self._links_sig
+        gemini_recs = [r for r in records if r["model"].startswith("gemini")]
+        for r in gemini_recs:
+            if "ts" not in r:
+                r["ts"] = r["time"].timestamp()
+        gemini_recs.sort(key=lambda r: r["ts"])
+        self._gemini_sorted = gemini_recs
+        self._gemini_ts = [r["ts"] for r in gemini_recs]
+        if gemini_recs:
+            self._data_bounds = {
+                "min_day": gemini_recs[0]["day"],
+                "max_day": gemini_recs[-1]["day"],
+            }
+        else:
+            self._data_bounds = None
+        self._heatmap_cache.clear()
         return result
+
+    def query_report(
+        self,
+        period: str,
+        source: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int = 0,
+    ) -> dict[str, Any]:
+        records, files, errors, side_duplicates = self.load()
+        now = datetime.now().astimezone()
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_iso = today.date().isoformat()
+        hm_key = (today_iso, source)
+        heatmap = self._heatmap_cache.get(hm_key)
+        if heatmap is None:
+            heatmap = _build_heatmap_indexed(self._gemini_sorted, self._gemini_ts, now, source, weeks=8)
+            self._heatmap_cache[hm_key] = heatmap
+        data = aggregate_indexed(
+            self._gemini_sorted,
+            self._gemini_ts,
+            self._data_bounds,
+            heatmap,
+            now,
+            period,
+            source,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        return serialize_report(data, files, errors, side_duplicates, limit=limit)
 
 
 _DEFAULT_STORE = UsageStore()
@@ -1006,94 +1059,118 @@ def finish(totals: dict[str, Any], total_tokens_for_share: int | None = None) ->
 
 
 def _build_series(
-    selected: list[dict[str, Any]],
-    single_day: bool,
-    day_names: list[str],
+    selected_asc: list[dict[str, Any]],
     model_order: list[str],
 ) -> dict[str, Any]:
-    if single_day:
-        granularity = "hour"
-        buckets = [f"{h:02d}" for h in range(24)]
-        labels = [f"{h:02d}:00" for h in range(24)]
-        bucket_index = {b: i for i, b in enumerate(buckets)}
-
-        def get_bucket(rec: dict[str, Any]) -> int:
-            return rec["time"].hour
-    else:
-        granularity = "day"
-        buckets = day_names
-        labels = [f"{d[5:7]}/{d[8:10]}" if len(d) >= 10 else d for d in buckets]
-        bucket_index = {b: i for i, b in enumerate(buckets)}
-
-        def get_bucket(rec: dict[str, Any]) -> int:
-            return bucket_index.get(rec["day"], -1)
-
-    n = len(buckets)
-
-    def make_acc() -> dict[str, list[Any]]:
+    """Build ultra-compact columnar per-request time series sorted ascending by time."""
+    if not selected_asc:
         return {
-            "tokens": [0] * n,
-            "cost": [0.0] * n,
-            "requests": [0] * n,
-            "decode_out": [0] * n,
-            "decode_ms": [0] * n,
-            "ttft_sum": [0.0] * n,
-            "ttft_cnt": [0] * n,
+            "mode": "per_request",
+            "models": model_order,
+            "t0": 0,
+            "count": 0,
+            "dt": [],
+            "m": [],
+            "tok": [],
+            "cost": [],
+            "sp": [],
+            "tf": [],
         }
 
-    def push(acc: dict[str, list[Any]], idx: int, rec: dict[str, Any]) -> None:
-        acc["tokens"][idx] += rec["input"] + rec["output"] + rec["cache_read"] + rec["cache_write"]
+    model_idx = {name: i for i, name in enumerate(model_order)}
+    first_ts = selected_asc[0].get("ts")
+    if first_ts is None:
+        first_ts = selected_asc[0]["time"].timestamp()
+    t0 = round(first_ts * 1000)
+    prev_ms = t0
+
+    dt_arr: list[int] = []
+    m_arr: list[int] = []
+    tok_arr: list[int] = []
+    cost_arr: list[int] = []
+    sp_arr: list[int] = []
+    tf_arr: list[int] = []
+
+    append_dt = dt_arr.append
+    append_m = m_arr.append
+    append_tok = tok_arr.append
+    append_cost = cost_arr.append
+    append_sp = sp_arr.append
+    append_tf = tf_arr.append
+
+    for rec in selected_asc:
+        ts_val = rec.get("ts")
+        if ts_val is None:
+            ts_val = rec["time"].timestamp()
+        cur_ms = round(ts_val * 1000)
+        delta = cur_ms - prev_ms
+        if delta < 0:
+            delta = 0
+        prev_ms += delta
+        append_dt(delta)
+        append_m(model_idx.get(rec["model"], 0))
+        inp = rec["input"]
+        out = rec["output"]
+        cr = rec["cache_read"]
+        cw = rec["cache_write"]
+        append_tok(inp + out + cr + cw)
+        c = rec.get("cost")
+        if c is None and rec["model"] in PRICES:
+            c = record_cost(rec["model"], inp, out, cr, cw)
+        append_cost(round(c * 100_000) if c is not None else -1)
+        sp = rec.get("speed", 0)
+        append_sp(round(sp) if sp and sp > 0 else 0)
+        tf = rec.get("ttft_ms", 0)
+        append_tf(int(tf) if tf and tf > 0 else 0)
+
+    return {
+        "mode": "per_request",
+        "models": model_order,
+        "t0": t0,
+        "count": len(selected_asc),
+        "dt": dt_arr,
+        "m": m_arr,
+        "tok": tok_arr,
+        "cost": cost_arr,
+        "sp": sp_arr,
+        "tf": tf_arr,
+    }
+
+
+def _build_heatmap_indexed(
+    gemini_sorted: list[dict[str, Any]],
+    gemini_ts: list[float],
+    now: datetime,
+    source: str,
+    weeks: int = 8,
+) -> dict[str, Any]:
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dow = today.weekday()  # Mon=0 .. Sun=6
+    end_sunday = today + timedelta(days=6 - end_dow)
+    start = end_sunday - timedelta(days=weeks * 7 - 1)
+    lo = bisect_left(gemini_ts, start.timestamp())
+    buckets: dict[str, list[Any]] = {}
+    for rec in gemini_sorted[lo:]:
+        if source != "all" and rec["kind"] != source:
+            continue
+        day = rec["day"]
+        entry = buckets.get(day)
+        if entry is None:
+            entry = [0, 0, 0.0]
+            buckets[day] = entry
+        entry[0] += 1
+        entry[1] += rec["input"] + rec["output"] + rec["cache_read"] + rec["cache_write"]
         c = rec.get("cost")
         if c is None and rec["model"] in PRICES:
             c = record_cost(rec["model"], rec["input"], rec["output"], rec["cache_read"], rec["cache_write"])
         if c is not None:
-            acc["cost"][idx] += c
-        acc["requests"][idx] += 1
-        sp = rec.get("speed", 0)
-        tf = rec.get("ttft_ms", 0)
-        dur = rec.get("duration_ms", 0)
-        if sp and sp > 0:
-            dec_ms = dur - tf
-            if dec_ms >= 100 and rec["output"] > 0:
-                acc["decode_out"][idx] += rec["output"]
-                acc["decode_ms"][idx] += dec_ms
-        if tf and tf > 0:
-            acc["ttft_sum"][idx] += tf
-            acc["ttft_cnt"][idx] += 1
-
-    def finalize_acc(acc: dict[str, list[Any]]) -> dict[str, list[Any]]:
-        return {
-            "tokens": acc["tokens"],
-            "cost": [round(v, 5) for v in acc["cost"]],
-            "requests": acc["requests"],
-            "speed": [
-                round(acc["decode_out"][i] / (acc["decode_ms"][i] / 1000), 1) if acc["decode_ms"][i] > 0 else 0
-                for i in range(n)
-            ],
-            "ttft_ms": [
-                round(acc["ttft_sum"][i] / acc["ttft_cnt"][i]) if acc["ttft_cnt"][i] else 0
-                for i in range(n)
-            ],
-        }
-
-    total_acc = make_acc()
-    by_model_acc = {name: make_acc() for name in model_order}
-
-    for rec in selected:
-        idx = get_bucket(rec)
-        if idx < 0 or idx >= n:
-            continue
-        push(total_acc, idx, rec)
-        m_acc = by_model_acc.get(rec["model"])
-        if m_acc is not None:
-            push(m_acc, idx, rec)
-
+            entry[2] += c
+    compact_days = {day: [vals[0], vals[1], round(vals[2], 4)] for day, vals in sorted(buckets.items())}
     return {
-        "granularity": granularity,
-        "buckets": buckets,
-        "labels": labels,
-        "total": finalize_acc(total_acc),
-        "by_model": {k: finalize_acc(by_model_acc[k]) for k in model_order},
+        "start_day": start.date().isoformat(),
+        "end_day": today.date().isoformat(),
+        "weeks": weeks,
+        "days": compact_days,
     }
 
 
@@ -1129,6 +1206,130 @@ def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, we
         "weeks": weeks,
         "days": compact_days,
     }
+
+
+def _finalize_aggregate(
+    selected_asc: list[dict[str, Any]],
+    now: datetime,
+    today: datetime,
+    start: datetime,
+    end_day_dt: datetime,
+    effective_period: str,
+    source: str,
+    data_bounds: dict[str, str],
+    heatmap: dict[str, Any],
+) -> dict[str, Any]:
+    total = empty_totals()
+    models: dict[str, dict[str, Any]] = {}
+    days: dict[str, dict[str, Any]] = {}
+    conversations: set[str] = set()
+
+    for record in selected_asc:
+        add(total, record)
+        conversations.add(record["conversation"])
+        model = models.setdefault(record["model"], {"model": record["model"], **empty_totals()})
+        add(model, record)
+        day = days.setdefault(record["day"], {"day": record["day"], **empty_totals()})
+        add(day, record)
+
+    if effective_period == "all":
+        day_names = sorted(days)
+    elif effective_period == "custom":
+        span = max(1, (end_day_dt.date() - start.date()).days + 1)
+        if span <= 400:
+            day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(span)]
+        else:
+            day_names = sorted(days)
+    else:
+        count = 1 if effective_period == "today" else 30 if effective_period == "30d" else 7
+        day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(count)]
+
+    finished_total = finish(total)
+    finished_total["conversations"] = len(conversations)
+    finished_total["active_days"] = len(days)
+
+    total_tokens = finished_total["tokens"]
+    finished_models = sorted(
+        (finish(value, total_tokens) for value in models.values()),
+        key=lambda value: value["tokens"],
+        reverse=True,
+    )
+    finished_days = [finish(days.get(day, {"day": day, **empty_totals()})) for day in day_names]
+    series = _build_series(selected_asc, [m["model"] for m in finished_models])
+    sorted_requests = list(reversed(selected_asc))
+
+    range_start_iso = day_names[0] if day_names else (start.date().isoformat() if effective_period != "all" else today.date().isoformat())
+    range_end_iso = day_names[-1] if day_names else end_day_dt.date().isoformat()
+
+    return {
+        "generated_at": now.isoformat(timespec="seconds"),
+        "period": effective_period,
+        "start_date": range_start_iso,
+        "end_date": range_end_iso,
+        "data_bounds": data_bounds,
+        "source": source,
+        "totals": finished_total,
+        "models": finished_models,
+        "days": finished_days,
+        "series": series,
+        "heatmap": heatmap,
+        "requests_total": len(sorted_requests),
+        "requests": sorted_requests,
+    }
+
+
+def aggregate_indexed(
+    gemini_sorted: list[dict[str, Any]],
+    gemini_ts: list[float],
+    cached_bounds: dict[str, str] | None,
+    heatmap: dict[str, Any],
+    now: datetime,
+    period: str,
+    source: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    parsed_start = parse_local_date(start_date, now.tzinfo)
+    parsed_end = parse_local_date(end_date, now.tzinfo)
+    custom_mode = bool(parsed_start or parsed_end or period == "custom")
+
+    if custom_mode:
+        start = parsed_start or period_start("7d", now)
+        end_day_dt = parsed_end or today
+        if start > end_day_dt:
+            start, end_day_dt = end_day_dt, start
+        lo = bisect_left(gemini_ts, start.timestamp())
+        hi = bisect_left(gemini_ts, (end_day_dt + timedelta(days=1)).timestamp())
+        effective_period = "custom"
+    elif period == "all":
+        start = datetime.min.replace(tzinfo=now.tzinfo)
+        end_day_dt = today
+        lo = 0
+        hi = len(gemini_sorted)
+        effective_period = "all"
+    else:
+        start = period_start(period, now)
+        end_day_dt = today
+        lo = bisect_left(gemini_ts, start.timestamp())
+        hi = len(gemini_sorted)
+        effective_period = period
+
+    window = gemini_sorted[lo:hi]
+    selected_asc = window if source == "all" else [r for r in window if r["kind"] == source]
+    today_iso = today.date().isoformat()
+    bounds = cached_bounds or {"min_day": today_iso, "max_day": today_iso}
+    return _finalize_aggregate(
+        selected_asc,
+        now,
+        today,
+        start,
+        end_day_dt,
+        effective_period,
+        source,
+        bounds,
+        heatmap,
+    )
 
 
 def aggregate(
@@ -1171,74 +1372,24 @@ def aggregate(
             continue
         selected.append(record)
 
-    total = empty_totals()
-    models: dict[str, dict[str, Any]] = {}
-    days: dict[str, dict[str, Any]] = {}
-    conversations: set[str] = set()
-
-    for record in selected:
-        add(total, record)
-        conversations.add(record["conversation"])
-        model = models.setdefault(record["model"], {"model": record["model"], **empty_totals()})
-        add(model, record)
-        day = days.setdefault(record["day"], {"day": record["day"], **empty_totals()})
-        add(day, record)
-
-    if effective_period == "all":
-        day_names = sorted(days)
-    elif effective_period == "custom":
-        span = max(1, (end_day_dt.date() - start.date()).days + 1)
-        if span <= 400:
-            day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(span)]
-        else:
-            day_names = sorted(days)
-    else:
-        count = 1 if effective_period == "today" else 30 if effective_period == "30d" else 7
-        day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(count)]
-
-    finished_total = finish(total)
-    finished_total["conversations"] = len(conversations)
-    finished_total["active_days"] = len(days)
-
-    total_tokens = finished_total["tokens"]
-    finished_models = sorted(
-        (finish(value, total_tokens) for value in models.values()),
-        key=lambda value: value["tokens"],
-        reverse=True,
-    )
-    finished_days = [finish(days.get(day, {"day": day, **empty_totals()})) for day in day_names]
-    single_day = effective_period == "today" or (effective_period == "custom" and start.date() == end_day_dt.date())
-    series = _build_series(
-        selected,
-        single_day,
-        day_names,
-        [m["model"] for m in finished_models],
-    )
-    heatmap = _build_heatmap(records, now, source, weeks=8)
-    sorted_requests = sorted(selected, key=lambda value: value["time"], reverse=True)
-
-    range_start_iso = day_names[0] if day_names else (start.date().isoformat() if effective_period != "all" else today.date().isoformat())
-    range_end_iso = day_names[-1] if day_names else end_day_dt.date().isoformat()
+    selected.sort(key=lambda r: r.get("ts") if r.get("ts") is not None else r["time"].timestamp())
+    today_iso = today.date().isoformat()
     data_bounds = {
-        "min_day": min(all_gemini_days) if all_gemini_days else today.date().isoformat(),
-        "max_day": max(all_gemini_days) if all_gemini_days else today.date().isoformat(),
+        "min_day": min(all_gemini_days) if all_gemini_days else today_iso,
+        "max_day": max(all_gemini_days) if all_gemini_days else today_iso,
     }
-
-    return {
-        "generated_at": now.isoformat(timespec="seconds"),
-        "period": effective_period,
-        "start_date": range_start_iso,
-        "end_date": range_end_iso,
-        "data_bounds": data_bounds,
-        "source": source,
-        "totals": finished_total,
-        "models": finished_models,
-        "days": finished_days,
-        "series": series,
-        "heatmap": heatmap,
-        "requests_total": len(sorted_requests),
-        "requests": sorted_requests,
-    }
+    heatmap = _build_heatmap(records, now, source, weeks=8)
+    return _finalize_aggregate(
+        selected,
+        now,
+        today,
+        start,
+        end_day_dt,
+        effective_period,
+        source,
+        data_bounds,
+        heatmap,
+    )
 
 
 def serialize_report(
@@ -1373,9 +1524,13 @@ def run_worker() -> int:
                 start_date = req.get("start") or None
                 end_date = req.get("end") or None
                 limit = number(req.get("limit", 0))
-                records, files, errors, side_duplicates = store.load()
-                data = aggregate(records, period, source, start_date=start_date, end_date=end_date)
-                payload = serialize_report(data, files, errors, side_duplicates, limit=limit)
+                payload = store.query_report(
+                    period,
+                    source,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=limit,
+                )
                 resp = {"id": req_id, "ok": True, "data": payload}
         except Exception as exc:
             resp = {"id": req_id, "ok": False, "error": str(exc)}
@@ -1396,17 +1551,23 @@ def main() -> int:
     args = parser.parse_args()
     if args.worker:
         return run_worker()
-    records, files, errors, side_duplicates = load_records()
-    data = aggregate(records, args.period, args.source, start_date=args.start, end_date=args.end)
     if args.as_json:
         print(
             json.dumps(
-                serialize_report(data, files, errors, side_duplicates, limit=args.limit),
+                _DEFAULT_STORE.query_report(
+                    args.period,
+                    args.source,
+                    start_date=args.start,
+                    end_date=args.end,
+                    limit=args.limit,
+                ),
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
         )
     else:
+        records, files, errors, side_duplicates = load_records()
+        data = aggregate(records, args.period, args.source, start_date=args.start, end_date=args.end)
         print(markdown(data, files, errors, side_duplicates))
     return 0
 

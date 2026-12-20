@@ -110,17 +110,21 @@ class UsageTests(unittest.TestCase):
         self.assertAlmostEqual(agg["totals"]["avg_speed"], 200.0, places=1)
         self.assertEqual(agg["totals"]["avg_ttft_ms"], 1500)
         self.assertEqual(agg["totals"]["conversations"], 2)
-        self.assertIn("gemini-4-neon", agg["series"]["by_model"])
+        self.assertEqual(agg["series"]["mode"], "per_request")
+        self.assertEqual(agg["series"]["count"], 2)
+        self.assertIn("gemini-4-neon", agg["series"]["models"])
+        self.assertIn(-1, agg["series"]["cost"])
         self.assertEqual(agg["heatmap"]["weeks"], 8)
         self.assertIn(day, agg["heatmap"]["days"])
 
-    def test_custom_date_range_and_single_day_hourly_series(self):
+    def test_custom_date_range_and_per_request_columnar_series(self):
         tz = datetime.now().astimezone().tzinfo
         d1 = datetime(2026, 12, 10, 10, 0, tzinfo=tz)
         d2 = datetime(2026, 12, 12, 15, 0, tzinfo=tz)
         d3 = datetime(2026, 12, 15, 9, 0, tzinfo=tz)
-        make = lambda dt, idx: {
+        make = lambda dt, idx, sp=50.0: {
             "time": dt,
+            "ts": dt.timestamp(),
             "day": dt.date().isoformat(),
             "agent": "Antigravity",
             "kind": "app",
@@ -136,22 +140,27 @@ class UsageTests(unittest.TestCase):
             "cost": 0.01,
             "ttft_ms": 1000,
             "duration_ms": 2000,
-            "speed": 50.0,
+            "speed": sp,
             "response": f"r{idx}",
         }
-        records = [make(d1, 1), make(d2, 2), make(d3, 3)]
+        records = [make(d3, 3, 90.0), make(d1, 1, 0.0), make(d2, 2, 120.0)]
         ranged = module.aggregate(records, "custom", "all", start_date="2026-12-10", end_date="2026-12-12")
         self.assertEqual(ranged["period"], "custom")
         self.assertEqual(ranged["start_date"], "2026-12-10")
         self.assertEqual(ranged["end_date"], "2026-12-12")
         self.assertEqual(ranged["totals"]["requests"], 2)
-        self.assertEqual(ranged["series"]["granularity"], "day")
-        self.assertEqual(ranged["series"]["buckets"], ["2026-12-10", "2026-12-11", "2026-12-12"])
+        series = ranged["series"]
+        self.assertEqual(series["mode"], "per_request")
+        self.assertEqual(series["count"], 2)
+        self.assertEqual(series["dt"][0], 0)
+        self.assertEqual(series["dt"][1], round((d2.timestamp() - d1.timestamp()) * 1000))
+        self.assertEqual(series["sp"], [0, 120])
+        self.assertEqual(series["tok"], [1050, 1050])
 
         single = module.aggregate(records, "custom", "all", start_date="2026-12-12", end_date="2026-12-12")
         self.assertEqual(single["totals"]["requests"], 1)
-        self.assertEqual(single["series"]["granularity"], "hour")
-        self.assertEqual(single["series"]["by_model"]["gemini-4-neon"]["requests"][15], 1)
+        self.assertEqual(single["series"]["count"], 1)
+        self.assertEqual(single["series"]["sp"], [120])
 
     def test_file_signature_tracks_wal_changes(self):
         with tempfile.TemporaryDirectory() as directory:

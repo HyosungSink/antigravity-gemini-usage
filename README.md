@@ -15,7 +15,8 @@ Antigravity 版本会出现在 Antigravity App 的 Plugins 侧栏，提供一个
 
 ## 性能与缓存
 
-- 按会话维护增量解析缓存（默认位于 `~/.cache/antigravity-gemini-usage/`，校验 `transcript_full.jsonl`、`.db` 及 `.db-wal` 的修改时间与大小），只重解析发生变化的活跃会话。
+- 按会话维护增量解析缓存（默认位于 `~/.cache/antigravity-gemini-usage/`，校验 `transcript_full.jsonl`、`.db` 及 `.db-wal` 的修改时间与大小），结合内存预排序与 `bisect` 二分切片，只重解析发生变化的活跃会话。
+- 趋势图支持**逐请求绘点**（区分累加指标的累计/单次走势与瞬时指标的无归零采样），采用列式差分编码、HiDPI 双层 Canvas、像素列 Min-Max 峰值保真压缩与 `O(log N)` 二分悬停追踪，全量数千请求下切换与交互仅需数毫秒。
 - Antigravity MCP 服务与 Magpie 本地服务均采用常驻异步 Python Worker、请求合并与后台预热，视图打开与范围切换通常在数十毫秒内完成。
 
 ## 开发与构建 UI

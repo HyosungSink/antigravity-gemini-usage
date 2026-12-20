@@ -20,6 +20,9 @@ function applyHostContext(ctx, dashboard) {
   if (ctx.locale && dashboard) {
     dashboard.setLang(ctx.locale);
   }
+  if (dashboard && dashboard.redrawChart) {
+    requestAnimationFrame(() => dashboard.redrawChart());
+  }
 }
 
 async function boot() {

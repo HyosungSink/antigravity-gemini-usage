@@ -498,34 +498,51 @@ button {
   position: relative;
   min-width: 0;
   width: 100%;
-  height: 274px;
+  height: 278px;
 }
 
-.chart-svg {
-  display: block;
+.chart-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  overflow: visible;
+  display: block;
   user-select: none;
+}
+
+.chart-overlay {
+  cursor: crosshair;
+}
+
+.chart-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-meta-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.chart-meta-dot.inst {
+  background: var(--green);
 }
 
 .chart-axis-text {
   fill: var(--text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-}
-
-.chart-grid-line {
-  stroke: var(--grid-line);
-  stroke-width: 1;
-}
-
-.chart-crosshair {
-  stroke: var(--text-muted);
-  stroke-width: 1;
-  stroke-dasharray: 3 3;
-  opacity: 0.65;
-  pointer-events: none;
 }
 
 .chart-empty {
