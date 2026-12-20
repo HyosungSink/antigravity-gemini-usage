@@ -282,7 +282,7 @@ const I18N = {
     themeToggle: "切换明暗主题",
     settings: {
       title: "插件设置",
-      subtitle: "偏好自动保存至本机，在 Antigravity 与 Magpie 之间共享",
+      subtitle: "偏好自动保存至本机，再次打开插件时自动生效",
       saved: "已保存",
       saving: "保存中…",
       saveError: "保存失败（仅当前会话生效）",
@@ -441,7 +441,7 @@ const I18N = {
     themeToggle: "Toggle light/dark theme",
     settings: {
       title: "Settings",
-      subtitle: "Saved locally and shared between Antigravity and Magpie",
+      subtitle: "Preferences are saved locally and persist across sessions",
       saved: "Saved",
       saving: "Saving…",
       saveError: "Save failed (session only)",
