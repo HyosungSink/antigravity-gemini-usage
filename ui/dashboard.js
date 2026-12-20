@@ -839,13 +839,13 @@ export function createUsageDashboard(mount, adapter) {
       return 4;
     };
 
-    const cell = 15;
-    const gap = 3.5;
+    const cell = 11;
+    const gap = 2.5;
     const step = cell + gap;
-    const leftPad = 28;
-    const topPad = 17;
-    const svgW = Math.round(leftPad + weeks * step + 2);
-    const svgH = Math.round(topPad + 7 * step);
+    const leftPad = 24;
+    const topPad = 13;
+    const svgW = Math.round(leftPad + weeks * step - gap + 2);
+    const svgH = Math.round(topPad + 7 * step - gap + 1);
 
     let colLabelsSvg = "";
     let cellsSvg = "";
@@ -857,7 +857,7 @@ export function createUsageDashboard(mount, adapter) {
       const colX = leftPad + w * step;
       if ((weeks - 1 - w) % labelStride === 0) {
         const lbl = `${String(colDate.getMonth() + 1).padStart(2, "0")}/${String(colDate.getDate()).padStart(2, "0")}`;
-        colLabelsSvg += `<text class="chart-axis-text" x="${(colX + cell / 2).toFixed(1)}" y="10" text-anchor="middle" style="font-size:10px">${esc(lbl)}</text>`;
+        colLabelsSvg += `<text class="chart-axis-text" x="${(colX + cell / 2).toFixed(1)}" y="9" text-anchor="middle" style="font-size:9.5px">${esc(lbl)}</text>`;
       }
       for (let d = 0; d < 7; d++) {
         const cur = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7 + d);
@@ -876,15 +876,15 @@ export function createUsageDashboard(mount, adapter) {
           : unpricedActive && !isSel
             ? ' stroke="var(--hm-2)" stroke-width="1.2" stroke-dasharray="2 1.5"'
             : "";
-        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="3.5" fill="var(--hm-${lvl})"${strokeAttr}/>`;
+        cellsSvg += `<rect class="hm-cell${isSel ? " selected" : ""}" data-day="${iso}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${cell}" height="${cell}" rx="2.5" fill="var(--hm-${lvl})"${strokeAttr}/>`;
       }
     }
 
     let dowSvg = "";
     tr.weekdays.forEach((label, idx) => {
       if (!label) return;
-      const y = topPad + idx * step + cell / 2 + 3.5;
-      dowSvg += `<text class="chart-axis-text" x="0" y="${y.toFixed(1)}" style="font-size:10px">${esc(label)}</text>`;
+      const y = topPad + idx * step + cell / 2 + 3;
+      dowSvg += `<text class="chart-axis-text" x="0" y="${y.toFixed(1)}" style="font-size:9.5px">${esc(label)}</text>`;
     });
 
     const hmTabs = ["tokens", "requests", "cost"]
