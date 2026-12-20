@@ -129,7 +129,6 @@ const I18N = {
       `${reqs} 个请求 · 输入 ${inp} · 输出 ${out} · 缓存写入 ${cw} · 缓存读取 ${cr}`,
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
       `${req} 个请求${cost ? ` · ${cost}` : ""}${speed ? ` · ${speed}` : ""}${ttft ? ` · 首字 ${ttft}` : ""} · 命中率 ${hit} · ${share}`,
-    e2ePill: "端到端",
     e2eSpeedTip: "纯工具调用按端到端吞吐（输出 / 总耗时）计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
     e2eDecodeDetail: "端到端（纯工具调用，不计入均速统计）",
     speedChartNote: (excluded) =>
@@ -241,7 +240,6 @@ const I18N = {
       `${reqs} requests · In ${inp} · Out ${out} · Cache write ${cw} · Cache read ${cr}`,
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
       `${req} reqs${cost ? ` · ${cost}` : ""}${speed ? ` · ${speed}` : ""}${ttft ? ` · TTFT ${ttft}` : ""} · Hit ${hit} · ${share}`,
-    e2ePill: "E2E",
     e2eSpeedTip: "Tool-only call end-to-end throughput (output / duration); shown here for reference only, excluded from averages and charts",
     e2eDecodeDetail: "End-to-end (tool-only call, excluded from speed stats)",
     speedChartNote: (excluded) =>
@@ -2063,7 +2061,7 @@ export function createUsageDashboard(mount, adapter) {
             }
 
             const speedCell = r.speed_e2e && r.speed > 0
-              ? `<td class="num muted-cell" title="${esc(tr.e2eSpeedTip)}"><span class="speed-e2e-wrap"><span class="e2e-pill">${esc(tr.e2ePill)}</span><span>${esc(fmtSpeed(r.speed, state.lang))}</span></span></td>`
+              ? `<td class="num muted-cell" title="${esc(tr.e2eSpeedTip)}">${esc(fmtSpeed(r.speed, state.lang))}</td>`
               : `<td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
 
             return `
