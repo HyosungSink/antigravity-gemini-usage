@@ -242,7 +242,7 @@ function stopQuotaProc(targetProc = quotaProc) {
   }
 }
 
-function queryQuota({ force = false } = {}) {
+function queryQuota({ force = false, activitySig = "" } = {}) {
   const forced = Boolean(force);
   if (quotaInflight && (!forced || quotaInflightForced)) {
     return quotaInflight;
@@ -253,6 +253,7 @@ function queryQuota({ force = false } = {}) {
   const run = new Promise((resolve, reject) => {
     const args = [REPORTER, "--quota"];
     if (forced) args.push("--force");
+    if (activitySig) args.push("--activity-sig", String(activitySig));
     let proc;
     try {
       proc = spawn("python3", args, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
@@ -455,7 +456,8 @@ const appQuotaTool = {
   inputSchema: {
     type: "object",
     properties: {
-      force: { type: "boolean", description: "Bypass the 3-minute cache TTL and refresh immediately" },
+      force: { type: "boolean", description: "Bypass the 5-minute cache TTL and refresh immediately" },
+      activity_sig: { type: "string", description: "Optional local session activity signature" },
     },
   },
   _meta: {
@@ -580,7 +582,10 @@ async function handle(message) {
         return;
       }
       if (name === appQuotaTool.name) {
-        const quota = await queryQuota({ force: Boolean(args.force) });
+        const quota = await queryQuota({
+          force: Boolean(args.force),
+          activitySig: typeof args.activity_sig === "string" ? args.activity_sig.trim() : "",
+        });
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify(quota) }],
           structuredContent: quota,

@@ -232,7 +232,7 @@ function stopQuotaProc(targetProc = quotaProc) {
   }
 }
 
-function queryQuota({ force = false } = {}) {
+function queryQuota({ force = false, activitySig = "" } = {}) {
   const forced = Boolean(force);
   if (quotaInflight && (!forced || quotaInflightForced)) {
     return quotaInflight;
@@ -243,6 +243,7 @@ function queryQuota({ force = false } = {}) {
   const run = new Promise((resolve, reject) => {
     const args = [REPORTER, "--quota"];
     if (forced) args.push("--force");
+    if (activitySig) args.push("--activity-sig", String(activitySig));
     let proc;
     try {
       proc = spawn("python3", args, { cwd: HERE, stdio: ["ignore", "pipe", "pipe"] });
@@ -538,7 +539,8 @@ export async function startServer({ port = 3498 } = {}) {
     if (url.pathname === "/api/quota") {
       try {
         const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
-        const data = await queryQuota({ force });
+        const activitySig = (url.searchParams.get("activity_sig") || "").trim();
+        const data = await queryQuota({ force, activitySig });
         sendJson(res, 200, data, reqOrigin, headOnly);
       } catch (error) {
         sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);

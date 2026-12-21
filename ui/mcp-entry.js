@@ -89,10 +89,13 @@ async function boot() {
       }
       return patch;
     },
-    fetchQuota: async ({ force = false } = {}) => {
+    fetchQuota: async ({ force = false, activitySig = "" } = {}) => {
+      const args = {};
+      if (force) args.force = true;
+      if (activitySig) args.activity_sig = activitySig;
       const res = await app.callServerTool({
         name: "get_quota",
-        arguments: force ? { force: true } : {},
+        arguments: args,
       });
       if (res && res.isError) {
         const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to load server quota";

@@ -1264,35 +1264,60 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(miss["status"], "unavailable")
                 self.assertEqual(miss["reason"], "cli_missing")
 
-                # Valid fake agy -> fetches once, writes cache, second non-forced call hits cache (calls == 1)
+                # Valid fake agy -> fetches once with 5-min TTL, writes cache, second non-forced call hits cache (calls == 1)
                 os.environ["ANTIGRAVITY_AGY_BIN"] = str(fake_agy)
-                first = module.fetch_server_quota(force=True)
+                first = module.fetch_server_quota(force=True, activity_sig="10:1700000000.0")
                 self.assertEqual(first["status"], "ok")
+                self.assertEqual(first["ttl_sec"], 300)
+                self.assertEqual(first["activity_sig"], "10:1700000000.0")
                 self.assertEqual(len(first["groups"]), 2)
                 self.assertFalse(first["stale"])
                 self.assertEqual(int(count_file.read_text()), 1)
 
-                second = module.fetch_server_quota(force=False)
+                second = module.fetch_server_quota(force=False, activity_sig="10:1700000000.0")
                 self.assertEqual(second["status"], "ok")
                 self.assertEqual(int(count_file.read_text()), 1)
+
+                # Even AFTER 5-min TTL expires, if activity_sig is unchanged (no new session records), do NOT re-poll!
+                qpath = module._quota_cache_file_path()
+                raw_q = json.loads(qpath.read_text(encoding="utf-8"))
+                raw_q["fetched_at"] -= 600
+                raw_q["last_attempt_at"] -= 600
+                # Put reset times far in the future so reset-boundary trigger doesn't fire
+                for g in raw_q["groups"]:
+                    for b in g["buckets"]:
+                        if b.get("reset_time"):
+                            b["reset_time"] = "2099-01-01T00:00:00Z"
+                qpath.write_text(json.dumps(raw_q), encoding="utf-8")
+                module._QUOTA_MEM_CACHE = (None, None)
+
+                idle_after_ttl = module.fetch_server_quota(force=False, activity_sig="10:1700000000.0")
+                self.assertEqual(idle_after_ttl["status"], "ok")
+                self.assertEqual(int(count_file.read_text()), 1)
+
+                # Once a NEW local session record arrives (activity_sig changes) AND >=5m elapsed -> refreshes ONCE!
+                active_after_ttl = module.fetch_server_quota(force=False, activity_sig="11:1700000600.0")
+                self.assertEqual(active_after_ttl["status"], "ok")
+                self.assertEqual(active_after_ttl["activity_sig"], "11:1700000600.0")
+                self.assertEqual(int(count_file.read_text()), 2)
 
                 # Non-blocking read_cached_quota returns snapshot immediately
                 cached = module.read_cached_quota()
                 self.assertIsNotNone(cached)
                 self.assertEqual(len(cached["groups"]), 2)
 
-                # Transient failure on forced refresh preserves last good groups with stale=True and backoff
+                # Transient failure on forced refresh preserves last good groups with stale=True and 5-min backoff
                 mode_file.write_text("fail", encoding="utf-8")
-                failed = module.fetch_server_quota(force=True)
+                failed = module.fetch_server_quota(force=True, activity_sig="11:1700000600.0")
                 self.assertEqual(failed["status"], "ok")
                 self.assertEqual(len(failed["groups"]), 2)
                 self.assertTrue(failed["stale"])
                 self.assertFalse(failed["needs_refresh"])
-                self.assertEqual(int(count_file.read_text()), 2)
+                self.assertEqual(int(count_file.read_text()), 3)
 
                 # Non-forced call during backoff does NOT re-invoke agy
-                backoff = module.fetch_server_quota(force=False)
-                self.assertEqual(int(count_file.read_text()), 2)
+                backoff = module.fetch_server_quota(force=False, activity_sig="12:1700000700.0")
+                self.assertEqual(int(count_file.read_text()), 3)
                 self.assertTrue(backoff["stale"])
 
                 # MCP server exposes get_quota (<=60 chars), save_settings supports show_server_quota

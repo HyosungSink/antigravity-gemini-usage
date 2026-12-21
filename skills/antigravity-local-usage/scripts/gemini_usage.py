@@ -119,8 +119,8 @@ THINKING_SHORT_DECODE_MS = 1500
 TOOL_SHORT_DECODE_MS = 400
 MAX_TTFT_RATIO = 0.90
 QUOTA_CACHE_VERSION = 1
-QUOTA_TTL_SEC = 180
-QUOTA_FAIL_TTL_SEC = 120
+QUOTA_TTL_SEC = 300
+QUOTA_FAIL_TTL_SEC = 300
 QUOTA_UNAVAIL_TTL_SEC = 600
 QUOTA_TIMEOUT_SEC = 25
 
@@ -1352,13 +1352,80 @@ def read_cached_quota() -> dict[str, Any] | None:
     return _decorate_quota_snapshot(raw)
 
 
-def fetch_server_quota(force: bool = False) -> dict[str, Any]:
+def _records_activity_sig(records: list[dict[str, Any]]) -> str:
+    if not records:
+        return "0:0"
+    max_ts = 0.0
+    for r in records:
+        ts = r.get("ts")
+        if ts is None and r.get("time") is not None:
+            ts = r["time"].timestamp()
+        if ts is not None and ts > max_ts:
+            max_ts = float(ts)
+    return f"{len(records)}:{round(max_ts, 3)}"
+
+
+def _quota_reset_passed(raw: dict[str, Any], now_ts: float) -> bool:
+    if raw.get("status") != "ok":
+        return False
+    fetched_ts = float(raw.get("fetched_at") or 0)
+    for g in raw.get("groups") or []:
+        if not isinstance(g, dict):
+            continue
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            reset_str = b.get("reset_time") or ""
+            if frac is not None and float(frac) >= 0.999:
+                continue
+            if not reset_str:
+                continue
+            rt = parse_time(reset_str)
+            if rt is not None:
+                rt_ts = rt.timestamp()
+                if rt_ts <= now_ts and fetched_ts < rt_ts:
+                    return True
+    return False
+
+
+def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> dict[str, Any]:
     """Safely query server quota via official `agy usage --json` with disk caching."""
     now_ts = time.time()
     cached = _read_raw_quota_cache()
+    eff_sig = (activity_sig or "").strip()
     if not force and cached is not None:
         decorated = _decorate_quota_snapshot(cached, now_ts)
         if not decorated["needs_refresh"]:
+            return decorated
+        # No new local session records & no reset boundary crossed -> do NOT spin idly.
+        if (
+            cached.get("status") == "ok"
+            and eff_sig
+            and cached.get("activity_sig") == eff_sig
+            and not _quota_reset_passed(cached, now_ts)
+        ):
+            decorated["needs_refresh"] = False
+            decorated["stale"] = False
+            return decorated
+
+    if not eff_sig:
+        try:
+            all_recs, _, _, _ = _DEFAULT_STORE.load()
+            eff_sig = _records_activity_sig(all_recs)
+        except Exception:
+            eff_sig = ""
+        if (
+            not force
+            and cached is not None
+            and cached.get("status") == "ok"
+            and eff_sig
+            and cached.get("activity_sig") == eff_sig
+            and not _quota_reset_passed(cached, now_ts)
+        ):
+            decorated = _decorate_quota_snapshot(cached, now_ts)
+            decorated["needs_refresh"] = False
+            decorated["stale"] = False
             return decorated
 
     now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1373,6 +1440,7 @@ def fetch_server_quota(force: bool = False) -> dict[str, Any]:
             "fetched_at_iso": now_iso,
             "last_attempt_at": round(now_ts, 3),
             "ttl_sec": QUOTA_UNAVAIL_TTL_SEC,
+            "activity_sig": eff_sig,
             "groups": [],
         }
         _write_quota_cache(result)
@@ -1409,6 +1477,7 @@ def fetch_server_quota(force: bool = False) -> dict[str, Any]:
             "last_attempt_at": round(done_ts, 3),
             "ttl_sec": QUOTA_TTL_SEC,
             "elapsed_ms": elapsed_ms,
+            "activity_sig": eff_sig,
             "description": parsed.get("description", ""),
             "summary_text": parsed.get("summary_text", ""),
             "groups": parsed.get("groups", []),
@@ -1439,6 +1508,7 @@ def fetch_server_quota(force: bool = False) -> dict[str, Any]:
         "last_attempt_at": round(done_ts, 3),
         "ttl_sec": ttl_sec,
         "elapsed_ms": elapsed_ms,
+        "activity_sig": eff_sig,
         "groups": [],
     }
     _write_quota_cache(result)
@@ -1547,6 +1617,7 @@ class UsageStore:
         self._dedup_links_sig: tuple[tuple[str, int, int], ...] | None = None
         self._gemini_sorted: list[dict[str, Any]] = []
         self._gemini_ts: list[float] = []
+        self._activity_sig: str = "0:0"
         self._data_bounds: dict[str, str] | None = None
         self._data_bounds_by_source: dict[str, dict[str, str]] = {}
         self._heatmap_cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1774,6 +1845,7 @@ class UsageStore:
         result = (records, len(files), errors, side_duplicates)
         self._dedup_cache = result
         self._dedup_links_sig = self._links_sig
+        self._activity_sig = _records_activity_sig(records)
         gemini_recs = [r for r in records if r["model"].startswith("gemini")]
         for r in gemini_recs:
             if "ts" not in r:
@@ -1842,6 +1914,7 @@ class UsageStore:
             offset=offset,
             req_model=req_model,
             req_query=req_query,
+            activity_sig=self._activity_sig,
         )
 
 
@@ -2400,6 +2473,7 @@ def serialize_report(
     offset: int = 0,
     req_model: str | None = None,
     req_query: str | None = None,
+    activity_sig: str | None = None,
 ) -> dict[str, Any]:
     reqs = data["requests"]
     model_filter = (req_model or "").strip()
@@ -2447,6 +2521,7 @@ def serialize_report(
         "files": files,
         "errors": errors,
         "side_question_duplicates": side_duplicates,
+        "activity_sig": activity_sig if activity_sig is not None else _records_activity_sig(data["requests"]),
         "settings": ui_settings,
         "quota": cached_quota,
     }
@@ -2622,12 +2697,19 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--quota", action="store_true", help="Query cached/live server quota via official agy CLI")
     parser.add_argument("--force", action="store_true", help="Bypass quota cache TTL when used with --quota")
+    parser.add_argument("--activity-sig", default=None, help="Optional local session activity signature for quota caching")
     parser.add_argument("--worker", action="store_true", help="Run persistent stdin/stdout JSON worker")
     args = parser.parse_args()
     if args.worker:
         return run_worker()
     if args.quota:
-        print(json.dumps(fetch_server_quota(force=args.force), ensure_ascii=False, separators=(",", ":")))
+        print(
+            json.dumps(
+                fetch_server_quota(force=args.force, activity_sig=args.activity_sig),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
         return 0
     eff_period = load_ui_settings().get("default_period", "7d") if args.period == "default" else args.period
     if args.as_json:

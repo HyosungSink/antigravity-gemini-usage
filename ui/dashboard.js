@@ -375,7 +375,7 @@ const I18N = {
       autoRefreshOff: "关闭",
       autoRefreshSec: (n) => `${n} 秒`,
       serverQuotaLabel: "服务端剩余额度显示",
-      serverQuotaDesc: "在「估算费用」卡片内后台异步调用官方 agy usage --json 展示 Gemini 与 Claude/GPT 5 小时/周剩余额度（3 分钟缓存，不碰凭据、不阻塞首屏；未装新版 agy CLI 时自动隐藏）",
+      serverQuotaDesc: "在「估算费用」卡片内后台异步调用官方 agy usage --json 展示 Gemini 与 Claude/GPT 5 小时/周剩余额度（5 分钟间隔，仅在有新增会话记录时自动刷新，无新增时只刷一次不空转；零凭据接触、不阻塞首屏）",
       quotaStatusOk: (tStr) => `已连接 agy CLI${tStr ? ` · 上次更新 ${tStr}` : ""}`,
       quotaStatusLoading: "正在后台调用 agy usage 查询…",
       quotaStatusMissing: "未检测到 agy CLI，已自动隐藏",
@@ -585,7 +585,7 @@ const I18N = {
       autoRefreshOff: "Off",
       autoRefreshSec: (n) => `${n}s`,
       serverQuotaLabel: "Server quota display",
-      serverQuotaDesc: "Asynchronously runs official `agy usage --json` in the background (3-min cache, zero credential access, non-blocking) to show Gemini & Claude/GPT 5h/weekly quota inside the Cost card; hides automatically if unavailable",
+      serverQuotaDesc: "Asynchronously runs official `agy usage --json` in the background (5-min interval; refreshes once and only re-fetches when new local requests occur — zero idle polling, zero credential access, non-blocking)",
       quotaStatusOk: (tStr) => `Connected via agy CLI${tStr ? ` · Updated ${tStr}` : ""}`,
       quotaStatusLoading: "Querying agy usage in background…",
       quotaStatusMissing: "agy CLI not found — hidden automatically",
@@ -951,6 +951,7 @@ export function createUsageDashboard(mount, adapter) {
 
   let fetchSeq = 0;
   let quotaFetchSeq = 0;
+  let quotaBootSynced = false;
   let saveSeq = 0;
   let savedBadgeTimer = null;
   let pageFetchTimer = null;
@@ -1067,15 +1068,59 @@ export function createUsageDashboard(mount, adapter) {
     return false;
   }
 
+  function hasPassedQuotaReset(quota) {
+    if (!quota || quota.status !== "ok" || !Array.isArray(quota.groups)) return false;
+    const fetchedMs = Number(quota.fetched_at || 0) * 1000;
+    const nowMs = Date.now();
+    for (const g of quota.groups) {
+      for (const b of g.buckets || []) {
+        const frac = Number(b.remaining_fraction ?? 1);
+        if (frac >= 0.999 || !b.reset_time) continue;
+        const resetMs = Date.parse(b.reset_time);
+        if (Number.isFinite(resetMs) && resetMs <= nowMs && fetchedMs < resetMs) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function quotaNeedsRefresh() {
     if (!state.settings.show_server_quota || !adapter.fetchQuota) return false;
     if (state.quotaLoading) return false;
     const q = state.quota;
     if (!q) return true;
+    const nowSec = Date.now() / 1000;
     const attemptTs = Number(q.last_attempt_at || q.fetched_at || 0);
-    const ttlSec = Number(q.ttl_sec || 180);
-    if (!attemptTs) return true;
-    return (Date.now() / 1000) - attemptTs >= ttlSec;
+    const ttlSec = Number(q.ttl_sec || 300);
+    // Strictly respect 5-minute cooldown (or 10-minute unavailable backoff)
+    if (attemptTs > 0 && nowSec - attemptTs < ttlSec) {
+      quotaBootSynced = true;
+      return false;
+    }
+    // Never keep retrying missing/outdated CLI while open
+    if (q.status === "unavailable") {
+      return !quotaBootSynced;
+    }
+    const curSig = state.data?.activity_sig || "";
+    const cachedSig = q.activity_sig || "";
+    // If we already fetched once for the exact same local session activity and no reset
+    // boundary has crossed, stay idle (zero redundant polling — even across reopens).
+    if (q.status === "ok" && curSig && cachedSig && curSig === cachedSig && !hasPassedQuotaReset(q)) {
+      quotaBootSynced = true;
+      return false;
+    }
+    // Refresh once when stale on first check (e.g. cache predates activity_sig) or after error backoff
+    if (!quotaBootSynced) {
+      return true;
+    }
+    if (curSig && (!cachedSig || curSig !== cachedSig)) {
+      return true;
+    }
+    if (hasPassedQuotaReset(q)) {
+      return true;
+    }
+    return false;
   }
 
   function updateQuotaViewsInPlace() {
@@ -1110,10 +1155,12 @@ export function createUsageDashboard(mount, adapter) {
     if (!adapter.fetchQuota || !state.settings.show_server_quota) return;
     if (state.quotaLoading && !force) return;
     const seq = ++quotaFetchSeq;
+    quotaBootSynced = true;
     state.quotaLoading = true;
     updateQuotaViewsInPlace();
+    const activitySig = state.data?.activity_sig || "";
     try {
-      const res = await adapter.fetchQuota({ force });
+      const res = await adapter.fetchQuota({ force, activitySig });
       if (seq !== quotaFetchSeq) return;
       if (res && typeof res === "object") {
         state.quota = res;
@@ -1125,7 +1172,8 @@ export function createUsageDashboard(mount, adapter) {
           status: "error",
           reason: "fetch_failed",
           last_attempt_at: Date.now() / 1000,
-          ttl_sec: 120,
+          ttl_sec: 300,
+          activity_sig: activitySig,
           groups: [],
         };
       } else {
@@ -1133,7 +1181,7 @@ export function createUsageDashboard(mount, adapter) {
           ...state.quota,
           stale: true,
           last_attempt_at: Date.now() / 1000,
-          ttl_sec: 120,
+          ttl_sec: 300,
         };
       }
     } finally {
