@@ -964,7 +964,9 @@ button {
   border-color: var(--accent-border);
 }
 
-.cache-model-row .elem-tile-xs {
+.cache-model-row .elem-tile-xs,
+.cache-model-row .elem-tile-sm {
+  margin: 0;
   flex: none;
 }
 
@@ -1576,7 +1578,7 @@ button {
 }
 
 .model-pill-btn.has-tile {
-  padding: 3px 10px 3px 5px;
+  padding: 2.5px 10px 2.5px 6px;
 }
 
 .model-pill-btn:hover {
@@ -1811,13 +1813,27 @@ table.req-table tbody tr:last-child td {
 }
 
 .elem-tile-xs {
-  width: 19px;
-  height: 19px;
-  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  border-radius: 5.5px;
+}
+
+.elem-tile-xs .elem-num {
+  top: 1.5px;
+  left: 2.5px;
+  font-size: 6px;
 }
 
 .elem-tile-xs .elem-sym {
   font-size: 9.5px;
+  margin-top: 4.5px;
+}
+
+.elem-tile-xs .elem-trial-dot {
+  top: 2px;
+  right: 2px;
+  width: 3.5px;
+  height: 3.5px;
 }
 
 .elem-tile-sm {
@@ -1835,7 +1851,7 @@ table.req-table tbody tr:last-child td {
 
 .elem-tile-sm .elem-sym {
   font-size: 10.5px;
-  margin-top: 4px;
+  margin-top: 5px;
 }
 
 .elem-tile-tile {

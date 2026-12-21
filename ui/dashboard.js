@@ -168,8 +168,8 @@ function shortModelLabel(modelName) {
 
 function renderElementTile(el, { size = "tile", title = "" } = {}) {
   const tip = title || el.model || `${el.num} ${el.name}`;
-  const numHtml = size !== "xs" ? `<span class="elem-num">${el.num}</span>` : "";
-  const trialDot = el.isTrial && size !== "xs" ? `<span class="elem-trial-dot" aria-hidden="true"></span>` : "";
+  const numHtml = `<span class="elem-num">${el.num}</span>`;
+  const trialDot = el.isTrial ? `<span class="elem-trial-dot" aria-hidden="true"></span>` : "";
   return `<span class="elem-tile elem-tile-${size} ${el.theme}${el.isTrial ? " is-trial" : ""}" title="${esc(tip)}" aria-label="${esc(tip)}">${numHtml}<span class="elem-sym">${esc(el.sym)}</span>${trialDot}</span>`;
 }
 
@@ -2196,11 +2196,11 @@ export function createUsageDashboard(mount, adapter) {
           </div>`;
     }
 
-    const renderLead = (m) => {
+    const renderLead = (m, tileSize = "xs") => {
       const el = parseModelElement(m.model);
       const color = hashColor(m.model);
       if (mode !== "text" && el) {
-        const tile = renderElementTile(el, { size: "xs", title: m.model });
+        const tile = renderElementTile(el, { size: tileSize, title: m.model });
         const extra = mode === "element_name"
           ? `<span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`
           : el.variantTag
@@ -2223,7 +2223,7 @@ export function createUsageDashboard(mount, adapter) {
           const tip = tr.kpi.cacheModelTip(m.model, pct(mHit), compact(m.cache_read || 0), compact(mDen));
           return `
             <button class="cache-model-row${isSel ? " selected" : ""}" type="button" data-cache-model="${esc(m.model)}" title="${esc(tip)}">
-              ${renderLead(m)}
+              ${renderLead(m, "sm")}
               <span class="cache-mini-bar"><span class="cache-mini-fill${tier}" style="width:${mPctVal.toFixed(1)}%"></span></span>
               <span class="cache-model-pct${tier}">${esc(pct(mHit, 1))}</span>
             </button>`;
@@ -2240,7 +2240,7 @@ export function createUsageDashboard(mount, adapter) {
           const tip = tr.kpi.cacheModelTip(m.model, pct(mHit), compact(m.cache_read || 0), compact(mDen));
           return `
             <button class="cache-model-chip${isSel ? " selected" : ""}" type="button" data-cache-model="${esc(m.model)}" title="${esc(tip)}">
-              ${renderLead(m)}
+              ${renderLead(m, "xs")}
               <span class="cache-chip-val${tier}">${esc(pct(mHit, 1))}</span>
             </button>`;
         })
