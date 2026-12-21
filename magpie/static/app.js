@@ -294,7 +294,7 @@
           </div>
           ${k}
         </div>
-      </section>`}function Vs(){let a=me(),t=a.settings,o=e.settings,n="";e.settingsSaveState==="saving"?n=`<span class="saved-badge saving">${i(t.saving)}</span>`:e.settingsSaveState==="saved"?n=`<span class="saved-badge saved">${Te.check}<span>${i(t.saved)}</span></span>`:e.settingsSaveState==="error"&&(n=`<span class="saved-badge error" title="${i(e.settingsSaveError)}">${i(t.saveError)}</span>`);let d=[{model:"gemini-4-hydrogen",effort:"xhigh"},{model:"gemini-4-neon",effort:"high"},{model:"gemini-4-helium",effort:"medium"},{model:"gemini-4-argon-trial",effort:"low"}].map(c=>`<div class="preview-sample-row">${is(c)}</div>`).join(""),u=ca.map(c=>`
+      </section>`}function Vs(){let a=me(),t=a.settings,o=e.settings,n="";e.settingsSaveState==="saving"?n=`<span class="saved-badge saving">${i(t.saving)}</span>`:e.settingsSaveState==="saved"?n=`<span class="saved-badge saved">${Te.check}<span>${i(t.saved)}</span></span>`:e.settingsSaveState==="error"&&(n=`<span class="saved-badge error" title="${i(e.settingsSaveError)}">${i(t.saveError)}</span>`);let d=[{model:"gemini-4-hydrogen",effort:"xhigh"},{model:"gemini-4-neon",effort:"high"},{model:"gemini-4-helium",effort:"medium"},{model:"gemini-4-argon",effort:"low"}].map(c=>`<div class="preview-sample-row">${is(c)}</div>`).join(""),u=ca.map(c=>`
           <div class="periodic-legend-item" title="${i(`gemini-4-${c.key}`)}">
             ${it(c,{size:"md",title:`#${c.num} ${c.name} (gemini-4-${c.key})`})}
             <span class="periodic-legend-name">${i(c.name)}</span>

@@ -3784,7 +3784,7 @@ export function createUsageDashboard(mount, adapter) {
       { model: "gemini-4-hydrogen", effort: "xhigh" },
       { model: "gemini-4-neon", effort: "high" },
       { model: "gemini-4-helium", effort: "medium" },
-      { model: "gemini-4-argon-trial", effort: "low" },
+      { model: "gemini-4-argon", effort: "low" },
     ];
     const previewCellsHtml = previewSamples
       .map((sample) => `<div class="preview-sample-row">${renderRequestModelCell(sample)}</div>`)

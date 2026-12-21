@@ -3311,7 +3311,7 @@ container holding the app. Specify either width or maxWidth, and either height o
           </div>
           ${B}
         </div>
-      </section>`}function U_(){let p=at(),d=p.settings,b=o.settings,$="";o.settingsSaveState==="saving"?$=`<span class="saved-badge saving">${m(d.saving)}</span>`:o.settingsSaveState==="saved"?$=`<span class="saved-badge saved">${Ot.check}<span>${m(d.saved)}</span></span>`:o.settingsSaveState==="error"&&($=`<span class="saved-badge error" title="${m(o.settingsSaveError)}">${m(d.saveError)}</span>`);let w=[{model:"gemini-4-hydrogen",effort:"xhigh"},{model:"gemini-4-neon",effort:"high"},{model:"gemini-4-helium",effort:"medium"},{model:"gemini-4-argon-trial",effort:"low"}].map(S=>`<div class="preview-sample-row">${xh(S)}</div>`).join(""),z=E0.map(S=>`
+      </section>`}function U_(){let p=at(),d=p.settings,b=o.settings,$="";o.settingsSaveState==="saving"?$=`<span class="saved-badge saving">${m(d.saving)}</span>`:o.settingsSaveState==="saved"?$=`<span class="saved-badge saved">${Ot.check}<span>${m(d.saved)}</span></span>`:o.settingsSaveState==="error"&&($=`<span class="saved-badge error" title="${m(o.settingsSaveError)}">${m(d.saveError)}</span>`);let w=[{model:"gemini-4-hydrogen",effort:"xhigh"},{model:"gemini-4-neon",effort:"high"},{model:"gemini-4-helium",effort:"medium"},{model:"gemini-4-argon",effort:"low"}].map(S=>`<div class="preview-sample-row">${xh(S)}</div>`).join(""),z=E0.map(S=>`
           <div class="periodic-legend-item" title="${m(`gemini-4-${S.key}`)}">
             ${Lr(S,{size:"md",title:`#${S.num} ${S.name} (gemini-4-${S.key})`})}
             <span class="periodic-legend-name">${m(S.name)}</span>

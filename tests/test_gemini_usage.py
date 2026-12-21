@@ -338,12 +338,12 @@ class UsageTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "get_gemini_usage_data",
-                            "arguments": {"period": "all", "model": "gemini-4-argon-trial", "limit": 250},
+                            "arguments": {"period": "all", "model": "gemini-4-argon", "limit": 250},
                         },
                     })
                     fc = filtered_call["result"]["structuredContent"]
-                    self.assertEqual(fc["requests_filter"]["model"], "gemini-4-argon-trial")
-                    self.assertTrue(all(r["model"] == "gemini-4-argon-trial" for r in fc["requests"]))
+                    self.assertEqual(fc["requests_filter"]["model"], "gemini-4-argon")
+                    self.assertTrue(all(r["model"] == "gemini-4-argon" for r in fc["requests"]))
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)
@@ -683,7 +683,7 @@ class UsageTests(unittest.TestCase):
                     "thinking": "brief plan",
                     "tool_calls": [{"name": "read_file"}],
                 },
-                # 2. Rolled-back call with same raw_model -> inherits gemini-4-argon-trial (no model split!)
+                # 2. Rolled-back call with same raw_model -> inherits served model gemini-4-argon-exp (no model split!)
                 {
                     "step_index": 2,
                     "source": "MODEL",
@@ -721,7 +721,7 @@ class UsageTests(unittest.TestCase):
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
             con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
-            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (fb(1, fb(19, b"gemini-4-argon-trial")),))
+            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (fb(1, fb(19, b"gemini-4-argon-exp")),))
             # Step 1: ttft=9.8s, dur=10.0s (dec=200ms)
             con.execute("INSERT INTO steps VALUES (1, 15, ?)", (step_blob((t_base, 0), (t_base + 9, 800_000_000), (t_base + 10, 0), 1000, 500, 5000, "r-tool-think", 0),))
             # Step 3: normal streamed call (ttft=2s, dur=4s -> dec=2s -> 200 tok/s)
@@ -753,12 +753,12 @@ class UsageTests(unittest.TestCase):
             self.assertTrue(recs[0]["speed_e2e"])
             self.assertEqual(recs[0]["ttft_ms"], 0)
             self.assertAlmostEqual(recs[0]["speed"], 50.0, places=1)
-            # Step 2 (rolled-back gemini-4-argon-medium) reused same-conversation served model gemini-4-argon-trial!
-            self.assertEqual(recs[1]["model"], "gemini-4-argon-trial")
+            # Step 2 (rolled-back gemini-4-argon-medium) reused same-conversation served model gemini-4-argon-exp!
+            self.assertEqual(recs[1]["model"], "gemini-4-argon-exp")
             # Step 3 (normal streamed) kept 200 tok/s and speed_e2e=False
             self.assertFalse(recs[2]["speed_e2e"])
             self.assertAlmostEqual(recs[2]["speed"], 200.0, places=1)
-            self.assertEqual(recs[2]["model"], "gemini-4-argon-trial")
+            self.assertEqual(recs[2]["model"], "gemini-4-argon-exp")
 
             # Deterministic global dedup keeps earliest-started conversation regardless of list order!
             t1 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
@@ -852,7 +852,11 @@ class UsageTests(unittest.TestCase):
                 self.assertAlmostEqual(module.record_cost("gemini-4-helium", 100_000, 10_000, 50_000, 0), 0.22875, places=6)
                 self.assertAlmostEqual(module.record_cost("gemini-4-helium", 250_000, 10_000, 50_000, 0), 0.45375, places=6)
 
-                # Underlying pricing aliases for flash-worker (Hydrogen) and orchestrator (Argon)
+                # Underlying model aliases merge cleanly into canonical base models
+                self.assertEqual(module.normalize_model("gemini-flash-worker-agy"), "gemini-4-hydrogen")
+                self.assertEqual(module.normalize_model("gemini-pro-orchestrator-g1-pro"), "gemini-4-argon")
+                self.assertEqual(module.normalize_model("gemini-4-argon-trial"), "gemini-4-argon")
+                self.assertEqual(module.normalize_model("gemini-4-neon-trial"), "gemini-4-neon")
                 self.assertEqual(
                     module.record_cost("gemini-flash-worker-agy", 100_000, 10_000, 50_000, 0),
                     module.record_cost("gemini-4-hydrogen", 100_000, 10_000, 50_000, 0),

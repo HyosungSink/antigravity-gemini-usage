@@ -95,6 +95,7 @@ EFFORT_SUFFIX = re.compile(
     re.I,
 )
 DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
+TRIAL_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-trial$", re.I)
 DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "gemini-neon": "gemini-4-neon",
     "gemini-hydrogen": "gemini-4-hydrogen",
@@ -108,10 +109,13 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "orchestrator-(hydrogen)": "gemini-4-hydrogen",
     "orchestrator-(helium)": "gemini-4-helium",
     "orchestrator-(titanium)": "gemini-4-titanium",
+    "gemini-flash-worker-agy": "gemini-4-hydrogen",
+    "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
+    "gemini-4-argon-trial": "gemini-4-argon",
 }
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -155,6 +159,9 @@ def normalize_model(raw: Any) -> str:
     model = re.sub(r"\s+", "-", text)
     if model in DISPLAY_MODEL_ALIASES:
         return DISPLAY_MODEL_ALIASES[model]
+    trial_match = TRIAL_SUFFIX.match(model)
+    if trial_match:
+        model = trial_match.group(1)
     match = DEPLOYMENT_SUFFIX.match(model)
     return match.group(1) if match else model
 
