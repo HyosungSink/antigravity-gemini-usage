@@ -274,12 +274,15 @@ const I18N = {
     chartArea: "折线图",
     modeCumulative: "累计",
     modePerCall: "单次",
+    cacheYZoom: "高区展开",
+    cacheYLinear: "等比例",
     scaleActive: "压缩空闲",
     scaleLinear: "真实时间",
     badgeCumulative: (n) => `${n} 个请求点 · 累加累计`,
     badgePerCall: (n) => `${n} 个请求点 · 逐次用量`,
     badgeInstant: (n) => `${n} 个计时点 · 逐请求瞬时`,
     badgeCacheHit: (n) => `${n} 个请求点 · 逐请求命中率`,
+    badgeCacheHitZoom: (n) => `${n} 个请求点 · 90–100% 展开`,
     badgeReqBar: (n) => `${n} 次请求 · 活跃密度`,
     idleFolded: (n) => `已折叠 ${n} 段空闲`,
     avgRef: (v) => `均值 ${v}`,
@@ -495,12 +498,15 @@ const I18N = {
     chartArea: "Line chart",
     modeCumulative: "Cumulative",
     modePerCall: "Per call",
+    cacheYZoom: "Focus 90%+",
+    cacheYLinear: "Linear",
     scaleActive: "Active time",
     scaleLinear: "Wall clock",
     badgeCumulative: (n) => `${n} points · Cumulative`,
     badgePerCall: (n) => `${n} points · Per request`,
     badgeInstant: (n) => `${n} timed · Instantaneous`,
     badgeCacheHit: (n) => `${n} points · Per-request hit rate`,
+    badgeCacheHitZoom: (n) => `${n} points · 90–100% expanded`,
     badgeReqBar: (n) => `${n} reqs · Density`,
     idleFolded: (n) => `${n} idle gaps folded`,
     avgRef: (v) => `Avg ${v}`,
@@ -965,6 +971,7 @@ export function createUsageDashboard(mount, adapter) {
     rangeOpen: adapter.initialPeriod === "custom",
     metric: "tokens",
     additiveMode: initialSettings.default_additive_mode, // "cumulative" | "per_call"
+    cacheYScale: "zoom", // "zoom" (90-100% expanded) | "linear"
     xScale: initialSettings.default_x_scale, // "active" | "linear"
     chartType: "area",
     heatmapMetric: "tokens",
@@ -2510,7 +2517,12 @@ export function createUsageDashboard(mount, adapter) {
            <button class="seg-btn${state.additiveMode === "cumulative" ? " active" : ""}" data-addmode="cumulative">${esc(tr.modeCumulative)}</button>
            <button class="seg-btn${state.additiveMode === "per_call" ? " active" : ""}" data-addmode="per_call">${esc(tr.modePerCall)}</button>
          </div>`
-      : "";
+      : metric === "cache_hit"
+        ? `<div class="seg">
+             <button class="seg-btn${state.cacheYScale === "zoom" ? " active" : ""}" data-cacheyscale="zoom">${esc(tr.cacheYZoom)}</button>
+             <button class="seg-btn${state.cacheYScale === "linear" ? " active" : ""}" data-cacheyscale="linear">${esc(tr.cacheYLinear)}</button>
+           </div>`
+        : "";
 
     const decoded = getDecodedSeries(data);
     let activePointCount = 0;
@@ -2532,8 +2544,9 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
     let badgeText = "";
-    if (metric === "cache_hit") badgeText = tr.badgeCacheHit(activePointCount);
-    else if (isInstant) badgeText = tr.badgeInstant(activePointCount);
+    if (metric === "cache_hit") {
+      badgeText = state.cacheYScale === "zoom" ? tr.badgeCacheHitZoom(activePointCount) : tr.badgeCacheHit(activePointCount);
+    } else if (isInstant) badgeText = tr.badgeInstant(activePointCount);
     else if (metric === "requests" && state.chartType === "bar") badgeText = tr.badgeReqBar(activePointCount);
     else if (state.chartType === "bar" || (supportsPerCallToggle && state.additiveMode === "per_call")) badgeText = tr.badgePerCall(activePointCount);
     else badgeText = tr.badgeCumulative(activePointCount);
@@ -2770,8 +2783,9 @@ export function createUsageDashboard(mount, adapter) {
     if (pillEl) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
-      if (metric === "cache_hit") modeLabel = tr.badgeCacheHit(M);
-      else if (isInstant) modeLabel = tr.badgeInstant(M);
+      if (metric === "cache_hit") {
+        modeLabel = state.cacheYScale === "zoom" ? tr.badgeCacheHitZoom(M) : tr.badgeCacheHit(M);
+      } else if (isInstant) modeLabel = tr.badgeInstant(M);
       else if (metric === "requests" && state.chartType === "bar") modeLabel = tr.badgeReqBar(M);
       else if (state.chartType === "bar" || ((metric === "tokens" || metric === "cost") && state.additiveMode === "per_call")) modeLabel = tr.badgePerCall(M);
       else modeLabel = tr.badgeCumulative(M);
@@ -2904,11 +2918,35 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
+    const isCacheZoom = metric === "cache_hit" && state.cacheYScale === "zoom";
+    const CACHE_ZOOM_STOPS = [
+      { v: 0, p: 0.0 },
+      { v: 90, p: 0.2 },
+      { v: 95, p: 0.4 },
+      { v: 98, p: 0.6 },
+      { v: 99, p: 0.8 },
+      { v: 100, p: 1.0 },
+    ];
     const { yMax, yTicks } = metric === "cache_hit"
-      ? { yMax: 100, yTicks: 4 }
+      ? { yMax: 100, yTicks: isCacheZoom ? 5 : 4 }
       : computeNiceYAxis(yCeilingRaw, { integerOnly: metric === "requests" });
+    const yTickValues = isCacheZoom
+      ? CACHE_ZOOM_STOPS.map((s) => s.v)
+      : Array.from({ length: yTicks + 1 }, (_, i) => (yMax / yTicks) * i);
     const yFor = (v) => {
       const clamped = Math.min(yMax, Math.max(0, v));
+      if (isCacheZoom) {
+        let p = 0;
+        for (let k = 1; k < CACHE_ZOOM_STOPS.length; k++) {
+          const a = CACHE_ZOOM_STOPS[k - 1];
+          const b = CACHE_ZOOM_STOPS[k];
+          if (clamped <= b.v) {
+            p = a.p + ((clamped - a.v) / (b.v - a.v)) * (b.p - a.p);
+            break;
+          }
+        }
+        return baseY - p * plotH;
+      }
       return baseY - (clamped / yMax) * plotH;
     };
 
@@ -2985,18 +3023,35 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // 2. Horizontal gridlines + Y ticks
+    // 2. Horizontal gridlines + Y ticks (with subtle compressed low-zone shading for Cache Hit zoom mode)
+    if (isCacheZoom) {
+      const y90 = Math.round(yFor(90)) + 0.5;
+      ctx.save();
+      ctx.fillStyle = "rgba(128, 138, 160, 0.048)";
+      ctx.fillRect(padL, y90, plotW, baseY - y90);
+      // Subtle Y-axis scale-break notch between 0% and 90%
+      const midBreakY = (y90 + baseY) / 2;
+      ctx.strokeStyle = hexToRgba(cMuted, 0.5);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL - 5, midBreakY - 0.5);
+      ctx.lineTo(padL + 1, midBreakY - 3.5);
+      ctx.moveTo(padL - 5, midBreakY + 3.5);
+      ctx.lineTo(padL + 1, midBreakY + 0.5);
+      ctx.stroke();
+      ctx.restore();
+    }
     ctx.font = `11px ${cFont}`;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (let i = 0; i <= yTicks; i++) {
-      const val = (yMax / yTicks) * i;
+    for (let i = 0; i < yTickValues.length; i++) {
+      const val = yTickValues[i];
       const y = Math.round(yFor(val)) + 0.5;
       ctx.save();
       ctx.beginPath();
-      ctx.strokeStyle = cGrid;
+      ctx.strokeStyle = isCacheZoom && i === 1 ? hexToRgba(cMuted, 0.32) : cGrid;
       ctx.lineWidth = 1;
-      if (i > 0) ctx.setLineDash([3, 3]);
+      if (i > 0) ctx.setLineDash(isCacheZoom && i === 1 ? [4, 3] : [3, 3]);
       ctx.moveTo(padL, y);
       ctx.lineTo(W - padR, y);
       ctx.stroke();
@@ -3440,7 +3495,7 @@ export function createUsageDashboard(mount, adapter) {
         const mainVal = metric === "speed"
           ? fmtSpeed(s.ys[idx], state.lang)
           : metric === "cache_hit"
-            ? `${s.ys[idx].toFixed(1)}%`
+            ? `${s.ys[idx].toFixed(2)}%`
             : fmtSec(s.ys[idx], state.lang);
         detailRows =
           `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(mainVal)}</span></div>` +
@@ -4150,6 +4205,16 @@ export function createUsageDashboard(mount, adapter) {
         const next = btn.getAttribute("data-addmode");
         if (next && next !== state.additiveMode) {
           state.additiveMode = next;
+          updateAnalyticsOnly();
+        }
+      });
+    });
+
+    card.querySelectorAll("[data-cacheyscale]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-cacheyscale");
+        if (next && next !== state.cacheYScale) {
+          state.cacheYScale = next;
           updateAnalyticsOnly();
         }
       });
