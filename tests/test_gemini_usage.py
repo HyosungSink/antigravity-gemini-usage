@@ -175,6 +175,15 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(empty_agg["series"]["ch"], [])
         self.assertEqual(empty_agg["series"]["dur"], [])
 
+        # Verify 1h rolling window keeps records within last 60m and excludes older same-day records
+        now_dt = datetime.now().astimezone()
+        recent_rec = make(now_dt - timedelta(minutes=20), 20, 88.0)
+        old_rec = make(now_dt - timedelta(minutes=90), 21, 77.0)
+        h1_agg = module.aggregate([old_rec, recent_rec], "1h", "all")
+        self.assertEqual(h1_agg["period"], "1h")
+        self.assertEqual(h1_agg["totals"]["requests"], 1)
+        self.assertEqual(h1_agg["series"]["sp"], [88])
+
         single = module.aggregate(records, "custom", "all", start_date="2026-12-12", end_date="2026-12-12")
         self.assertEqual(single["totals"]["requests"], 1)
         self.assertEqual(single["series"]["count"], 1)

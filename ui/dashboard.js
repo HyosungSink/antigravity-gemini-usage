@@ -68,7 +68,7 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   if (raw.lang === "auto" || raw.lang === "zh" || raw.lang === "en") {
     out.lang = raw.lang;
   }
-  if (raw.default_period === "today" || raw.default_period === "7d" || raw.default_period === "30d" || raw.default_period === "all") {
+  if (raw.default_period === "1h" || raw.default_period === "today" || raw.default_period === "7d" || raw.default_period === "30d" || raw.default_period === "all") {
     out.default_period = raw.default_period;
   }
   if (raw.rows_per_page !== undefined && raw.rows_per_page !== null && typeof raw.rows_per_page !== "boolean") {
@@ -214,7 +214,7 @@ const I18N = {
     autoRefreshTip: (s) => (s > 0 ? `每 ${s} 秒自动静默刷新（切回前台时也会自动同步）` : "自动刷新已关闭（可点击刷新按钮或在设置页开启）"),
     loading: "正在读取本地会话…",
     refresh: "刷新",
-    periods: { today: "今天", "7d": "近 7 天", "30d": "近 30 天", all: "全部", custom: "自定义" },
+    periods: { "1h": "近 1 小时", today: "今天", "7d": "近 7 天", "30d": "近 30 天", all: "全部", custom: "自定义" },
     rangeStart: "起始日期",
     rangeEnd: "结束日期",
     rangeApply: "应用范围",
@@ -447,7 +447,7 @@ const I18N = {
     autoRefreshTip: (s) => (s > 0 ? `Auto-refreshes silently every ${s}s (and when returning to foreground)` : "Auto-refresh is off (use Refresh or enable in Settings)"),
     loading: "Reading local sessions…",
     refresh: "Refresh",
-    periods: { today: "Today", "7d": "7D", "30d": "30D", all: "All", custom: "Custom" },
+    periods: { "1h": "1H", today: "Today", "7d": "7D", "30d": "30D", all: "All", custom: "Custom" },
     rangeStart: "From",
     rangeEnd: "To",
     rangeApply: "Apply",
@@ -1431,7 +1431,7 @@ export function createUsageDashboard(mount, adapter) {
     const hh = String(d.getHours()).padStart(2, "0");
     const mm = String(d.getMinutes()).padStart(2, "0");
     const ss = String(d.getSeconds()).padStart(2, "0");
-    const singleDay = state.period === "today" || (state.period === "custom" && state.data && state.data.start_date === state.data.end_date);
+    const singleDay = state.period === "today" || ((state.period === "1h" || state.period === "custom") && state.data && state.data.start_date === state.data.end_date);
     if (singleDay) return `${hh}:${mm}:${ss}`;
     const mo = String(d.getMonth() + 1).padStart(2, "0");
     const da = String(d.getDate()).padStart(2, "0");
@@ -4138,7 +4138,7 @@ export function createUsageDashboard(mount, adapter) {
               <div class="settings-row-desc">${esc(st.defaultPeriodDesc)}</div>
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.defaultPeriodLabel)}">
-              ${["today", "7d", "30d", "all"]
+              ${["1h", "today", "7d", "30d", "all"]
                 .map((p) => `<button class="seg-btn${cfg.default_period === p ? " active" : ""}" data-setting="default_period" data-value="${p}">${esc(tr.periods[p])}</button>`)
                 .join("")}
             </div>
@@ -4309,7 +4309,7 @@ export function createUsageDashboard(mount, adapter) {
           ? data.start_date.slice(5).replace("-", "/")
           : `${data.start_date.slice(5).replace("-", "/")}~${(data.end_date || data.start_date).slice(5).replace("-", "/")}`)
       : tr.periods.custom;
-    const periodTabs = ["today", "7d", "30d", "all"]
+    const periodTabs = ["1h", "today", "7d", "30d", "all"]
       .map(
         (p) =>
           `<button class="seg-btn${state.period === p && !state.rangeOpen ? " active" : ""}" data-period="${p}">${esc(tr.periods[p])}</button>`

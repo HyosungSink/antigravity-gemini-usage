@@ -9,7 +9,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTER = path.join(HERE, "scripts", "gemini_usage.py");
 const STATIC = path.join(HERE, "static");
 const PAGE_ICON = path.join(HERE, "page", "icon.svg");
-const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom", "default"]);
+const ALLOWED_PERIODS = new Set(["1h", "today", "7d", "30d", "all", "custom", "default"]);
 const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 

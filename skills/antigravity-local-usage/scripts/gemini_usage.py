@@ -1038,7 +1038,7 @@ def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[
         out["model_display"] = raw["model_display"]
     if raw.get("lang") in ("auto", "zh", "en"):
         out["lang"] = raw["lang"]
-    if raw.get("default_period") in ("today", "7d", "30d", "all"):
+    if raw.get("default_period") in ("1h", "today", "7d", "30d", "all"):
         out["default_period"] = raw["default_period"]
     rpp = raw.get("rows_per_page")
     if isinstance(rpp, int) and not isinstance(rpp, bool) and 1 <= rpp <= 500:
@@ -2030,6 +2030,8 @@ def parse_local_date(raw: Any, tz: Any = None) -> datetime | None:
 
 
 def period_start(period: str, now: datetime) -> datetime:
+    if period == "1h":
+        return now - timedelta(hours=1)
     today_date = now.date()
     if period == "today":
         return _local_midnight(today_date.year, today_date.month, today_date.day)
@@ -2326,6 +2328,8 @@ def _finalize_aggregate(
             day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(span)]
         else:
             day_names = sorted(days)
+    elif effective_period == "1h":
+        day_names = sorted({start.date().isoformat(), today.date().isoformat()})
     else:
         count = 1 if effective_period == "today" else 30 if effective_period == "30d" else 7
         day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(count)]
@@ -2649,7 +2653,7 @@ def run_worker() -> int:
     store = UsageStore(async_save=True)
     # Warm in-memory cache immediately on startup if cache exists on disk
     store._load_disk_cache()
-    allowed_periods = {"today", "7d", "30d", "all", "custom"}
+    allowed_periods = {"1h", "today", "7d", "30d", "all", "custom"}
     allowed_sources = {"all", "app", "cli"}
     for line in sys.stdin:
         line = line.strip()
@@ -2705,7 +2709,7 @@ def run_worker() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Report local Antigravity Gemini usage")
-    parser.add_argument("--period", choices=("today", "7d", "30d", "all", "custom", "default"), default="7d")
+    parser.add_argument("--period", choices=("1h", "today", "7d", "30d", "all", "custom", "default"), default="7d")
     parser.add_argument("--start", default=None, help="Custom inclusive start date (YYYY-MM-DD)")
     parser.add_argument("--end", default=None, help="Custom inclusive end date (YYYY-MM-DD)")
     parser.add_argument("--source", choices=("all", "app", "cli"), default="all")

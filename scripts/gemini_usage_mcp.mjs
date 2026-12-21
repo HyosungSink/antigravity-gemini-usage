@@ -11,7 +11,7 @@ const REPORTER = path.join(ROOT, "skills", "antigravity-local-usage", "scripts",
 const APP_HTML_PATH = process.env.GEMINI_USAGE_APP_HTML || path.join(ROOT, "assets", "usage-app.html");
 const RESOURCE_URI = "ui://antigravity-gemini-usage/usage.html";
 const SERVER_NAME = "antigravity-gemini-usage";
-const ALLOWED_PERIODS = new Set(["today", "7d", "30d", "all", "custom", "default"]);
+const ALLOWED_PERIODS = new Set(["1h", "today", "7d", "30d", "all", "custom", "default"]);
 const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -389,7 +389,7 @@ const showTool = {
   inputSchema: {
     type: "object",
     properties: {
-      period: { type: "string", enum: ["today", "7d", "30d", "all", "custom"], description: "Optional period override; omits to use the user's saved default period" },
+      period: { type: "string", enum: ["1h", "today", "7d", "30d", "all", "custom"], description: "Optional period override; omits to use the user's saved default period" },
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
@@ -412,7 +412,7 @@ const appDataTool = {
   inputSchema: {
     type: "object",
     properties: {
-      period: { type: "string", enum: ["today", "7d", "30d", "all", "custom", "default"], default: "default" },
+      period: { type: "string", enum: ["1h", "today", "7d", "30d", "all", "custom", "default"], default: "default" },
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
@@ -435,7 +435,7 @@ const appSettingsTool = {
     properties: {
       model_display: { type: "string", enum: ["element", "element_name", "text"] },
       lang: { type: "string", enum: ["auto", "zh", "en"] },
-      default_period: { type: "string", enum: ["today", "7d", "30d", "all"] },
+      default_period: { type: "string", enum: ["1h", "today", "7d", "30d", "all"] },
       rows_per_page: { type: "integer", minimum: 1, maximum: 500 },
       auto_refresh_sec: { type: "integer", enum: [0, 5, 10, 30] },
       default_x_scale: { type: "string", enum: ["active", "linear"] },

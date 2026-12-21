@@ -14,7 +14,7 @@ const mount = document.getElementById("app");
 const dashboard = createUsageDashboard(mount, {
   initialLang: lang,
   initialTheme: themeParam === "dark" || themeParam === "light" ? themeParam : null,
-  initialPeriod: startParam || endParam ? "custom" : (["today", "7d", "30d", "all", "custom"].includes(periodParam) ? periodParam : "default"),
+  initialPeriod: startParam || endParam ? "custom" : (["1h", "today", "7d", "30d", "all", "custom"].includes(periodParam) ? periodParam : "default"),
   initialSource: ["all", "app", "cli"].includes(sourceParam) ? sourceParam : "all",
   initialStart: startParam,
   initialEnd: endParam,
