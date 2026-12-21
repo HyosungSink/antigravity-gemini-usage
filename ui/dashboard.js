@@ -268,7 +268,7 @@ const I18N = {
       requests: "请求",
       cache_hit: "缓存命中率",
       speed: "速度",
-      ttft_ms: "首字耗时",
+      ttft_ms: "首字/总耗时",
     },
     chartBar: "柱状图",
     chartArea: "折线图",
@@ -276,21 +276,32 @@ const I18N = {
     modePerCall: "单次",
     cacheYZoom: "高区展开",
     cacheYLinear: "等比例",
+    latencyDual: "双轴对照",
+    latencyTtft: "仅首字",
+    latencyDuration: "仅总耗时",
+    axisTtftLeft: "首字 (左轴)",
+    axisDurRight: "总耗时 (右轴)",
     scaleActive: "压缩空闲",
     scaleLinear: "真实时间",
     badgeCumulative: (n) => `${n} 个请求点 · 累加累计`,
     badgePerCall: (n) => `${n} 个请求点 · 逐次用量`,
     badgeInstant: (n) => `${n} 个计时点 · 逐请求瞬时`,
+    badgeLatencyDual: (n) => `${n} 个计时点 · 首字(左) / 总耗时(右)`,
     badgeCacheHit: (n) => `${n} 个请求点 · 逐请求命中率`,
     badgeCacheHitZoom: (n) => `${n} 个请求点 · 90–100% 展开`,
     badgeReqBar: (n) => `${n} 次请求 · 活跃密度`,
     idleFolded: (n) => `已折叠 ${n} 段空闲`,
     avgRef: (v) => `均值 ${v}`,
+    avgRefTtft: (v) => `首字均值 ${v}`,
+    avgRefDur: (v) => `总耗时均值 ${v}`,
     tipCumulative: "累计",
     tipThisCall: "本次请求",
     tipCallIndex: (i) => `第 ${i} 次请求`,
     tipTokens: "本次 Token",
     tipCalls: "请求数",
+    tipTtft: "首字耗时",
+    tipDuration: "总耗时",
+    tipDecode: "解码耗时",
     heatmapTitle: "近 12 周热力图",
     heatmapSub: (days) => `活跃 ${days} 天`,
     heatmapHint: "点击日期查看当日",
@@ -492,7 +503,7 @@ const I18N = {
       requests: "Requests",
       cache_hit: "Cache Hit",
       speed: "Speed",
-      ttft_ms: "TTFT",
+      ttft_ms: "TTFT / Dur",
     },
     chartBar: "Bar chart",
     chartArea: "Line chart",
@@ -500,21 +511,32 @@ const I18N = {
     modePerCall: "Per call",
     cacheYZoom: "Focus 90%+",
     cacheYLinear: "Linear",
+    latencyDual: "Dual axis",
+    latencyTtft: "TTFT only",
+    latencyDuration: "Duration",
+    axisTtftLeft: "TTFT (L)",
+    axisDurRight: "Duration (R)",
     scaleActive: "Active time",
     scaleLinear: "Wall clock",
     badgeCumulative: (n) => `${n} points · Cumulative`,
     badgePerCall: (n) => `${n} points · Per request`,
     badgeInstant: (n) => `${n} timed · Instantaneous`,
+    badgeLatencyDual: (n) => `${n} timed · TTFT(L) / Dur(R)`,
     badgeCacheHit: (n) => `${n} points · Per-request hit rate`,
     badgeCacheHitZoom: (n) => `${n} points · 90–100% expanded`,
     badgeReqBar: (n) => `${n} reqs · Density`,
     idleFolded: (n) => `${n} idle gaps folded`,
     avgRef: (v) => `Avg ${v}`,
+    avgRefTtft: (v) => `Avg TTFT ${v}`,
+    avgRefDur: (v) => `Avg Dur ${v}`,
     tipCumulative: "Cumulative",
     tipThisCall: "This request",
     tipCallIndex: (i) => `Request #${i}`,
     tipTokens: "Request tokens",
     tipCalls: "Requests",
+    tipTtft: "TTFT",
+    tipDuration: "Duration",
+    tipDecode: "Decode",
     heatmapTitle: "12-Week Activity",
     heatmapSub: (days) => `${days} active days`,
     heatmapHint: "Click day to inspect",
@@ -711,12 +733,13 @@ function formatMetricVal(metric, value, lang) {
   return String(n);
 }
 
-function computeNiceYAxis(rawMax, { integerOnly = false } = {}) {
-  if (!rawMax || rawMax <= 0) return { yMax: 4, yTicks: 4 };
+function computeNiceYAxis(rawMax, { integerOnly = false, fixedTicks = null } = {}) {
+  const defaultTicks = fixedTicks || 4;
+  if (!rawMax || rawMax <= 0) return { yMax: defaultTicks, yTicks: defaultTicks };
   const target = rawMax * 1.04;
-  const bases = [1, 1.5, 2, 2.5, 5];
-  const tickPrefs = [4, 5, 3];
-  const expCenter = Math.floor(Math.log10(Math.max(1e-6, target / 4)));
+  const bases = fixedTicks ? [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8] : [1, 1.5, 2, 2.5, 5];
+  const tickPrefs = fixedTicks ? [fixedTicks] : [4, 5, 3];
+  const expCenter = Math.floor(Math.log10(Math.max(1e-6, target / defaultTicks)));
   const expMin = integerOnly ? Math.max(0, expCenter - 1) : expCenter - 1;
   const expMax = Math.max(expCenter + 2, integerOnly ? 1 : expCenter + 2);
   let best = null;
@@ -729,7 +752,7 @@ function computeNiceYAxis(rawMax, { integerOnly = false } = {}) {
         const yMax = step * ticks;
         if (yMax < target - 1e-9) continue;
         const waste = (yMax - rawMax) / rawMax;
-        const stepPenalty = b === 1.5 ? 0.03 : 0;
+        const stepPenalty = (b === 1 || b === 2 || b === 2.5 || b === 5) ? 0 : b === 1.5 ? 0.03 : 0.045;
         const tickPenalty = ticks === 3 ? 0.02 : ticks === 5 ? 0.01 : 0;
         const score = waste + stepPenalty + tickPenalty;
         if (!best || score < best.score) {
@@ -738,7 +761,7 @@ function computeNiceYAxis(rawMax, { integerOnly = false } = {}) {
       }
     }
   }
-  return best ? { yMax: best.yMax, yTicks: best.yTicks } : { yMax: target, yTicks: 4 };
+  return best ? { yMax: best.yMax, yTicks: best.yTicks } : { yMax: target, yTicks: defaultTicks };
 }
 
 function hexToRgba(hex, alpha) {
@@ -762,6 +785,7 @@ function decodeSeries(raw) {
   const costRaw = raw.cost || [];
   const spRaw = raw.sp || [];
   const tfRaw = raw.tf || [];
+  const durRaw = raw.dur || [];
   const chRaw = raw.ch || [];
   const ts = new Float64Array(n);
   const m = new Uint16Array(n);
@@ -769,6 +793,7 @@ function decodeSeries(raw) {
   const cost = new Float64Array(n);
   const sp = new Float64Array(n);
   const tf = new Float64Array(n);
+  const dur = new Float64Array(n);
   const ch = new Float64Array(n);
   let cur = Number(raw.t0) || 0;
   for (let i = 0; i < n; i++) {
@@ -782,11 +807,13 @@ function decodeSeries(raw) {
     sp[i] = s > 0 ? s : NaN;
     const f = Number(tfRaw[i]);
     tf[i] = f > 0 ? f : NaN;
+    const dVal = Number(durRaw[i]);
+    dur[i] = dVal > 0 ? dVal : NaN;
     const hRaw = chRaw[i];
     const h = hRaw != null ? Number(hRaw) : NaN;
     ch[i] = Number.isFinite(h) && h >= 0 ? h / 100 : NaN;
   }
-  return { models: raw.models || [], n, ts, m, tok, cost, sp, tf, ch };
+  return { models: raw.models || [], n, ts, m, tok, cost, sp, tf, dur, ch };
 }
 
 /** Pixel-exact min-max decimation on precomputed pixel X coords: preserves 100% of peaks/valleys. */
@@ -972,6 +999,7 @@ export function createUsageDashboard(mount, adapter) {
     metric: "tokens",
     additiveMode: initialSettings.default_additive_mode, // "cumulative" | "per_call"
     cacheYScale: "zoom", // "zoom" (90-100% expanded) | "linear"
+    latencyMode: "dual", // "dual" (TTFT left + Duration right) | "ttft" | "duration"
     xScale: initialSettings.default_x_scale, // "active" | "linear"
     chartType: "area",
     heatmapMetric: "tokens",
@@ -1019,7 +1047,7 @@ export function createUsageDashboard(mount, adapter) {
     if (!data) return "";
     const tot = data.totals || {};
     const models = (data.models || [])
-      .map((m) => `${m.model}:${m.requests}:${m.tokens}:${m.cost ?? ""}:${m.cache_hit ?? 0}:${m.avg_speed ?? 0}:${m.avg_ttft_ms ?? 0}`)
+      .map((m) => `${m.model}:${m.requests}:${m.tokens}:${m.cost ?? ""}:${m.cache_hit ?? 0}:${m.avg_speed ?? 0}:${m.avg_ttft_ms ?? 0}:${m.avg_duration_ms ?? 0}`)
       .join(",");
     const reqs = (data.requests || [])
       .map((r) => `${r.conversation}|${r.step ?? ""}|${r.time}|${r.model}|${r.output ?? 0}|${r.thinking_tokens ?? 0}|${r.answer_tokens ?? 0}|${r.duration_ms ?? 0}|${r.ttft_ms ?? 0}|${r.speed ?? 0}|${r.speed_kind || ""}|${r.cost ?? ""}`)
@@ -1027,7 +1055,7 @@ export function createUsageDashboard(mount, adapter) {
     const ser = data.series || {};
     const sCount = ser.count || 0;
     const sTail = sCount > 0
-      ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}:${ser.ch?.[sCount - 1] ?? ""}`
+      ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}:${ser.dur?.[sCount - 1] ?? 0}:${ser.ch?.[sCount - 1] ?? ""}`
       : "0";
     return [
       data.period || "",
@@ -1829,7 +1857,11 @@ export function createUsageDashboard(mount, adapter) {
     if (metric === "requests") return item.requests || 0;
     if (metric === "cache_hit") return (item.cache_hit || 0) * 100;
     if (metric === "speed") return item.avg_speed || 0;
-    if (metric === "ttft_ms") return item.avg_ttft_ms || 0;
+    if (metric === "ttft_ms") {
+      return state.latencyMode === "duration"
+        ? (item.avg_duration_ms || 0)
+        : (item.avg_ttft_ms || item.avg_duration_ms || 0);
+    }
     return 0;
   }
 
@@ -2522,7 +2554,13 @@ export function createUsageDashboard(mount, adapter) {
              <button class="seg-btn${state.cacheYScale === "zoom" ? " active" : ""}" data-cacheyscale="zoom">${esc(tr.cacheYZoom)}</button>
              <button class="seg-btn${state.cacheYScale === "linear" ? " active" : ""}" data-cacheyscale="linear">${esc(tr.cacheYLinear)}</button>
            </div>`
-        : "";
+        : metric === "ttft_ms"
+          ? `<div class="seg">
+               <button class="seg-btn${state.latencyMode === "dual" ? " active" : ""}" data-latmode="dual">${esc(tr.latencyDual)}</button>
+               <button class="seg-btn${state.latencyMode === "ttft" ? " active" : ""}" data-latmode="ttft">${esc(tr.latencyTtft)}</button>
+               <button class="seg-btn${state.latencyMode === "duration" ? " active" : ""}" data-latmode="duration">${esc(tr.latencyDuration)}</button>
+             </div>`
+          : "";
 
     const decoded = getDecodedSeries(data);
     let activePointCount = 0;
@@ -2537,7 +2575,13 @@ export function createUsageDashboard(mount, adapter) {
       for (let i = 0; i < decoded.n; i++) {
         if (!allowedSet.has(decoded.m[i])) continue;
         if (metric === "speed" && (Number.isNaN(decoded.sp[i]) || decoded.sp[i] <= 0)) continue;
-        if (metric === "ttft_ms" && (Number.isNaN(decoded.tf[i]) || decoded.tf[i] <= 0)) continue;
+        if (metric === "ttft_ms") {
+          const hasTf = Number.isFinite(decoded.tf[i]) && decoded.tf[i] > 0;
+          const hasDur = Number.isFinite(decoded.dur[i]) && decoded.dur[i] > 0;
+          if (state.latencyMode === "dual" && !hasTf && !hasDur) continue;
+          if (state.latencyMode === "ttft" && !hasTf) continue;
+          if (state.latencyMode === "duration" && !hasDur) continue;
+        }
         if (metric === "cache_hit" && Number.isNaN(decoded.ch[i])) continue;
         if (metric === "cost" && Number.isNaN(decoded.cost[i])) continue;
         activePointCount++;
@@ -2546,6 +2590,8 @@ export function createUsageDashboard(mount, adapter) {
     let badgeText = "";
     if (metric === "cache_hit") {
       badgeText = state.cacheYScale === "zoom" ? tr.badgeCacheHitZoom(activePointCount) : tr.badgeCacheHit(activePointCount);
+    } else if (metric === "ttft_ms" && state.latencyMode === "dual") {
+      badgeText = tr.badgeLatencyDual(activePointCount);
     } else if (isInstant) badgeText = tr.badgeInstant(activePointCount);
     else if (metric === "requests" && state.chartType === "bar") badgeText = tr.badgeReqBar(activePointCount);
     else if (state.chartType === "bar" || (supportsPerCallToggle && state.additiveMode === "per_call")) badgeText = tr.badgePerCall(activePointCount);
@@ -2571,6 +2617,12 @@ export function createUsageDashboard(mount, adapter) {
               pct(item.cache_hit, 1),
               sharePct
             );
+            let valDisplay = formatMetricVal(metric, val, state.lang);
+            if (metric === "ttft_ms" && state.latencyMode === "dual") {
+              const tTxt = item.avg_ttft_ms > 0 ? formatMetricVal("ttft_ms", item.avg_ttft_ms, state.lang) : "—";
+              const dTxt = item.avg_duration_ms > 0 ? formatMetricVal("ttft_ms", item.avg_duration_ms, state.lang) : "—";
+              valDisplay = `${tTxt} / ${dTxt}`;
+            }
             return `
               <button class="breakdown-item${isSelected ? " selected" : ""}${isDimmed ? " dimmed" : ""}" data-series="${esc(item.key)}">
                 <div class="breakdown-head">
@@ -2578,7 +2630,7 @@ export function createUsageDashboard(mount, adapter) {
                     <span class="swatch" style="background:${color}"></span>
                     <span class="breakdown-name" title="${esc(item.key)}">${esc(item.key)}</span>
                   </div>
-                  <span class="breakdown-val">${esc(formatMetricVal(metric, val, state.lang))}</span>
+                  <span class="breakdown-val">${esc(valDisplay)}</span>
                 </div>
                 <div class="breakdown-track">
                   <div class="breakdown-fill" style="width:${ratio.toFixed(1)}%;background:${color}"></div>
@@ -2643,6 +2695,8 @@ export function createUsageDashboard(mount, adapter) {
     }
 
     const metric = state.metric;
+    const isDualLatency = metric === "ttft_ms" && state.latencyMode === "dual";
+    const isDurOnly = metric === "ttft_ms" && state.latencyMode === "duration";
     const isInstant = metric === "speed" || metric === "ttft_ms" || metric === "cache_hit";
     const isCumulative = !isInstant && state.chartType === "area" && (metric === "requests" || state.additiveMode === "cumulative");
     const isActiveScale = state.xScale === "active";
@@ -2662,21 +2716,34 @@ export function createUsageDashboard(mount, adapter) {
     const globalTsList = [];
     const bucketsByModel = new Map();
     for (const mi of allowedIndices) {
-      bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], toks: [] });
+      bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], incs2: [], toks: [] });
     }
 
     for (let i = 0; i < decoded.n; i++) {
       const mi = decoded.m[i];
       if (!allowedSet.has(mi)) continue;
       let val;
+      let val2 = NaN;
       if (metric === "tokens") val = decoded.tok[i];
       else if (metric === "cost") val = decoded.cost[i];
       else if (metric === "requests") val = 1;
       else if (metric === "cache_hit") val = decoded.ch[i];
       else if (metric === "speed") val = decoded.sp[i];
-      else val = decoded.tf[i];
-      if (Number.isNaN(val)) continue;
-      if ((metric === "speed" || metric === "ttft_ms") && val <= 0) continue;
+      else if (isDualLatency) {
+        const tfV = decoded.tf[i];
+        const durV = decoded.dur[i];
+        val = Number.isFinite(tfV) && tfV > 0 ? tfV : NaN;
+        val2 = Number.isFinite(durV) && durV > 0 ? durV : NaN;
+        if (Number.isNaN(val) && Number.isNaN(val2)) continue;
+      } else if (isDurOnly) {
+        val = decoded.dur[i];
+      } else {
+        val = decoded.tf[i];
+      }
+      if (!isDualLatency) {
+        if (Number.isNaN(val)) continue;
+        if ((metric === "speed" || metric === "ttft_ms") && val <= 0) continue;
+      }
 
       const tMs = decoded.ts[i];
       const gIdx = globalTsList.length;
@@ -2685,6 +2752,7 @@ export function createUsageDashboard(mount, adapter) {
       b.gIdx.push(gIdx);
       b.xs.push(tMs);
       b.incs.push(val);
+      if (isDualLatency) b.incs2.push(val2);
       b.toks.push(decoded.tok[i]);
     }
 
@@ -2705,8 +2773,8 @@ export function createUsageDashboard(mount, adapter) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const padL = metric === "cost" ? 52 : 48;
-    const padR = 16;
-    const padT = 16;
+    const padR = isDualLatency ? 48 : 16;
+    const padT = isDualLatency ? 26 : 16;
     const padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
@@ -2785,6 +2853,8 @@ export function createUsageDashboard(mount, adapter) {
       let modeLabel;
       if (metric === "cache_hit") {
         modeLabel = state.cacheYScale === "zoom" ? tr.badgeCacheHitZoom(M) : tr.badgeCacheHit(M);
+      } else if (isDualLatency) {
+        modeLabel = tr.badgeLatencyDual(M);
       } else if (isInstant) modeLabel = tr.badgeInstant(M);
       else if (metric === "requests" && state.chartType === "bar") modeLabel = tr.badgeReqBar(M);
       else if (state.chartType === "bar" || ((metric === "tokens" || metric === "cost") && state.additiveMode === "per_call")) modeLabel = tr.badgePerCall(M);
@@ -2804,6 +2874,7 @@ export function createUsageDashboard(mount, adapter) {
       const incs = Float64Array.from(b.incs);
       const toks = Float64Array.from(b.toks);
       const ys = new Float64Array(len);
+      const ys2 = isDualLatency ? Float64Array.from(b.incs2) : null;
       for (let j = 0; j < len; j++) px[j] = globalPx[b.gIdx[j]];
       if (isCumulative) {
         let sum = 0;
@@ -2820,17 +2891,32 @@ export function createUsageDashboard(mount, adapter) {
         xs,
         px,
         ys,
+        ys2,
         incs,
         toks,
         len,
       });
     }
 
+    const isDarkTheme = document.documentElement.getAttribute("data-theme") === "dark";
+    const rightAccentDefault = isDarkTheme ? "#f59e0b" : "#d97706";
+    const getDurColor = (s) => {
+      if (seriesList.length === 1) {
+        const c = String(s.color || "").toLowerCase();
+        if (c === "#ea580c" || c === "#f59e0b" || c === "#d97706") {
+          return isDarkTheme ? "#818cf8" : "#4f46e5";
+        }
+        return rightAccentDefault;
+      }
+      return s.color;
+    };
+
     const totalVisiblePts = M;
 
     // Bar-slot aggregation when Bar mode is dense or metric === "requests" (bucketed along pixel X!)
     let barSlots = null;
     let rawMax = 0;
+    let rawMaxR = 0;
 
     if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110)) {
       const slotCount = Math.max(20, Math.min(72, Math.floor(plotW / 10)));
@@ -2839,7 +2925,7 @@ export function createUsageDashboard(mount, adapter) {
         cx: padL + (si + 0.5) * slotPx,
         tStart: Infinity,
         tEnd: -Infinity,
-        perSeries: seriesList.map(() => ({ sum: 0, cnt: 0 })),
+        perSeries: seriesList.map(() => ({ sum: 0, cnt: 0, sum2: 0, cnt2: 0 })),
       }));
       seriesList.forEach((s, si) => {
         for (let j = 0; j < s.len; j++) {
@@ -2850,8 +2936,18 @@ export function createUsageDashboard(mount, adapter) {
           if (s.xs[j] < slot.tStart) slot.tStart = s.xs[j];
           if (s.xs[j] > slot.tEnd) slot.tEnd = s.xs[j];
           const cell = slot.perSeries[si];
-          cell.sum += s.incs[j];
-          cell.cnt += 1;
+          const v1 = s.incs[j];
+          if (!Number.isNaN(v1)) {
+            cell.sum += v1;
+            cell.cnt += 1;
+          }
+          if (isDualLatency && s.ys2) {
+            const v2 = s.ys2[j];
+            if (!Number.isNaN(v2)) {
+              cell.sum2 += v2;
+              cell.cnt2 += 1;
+            }
+          }
         }
       });
       for (const slot of slots) {
@@ -2865,6 +2961,10 @@ export function createUsageDashboard(mount, adapter) {
               const avg = c.sum / c.cnt;
               if (avg > rawMax) rawMax = avg;
             }
+            if (isDualLatency && c.cnt2 > 0) {
+              const avg2 = c.sum2 / c.cnt2;
+              if (avg2 > rawMaxR) rawMaxR = avg2;
+            }
           }
         }
       }
@@ -2872,49 +2972,80 @@ export function createUsageDashboard(mount, adapter) {
     } else {
       for (const s of seriesList) {
         for (let j = 0; j < s.len; j++) {
-          if (s.ys[j] > rawMax) rawMax = s.ys[j];
+          const v1 = s.ys[j];
+          if (!Number.isNaN(v1) && v1 > rawMax) rawMax = v1;
+          if (isDualLatency && s.ys2) {
+            const v2 = s.ys2[j];
+            if (!Number.isNaN(v2) && v2 > rawMaxR) rawMaxR = v2;
+          }
         }
       }
     }
 
-    // Reference average for instantaneous metrics (Cache Hit / Speed / TTFT)
+    // Reference averages for instantaneous metrics (Cache Hit / Speed / TTFT / Duration)
     let refAvg = 0;
+    let refAvgR = 0;
     if (isInstant) {
-      if (state.selectedSeries) {
-        const mInfo = (state.data.models || []).find((m) => m.model === state.selectedSeries);
-        if (metric === "speed") refAvg = mInfo ? mInfo.avg_speed : 0;
-        else if (metric === "cache_hit") refAvg = mInfo ? (mInfo.cache_hit || 0) * 100 : 0;
-        else refAvg = mInfo ? mInfo.avg_ttft_ms : 0;
+      const mInfo = state.selectedSeries
+        ? (state.data.models || []).find((m) => m.model === state.selectedSeries)
+        : null;
+      const refSrc = state.selectedSeries ? mInfo : state.data.totals;
+      if (metric === "speed") {
+        refAvg = refSrc?.avg_speed || 0;
+      } else if (metric === "cache_hit") {
+        refAvg = (refSrc?.cache_hit || 0) * 100;
+      } else if (isDualLatency) {
+        refAvg = refSrc?.avg_ttft_ms || 0;
+        refAvgR = refSrc?.avg_duration_ms || 0;
+      } else if (isDurOnly) {
+        refAvg = refSrc?.avg_duration_ms || 0;
       } else {
-        if (metric === "speed") refAvg = state.data.totals?.avg_speed || 0;
-        else if (metric === "cache_hit") refAvg = (state.data.totals?.cache_hit || 0) * 100;
-        else refAvg = state.data.totals?.avg_ttft_ms || 0;
+        refAvg = refSrc?.avg_ttft_ms || 0;
       }
       if (refAvg > rawMax) rawMax = refAvg;
+      if (isDualLatency && refAvgR > rawMaxR) rawMaxR = refAvgR;
     }
+
+    const computeClippedCeiling = (maxVal, refVal, vals) => {
+      if (vals.length >= 10 && maxVal > 0) {
+        vals.sort((a, b) => a - b);
+        const p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))] || maxVal;
+        if (maxVal > p95 * 2.2) {
+          return { ceiling: Math.max(p95 * 1.35, refVal * 1.8), clipped: true };
+        }
+      }
+      return { ceiling: maxVal, clipped: false };
+    };
 
     let yCeilingRaw = rawMax;
     let yClipped = false;
+    let yCeilingRawR = rawMaxR;
+    let yClippedR = false;
     if (isInstant && metric !== "cache_hit" && totalVisiblePts >= 20) {
       const allVals = [];
+      const allValsR = [];
       if (barSlots) {
         for (const slot of barSlots.slots) {
           for (const c of slot.perSeries) {
             if (c.cnt > 0) allVals.push(c.sum / c.cnt);
+            if (isDualLatency && c.cnt2 > 0) allValsR.push(c.sum2 / c.cnt2);
           }
         }
       } else {
         for (const s of seriesList) {
-          for (let j = 0; j < s.len; j++) allVals.push(s.ys[j]);
+          for (let j = 0; j < s.len; j++) {
+            if (!Number.isNaN(s.ys[j])) allVals.push(s.ys[j]);
+            if (isDualLatency && s.ys2 && !Number.isNaN(s.ys2[j])) allValsR.push(s.ys2[j]);
+          }
         }
       }
-      if (allVals.length >= 10) {
-        allVals.sort((a, b) => a - b);
-        const p95 = allVals[Math.min(allVals.length - 1, Math.floor(allVals.length * 0.95))] || rawMax;
-        if (rawMax > p95 * 2.2) {
-          yCeilingRaw = Math.max(p95 * 1.35, refAvg * 1.8);
-          yClipped = true;
-        }
+      const leftRes = computeClippedCeiling(rawMax, refAvg, allVals);
+      yCeilingRaw = leftRes.ceiling;
+      yClipped = leftRes.clipped;
+      if (isDualLatency) {
+        const rightRes = computeClippedCeiling(rawMaxR, refAvgR, allValsR);
+        yCeilingRawR = rightRes.ceiling;
+        yClippedR = rightRes.clipped;
       }
     }
 
@@ -2927,9 +3058,13 @@ export function createUsageDashboard(mount, adapter) {
       { v: 99, p: 0.8 },
       { v: 100, p: 1.0 },
     ];
+    const primaryCeiling = isDualLatency && yCeilingRaw <= 0 ? yCeilingRawR : yCeilingRaw;
     const { yMax, yTicks } = metric === "cache_hit"
       ? { yMax: 100, yTicks: isCacheZoom ? 5 : 4 }
-      : computeNiceYAxis(yCeilingRaw, { integerOnly: metric === "requests" });
+      : computeNiceYAxis(primaryCeiling, { integerOnly: metric === "requests" });
+    const yMaxR = isDualLatency
+      ? computeNiceYAxis(yCeilingRawR > 0 ? yCeilingRawR : yMax, { fixedTicks: yTicks }).yMax
+      : 0;
     const yTickValues = isCacheZoom
       ? CACHE_ZOOM_STOPS.map((s) => s.v)
       : Array.from({ length: yTicks + 1 }, (_, i) => (yMax / yTicks) * i);
@@ -2948,6 +3083,10 @@ export function createUsageDashboard(mount, adapter) {
         return baseY - p * plotH;
       }
       return baseY - (clamped / yMax) * plotH;
+    };
+    const yForR = (v) => {
+      const clamped = Math.min(yMaxR, Math.max(0, v));
+      return baseY - (clamped / yMaxR) * plotH;
     };
 
     // Setup dual HiDPI canvases
@@ -3044,6 +3183,8 @@ export function createUsageDashboard(mount, adapter) {
     ctx.font = `11px ${cFont}`;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
+    const rightHeaderColor = seriesList.length === 1 ? getDurColor(seriesList[0]) : cMuted;
+    const leftHeaderColor = seriesList.length === 1 && isDualLatency ? seriesList[0].color : cMuted;
     for (let i = 0; i < yTickValues.length; i++) {
       const val = yTickValues[i];
       const y = Math.round(yFor(val)) + 0.5;
@@ -3057,7 +3198,43 @@ export function createUsageDashboard(mount, adapter) {
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = cMuted;
+      ctx.textAlign = "right";
       ctx.fillText(fmtTickY(val), padL - 8, y);
+      if (isDualLatency) {
+        const valR = (yMaxR / yTicks) * i;
+        ctx.fillStyle = seriesList.length === 1 ? hexToRgba(rightHeaderColor, 0.85) : cMuted;
+        ctx.textAlign = "left";
+        ctx.fillText(fmtTickY(valR), W - padR + 8, y);
+      }
+    }
+    if (isDualLatency) {
+      // Crisp top axis legend headers directly above left (TTFT) & right (Duration) Y-axes
+      ctx.save();
+      ctx.font = `600 10.5px ${cFont}`;
+      ctx.textBaseline = "middle";
+      const headerY = 10;
+      // Left header: solid swatch + 首字 (左轴)
+      ctx.strokeStyle = leftHeaderColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(padL, headerY);
+      ctx.lineTo(padL + 12, headerY);
+      ctx.stroke();
+      ctx.fillStyle = leftHeaderColor;
+      ctx.textAlign = "left";
+      ctx.fillText(tr.axisTtftLeft, padL + 16, headerY);
+      // Right header: 总耗时 (右轴) + dashed swatch
+      ctx.fillStyle = rightHeaderColor;
+      ctx.textAlign = "right";
+      ctx.fillText(tr.axisDurRight, W - padR - 17, headerY);
+      ctx.strokeStyle = rightHeaderColor;
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([4, 2.5]);
+      ctx.beginPath();
+      ctx.moveTo(W - padR - 13, headerY);
+      ctx.lineTo(W - padR, headerY);
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 3. Smart X-Axis Ticks (deduplicated real timestamps at active positions!)
@@ -3123,159 +3300,229 @@ export function createUsageDashboard(mount, adapter) {
       const drawOrder = [...seriesList].reverse();
       const gapBreakMs = isActiveScale ? idleThresholdMs : spanMs * 0.22;
 
-      for (const s of drawOrder) {
-        const dec = decimatePixelColumns(s.px, s.ys, Math.max(300, Math.round(plotW)));
-        const px = dec.px;
-        const py = new Float64Array(dec.len);
-        for (let j = 0; j < dec.len; j++) py[j] = yFor(dec.val[j]);
-
-        if (isCumulative) {
-          if (dec.len >= 2) {
-            const grad = ctx.createLinearGradient(0, padT, 0, baseY);
-            grad.addColorStop(0, hexToRgba(s.color, 0.22));
-            grad.addColorStop(1, hexToRgba(s.color, 0.01));
-            ctx.beginPath();
-            traceMonotoneCanvas(ctx, px, py, dec.len, baseY, padT);
-            ctx.lineTo(px[dec.len - 1], baseY);
-            ctx.lineTo(px[0], baseY);
-            ctx.closePath();
-            ctx.fillStyle = grad;
-            ctx.fill();
-
-            ctx.beginPath();
-            traceMonotoneCanvas(ctx, px, py, dec.len, baseY, padT);
-            ctx.strokeStyle = s.color;
-            ctx.lineWidth = 2;
-            ctx.lineJoin = "round";
-            ctx.lineCap = "round";
-            ctx.stroke();
-          } else if (dec.len === 1) {
-            ctx.beginPath();
-            ctx.arc(px[0], py[0], 3.5, 0, Math.PI * 2);
-            ctx.fillStyle = s.color;
-            ctx.fill();
-          }
-          if (s.len <= 90) {
-            for (let j = 0; j < s.len; j++) {
-              ctx.beginPath();
-              ctx.arc(s.px[j], yFor(s.ys[j]), s.len <= 25 ? 3 : 2.1, 0, Math.PI * 2);
-              ctx.fillStyle = s.color;
-              ctx.fill();
+      const drawInstantCurve = (xsRaw, pxRaw, ysRaw, rawLen, yFn, yMaxVal, clippedFlag, color, opts = {}) => {
+        const { dashed = false, hollowDots = false, areaFill = true, alpha = 1, denseAlpha = 0.78 } = opts;
+        // Compact out NaN entries (e.g., pure tool calls with Duration but no TTFT)
+        let validCount = 0;
+        for (let j = 0; j < rawLen; j++) {
+          if (!Number.isNaN(ysRaw[j])) validCount++;
+        }
+        if (!validCount) return;
+        let xs = xsRaw;
+        let px = pxRaw;
+        let ys = ysRaw;
+        let len = rawLen;
+        if (validCount < rawLen) {
+          xs = new Float64Array(validCount);
+          px = new Float64Array(validCount);
+          ys = new Float64Array(validCount);
+          let w = 0;
+          for (let j = 0; j < rawLen; j++) {
+            if (!Number.isNaN(ysRaw[j])) {
+              xs[w] = xsRaw[j];
+              px[w] = pxRaw[j];
+              ys[w] = ysRaw[j];
+              w++;
             }
           }
-        } else {
-          // Instantaneous (Speed / TTFT) or Per-call Token/Cost: NEVER drop to 0 or draw solid bridges across idle gaps!
-          if (s.len === 1) {
-            ctx.beginPath();
-            ctx.arc(s.px[0], yFor(s.ys[0]), 4, 0, Math.PI * 2);
-            ctx.fillStyle = s.color;
+          len = validCount;
+        }
+
+        const drawDot = (ox, oy, r) => {
+          ctx.beginPath();
+          ctx.arc(ox, oy, r, 0, Math.PI * 2);
+          if (hollowDots) {
+            ctx.fillStyle = cSurface;
             ctx.fill();
-            ctx.strokeStyle = cSurface;
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = hexToRgba(color, alpha);
+            ctx.lineWidth = Math.max(1.3, r * 0.55);
             ctx.stroke();
           } else {
-            const maxColsTotal = Math.max(300, Math.round(plotW));
-            const drawClipTriangle = (ox) => {
-              const oy = padT + 4;
-              ctx.beginPath();
-              ctx.moveTo(ox, oy - 3.5);
-              ctx.lineTo(ox + 3, oy + 2);
-              ctx.lineTo(ox - 3, oy + 2);
-              ctx.closePath();
-              ctx.fill();
-            };
-
-            let segStart = 0;
-            const drawSeg = (from, to) => {
-              if (to < from) return;
-              if (to === from) {
-                const ox = s.px[from];
-                const oy = yFor(s.ys[from]);
-                ctx.beginPath();
-                ctx.arc(ox, oy, 3.4, 0, Math.PI * 2);
-                ctx.fillStyle = s.color;
-                ctx.fill();
-                if (yClipped && s.ys[from] > yMax) drawClipTriangle(ox);
-                return;
-              }
-              const segPxRaw = s.px.subarray(from, to + 1);
-              const segYsRaw = s.ys.subarray(from, to + 1);
-              const segWidthCols = Math.max(16, Math.round(segPxRaw[segPxRaw.length - 1] - segPxRaw[0]));
-              const segDec = decimatePixelColumns(segPxRaw, segYsRaw, Math.min(maxColsTotal, segWidthCols));
-              const spx = segDec.px;
-              const spy = new Float64Array(segDec.len);
-              for (let k = 0; k < segDec.len; k++) spy[k] = yFor(segDec.val[k]);
-
-              if (!segDec.decimated && !dec.decimated) {
-                const grad = ctx.createLinearGradient(0, padT, 0, baseY);
-                grad.addColorStop(0, hexToRgba(s.color, 0.14));
-                grad.addColorStop(1, hexToRgba(s.color, 0.0));
-                ctx.beginPath();
-                traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
-                ctx.lineTo(spx[segDec.len - 1], baseY);
-                ctx.lineTo(spx[0], baseY);
-                ctx.closePath();
-                ctx.fillStyle = grad;
-                ctx.fill();
-
-                ctx.beginPath();
-                traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
-                ctx.strokeStyle = s.color;
-                ctx.lineWidth = 1.8;
-                ctx.lineJoin = "round";
-                ctx.lineCap = "round";
-                ctx.stroke();
-              } else {
-                // High-density min-max envelope polyline scoped strictly to this active segment
-                ctx.beginPath();
-                ctx.moveTo(spx[0], spy[0]);
-                for (let k = 1; k < segDec.len; k++) ctx.lineTo(spx[k], spy[k]);
-                ctx.strokeStyle = hexToRgba(s.color, 0.78);
-                ctx.lineWidth = 1.25;
-                ctx.lineJoin = "round";
-                ctx.stroke();
-              }
-
-              if (yClipped) {
-                ctx.fillStyle = s.color;
-                for (let k = 0; k < segDec.len; k++) {
-                  if (segDec.val[k] > yMax) drawClipTriangle(spx[k]);
-                }
-              }
-            };
-
-            for (let j = 1; j < s.len; j++) {
-              if (s.xs[j] - s.xs[j - 1] > gapBreakMs) {
-                drawSeg(segStart, j - 1);
-                if (!isActiveScale) {
-                  // In linear wall-clock mode, draw a faint dashed bridge across the idle span
-                  ctx.save();
-                  ctx.beginPath();
-                  ctx.setLineDash([3, 4]);
-                  ctx.strokeStyle = hexToRgba(s.color, 0.3);
-                  ctx.lineWidth = 1.2;
-                  ctx.moveTo(s.px[j - 1], yFor(s.ys[j - 1]));
-                  ctx.lineTo(s.px[j], yFor(s.ys[j]));
-                  ctx.stroke();
-                  ctx.restore();
-                }
-                segStart = j;
-              }
-            }
-            drawSeg(segStart, s.len - 1);
-
-            if (s.len <= 200) {
-              const r = s.len <= 45 ? 3.1 : s.len <= 110 ? 2.4 : 1.8;
-              ctx.fillStyle = s.color;
+            ctx.fillStyle = hexToRgba(color, alpha);
+            ctx.fill();
+            if (r >= 2.4) {
               ctx.strokeStyle = cSurface;
-              ctx.lineWidth = r >= 2.4 ? 1.2 : 0;
+              ctx.lineWidth = 1.2;
+              ctx.stroke();
+            }
+          }
+        };
+
+        if (len === 1) {
+          drawDot(px[0], yFn(ys[0]), hollowDots ? 3.6 : 4);
+          return;
+        }
+
+        const maxColsTotal = Math.max(300, Math.round(plotW));
+        const overallDec = decimatePixelColumns(px, ys, maxColsTotal);
+        const drawClipTriangle = (ox) => {
+          const oy = padT + 4;
+          ctx.beginPath();
+          ctx.moveTo(ox, oy - 3.5);
+          ctx.lineTo(ox + 3, oy + 2);
+          ctx.lineTo(ox - 3, oy + 2);
+          ctx.closePath();
+          ctx.fill();
+        };
+
+        let segStart = 0;
+        const drawSeg = (from, to) => {
+          if (to < from) return;
+          if (to === from) {
+            const ox = px[from];
+            const oy = yFn(ys[from]);
+            drawDot(ox, oy, hollowDots ? 3 : 3.4);
+            if (clippedFlag && ys[from] > yMaxVal) {
+              ctx.fillStyle = hexToRgba(color, alpha);
+              drawClipTriangle(ox);
+            }
+            return;
+          }
+          const segPxRaw = px.subarray(from, to + 1);
+          const segYsRaw = ys.subarray(from, to + 1);
+          const segWidthCols = Math.max(16, Math.round(segPxRaw[segPxRaw.length - 1] - segPxRaw[0]));
+          const segDec = decimatePixelColumns(segPxRaw, segYsRaw, Math.min(maxColsTotal, segWidthCols));
+          const spx = segDec.px;
+          const spy = new Float64Array(segDec.len);
+          for (let k = 0; k < segDec.len; k++) spy[k] = yFn(segDec.val[k]);
+
+          if (!segDec.decimated && !overallDec.decimated) {
+            if (areaFill) {
+              const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+              grad.addColorStop(0, hexToRgba(color, 0.14));
+              grad.addColorStop(1, hexToRgba(color, 0.0));
+              ctx.beginPath();
+              traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
+              ctx.lineTo(spx[segDec.len - 1], baseY);
+              ctx.lineTo(spx[0], baseY);
+              ctx.closePath();
+              ctx.fillStyle = grad;
+              ctx.fill();
+            }
+
+            ctx.save();
+            ctx.beginPath();
+            traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
+            ctx.strokeStyle = hexToRgba(color, alpha);
+            ctx.lineWidth = dashed ? 1.65 : 1.8;
+            ctx.lineJoin = "round";
+            ctx.lineCap = "round";
+            if (dashed) ctx.setLineDash([5, 3.5]);
+            ctx.stroke();
+            ctx.restore();
+          } else {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(spx[0], spy[0]);
+            for (let k = 1; k < segDec.len; k++) ctx.lineTo(spx[k], spy[k]);
+            ctx.strokeStyle = hexToRgba(color, denseAlpha);
+            ctx.lineWidth = dashed ? 1.15 : 1.25;
+            ctx.lineJoin = "round";
+            if (dashed) ctx.setLineDash([4, 3]);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          if (clippedFlag) {
+            ctx.fillStyle = hexToRgba(color, alpha);
+            for (let k = 0; k < segDec.len; k++) {
+              if (segDec.val[k] > yMaxVal) drawClipTriangle(spx[k]);
+            }
+          }
+        };
+
+        for (let j = 1; j < len; j++) {
+          if (xs[j] - xs[j - 1] > gapBreakMs) {
+            drawSeg(segStart, j - 1);
+            if (!isActiveScale) {
+              ctx.save();
+              ctx.beginPath();
+              ctx.setLineDash([3, 4]);
+              ctx.strokeStyle = hexToRgba(color, 0.28);
+              ctx.lineWidth = 1.2;
+              ctx.moveTo(px[j - 1], yFn(ys[j - 1]));
+              ctx.lineTo(px[j], yFn(ys[j]));
+              ctx.stroke();
+              ctx.restore();
+            }
+            segStart = j;
+          }
+        }
+        drawSeg(segStart, len - 1);
+
+        if (len <= 200) {
+          const r = len <= 45 ? 3.1 : len <= 110 ? 2.4 : 1.8;
+          for (let j = 0; j < len; j++) {
+            drawDot(px[j], yFn(ys[j]), hollowDots ? Math.max(1.8, r - 0.3) : r);
+          }
+        }
+      };
+
+      if (isDualLatency) {
+        // Pass 1: Right-axis Total Duration curves underneath (dashed + hollow dots)
+        for (const s of drawOrder) {
+          const durColor = getDurColor(s);
+          const isSolo = seriesList.length === 1;
+          drawInstantCurve(s.xs, s.px, s.ys2, s.len, yForR, yMaxR, yClippedR, durColor, {
+            dashed: true,
+            hollowDots: true,
+            areaFill: false,
+            alpha: isSolo ? 0.92 : 0.62,
+            denseAlpha: isSolo ? 0.8 : 0.48,
+          });
+        }
+        // Pass 2: Left-axis TTFT curves on top (solid + filled dots)
+        for (const s of drawOrder) {
+          drawInstantCurve(s.xs, s.px, s.ys, s.len, yFor, yMax, yClipped, s.color, {
+            dashed: false,
+            hollowDots: false,
+            areaFill: seriesList.length === 1,
+            alpha: 1,
+            denseAlpha: 0.85,
+          });
+        }
+      } else {
+        for (const s of drawOrder) {
+          if (isCumulative) {
+            const dec = decimatePixelColumns(s.px, s.ys, Math.max(300, Math.round(plotW)));
+            const px = dec.px;
+            const py = new Float64Array(dec.len);
+            for (let j = 0; j < dec.len; j++) py[j] = yFor(dec.val[j]);
+            if (dec.len >= 2) {
+              const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+              grad.addColorStop(0, hexToRgba(s.color, 0.22));
+              grad.addColorStop(1, hexToRgba(s.color, 0.01));
+              ctx.beginPath();
+              traceMonotoneCanvas(ctx, px, py, dec.len, baseY, padT);
+              ctx.lineTo(px[dec.len - 1], baseY);
+              ctx.lineTo(px[0], baseY);
+              ctx.closePath();
+              ctx.fillStyle = grad;
+              ctx.fill();
+
+              ctx.beginPath();
+              traceMonotoneCanvas(ctx, px, py, dec.len, baseY, padT);
+              ctx.strokeStyle = s.color;
+              ctx.lineWidth = 2;
+              ctx.lineJoin = "round";
+              ctx.lineCap = "round";
+              ctx.stroke();
+            } else if (dec.len === 1) {
+              ctx.beginPath();
+              ctx.arc(px[0], py[0], 3.5, 0, Math.PI * 2);
+              ctx.fillStyle = s.color;
+              ctx.fill();
+            }
+            if (s.len <= 90) {
               for (let j = 0; j < s.len; j++) {
                 ctx.beginPath();
-                ctx.arc(s.px[j], yFor(s.ys[j]), r, 0, Math.PI * 2);
+                ctx.arc(s.px[j], yFor(s.ys[j]), s.len <= 25 ? 3 : 2.1, 0, Math.PI * 2);
+                ctx.fillStyle = s.color;
                 ctx.fill();
-                if (r >= 2.4) ctx.stroke();
               }
             }
+          } else {
+            drawInstantCurve(s.xs, s.px, s.ys, s.len, yFor, yMax, yClipped, s.color);
           }
         }
       }
@@ -3296,6 +3543,42 @@ export function createUsageDashboard(mount, adapter) {
             ctx.fillStyle = hexToRgba(seriesList[si].color, 0.88);
             ctx.fillRect(cx - barW / 2, yTop, barW, h);
             stack += val;
+          }
+        } else if (isDualLatency) {
+          const active = [];
+          for (let si = 0; si < seriesList.length; si++) {
+            const c = slot.perSeries[si];
+            if (c.cnt > 0 || c.cnt2 > 0) {
+              active.push({
+                si,
+                valL: c.cnt > 0 ? c.sum / c.cnt : NaN,
+                valR: c.cnt2 > 0 ? c.sum2 / c.cnt2 : NaN,
+              });
+            }
+          }
+          if (active.length) {
+            const groupW = Math.max(3, (barW - (active.length - 1)) / active.length);
+            const halfW = Math.max(1.5, (groupW - 1) / 2);
+            active.forEach((item, ai) => {
+              const s = seriesList[item.si];
+              const gx = cx - barW / 2 + ai * (groupW + 1);
+              if (!Number.isNaN(item.valL)) {
+                const yTop = yFor(item.valL);
+                const h = Math.max(2, baseY - yTop);
+                ctx.fillStyle = hexToRgba(s.color, 0.88);
+                ctx.fillRect(gx, baseY - h, halfW, h);
+              }
+              if (!Number.isNaN(item.valR)) {
+                const durCol = getDurColor(s);
+                const yTopR = yForR(item.valR);
+                const hR = Math.max(2, baseY - yTopR);
+                ctx.fillStyle = hexToRgba(durCol, 0.34);
+                ctx.fillRect(gx + halfW + 1, baseY - hR, halfW, hR);
+                ctx.strokeStyle = hexToRgba(durCol, 0.85);
+                ctx.lineWidth = 0.8;
+                ctx.strokeRect(gx + halfW + 1 + 0.4, baseY - hR + 0.4, Math.max(0.5, halfW - 0.8), Math.max(0.5, hR - 0.8));
+              }
+            });
           }
         } else {
           const active = [];
@@ -3329,56 +3612,97 @@ export function createUsageDashboard(mount, adapter) {
     } else {
       const barW = Math.max(3, Math.min(10, (plotW / Math.max(12, totalVisiblePts)) * 0.65));
       for (const s of [...seriesList].reverse()) {
-        ctx.fillStyle = hexToRgba(s.color, 0.86);
+        const durCol = isDualLatency ? getDurColor(s) : s.color;
         for (let j = 0; j < s.len; j++) {
-          const x = s.px[j] - barW / 2;
-          const yTop = yFor(s.ys[j]);
-          const h = Math.max(2, baseY - yTop);
-          ctx.fillRect(x, baseY - h, barW, h);
-          if (yClipped && s.ys[j] > yMax) {
-            const ox = s.px[j];
-            const oy = padT + 4;
-            ctx.fillStyle = s.color;
-            ctx.beginPath();
-            ctx.moveTo(ox, oy - 3.5);
-            ctx.lineTo(ox + 3, oy + 2);
-            ctx.lineTo(ox - 3, oy + 2);
-            ctx.closePath();
-            ctx.fill();
+          if (isDualLatency) {
+            const hw = Math.max(2, barW / 2);
+            if (!Number.isNaN(s.ys[j])) {
+              const yTop = yFor(s.ys[j]);
+              const h = Math.max(2, baseY - yTop);
+              ctx.fillStyle = hexToRgba(s.color, 0.86);
+              ctx.fillRect(s.px[j] - hw - 0.5, baseY - h, hw, h);
+            }
+            if (s.ys2 && !Number.isNaN(s.ys2[j])) {
+              const yTopR = yForR(s.ys2[j]);
+              const hR = Math.max(2, baseY - yTopR);
+              ctx.fillStyle = hexToRgba(durCol, 0.34);
+              ctx.fillRect(s.px[j] + 0.5, baseY - hR, hw, hR);
+              ctx.strokeStyle = hexToRgba(durCol, 0.85);
+              ctx.lineWidth = 0.8;
+              ctx.strokeRect(s.px[j] + 0.9, baseY - hR + 0.4, Math.max(0.5, hw - 0.8), Math.max(0.5, hR - 0.8));
+            }
+          } else {
             ctx.fillStyle = hexToRgba(s.color, 0.86);
+            const x = s.px[j] - barW / 2;
+            const yTop = yFor(s.ys[j]);
+            const h = Math.max(2, baseY - yTop);
+            ctx.fillRect(x, baseY - h, barW, h);
+            if (yClipped && s.ys[j] > yMax) {
+              const ox = s.px[j];
+              const oy = padT + 4;
+              ctx.fillStyle = s.color;
+              ctx.beginPath();
+              ctx.moveTo(ox, oy - 3.5);
+              ctx.lineTo(ox + 3, oy + 2);
+              ctx.lineTo(ox - 3, oy + 2);
+              ctx.closePath();
+              ctx.fill();
+            }
           }
         }
       }
     }
 
-    // 5. Average Reference Line for instantaneous metrics (Cache Hit / Speed / TTFT)
-    if (isInstant && (refAvg > 0 || metric === "cache_hit")) {
-      const refY = Math.round(yFor(refAvg)) + 0.5;
+    // 5. Average Reference Line(s) for instantaneous metrics (Cache Hit / Speed / TTFT + Duration)
+    const drawRefLine = (yPos, label, align, strokeColor, dash) => {
+      const refY = Math.round(yPos) + 0.5;
       ctx.save();
       ctx.beginPath();
-      ctx.setLineDash([5, 4]);
-      ctx.strokeStyle = hexToRgba(cMuted, 0.65);
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 1.2;
       ctx.moveTo(padL, refY);
       ctx.lineTo(W - padR, refY);
       ctx.stroke();
+      ctx.font = `600 10.5px ${cFont}`;
+      const tw = ctx.measureText(label).width;
+      const bx = align === "left" ? padL + 6 : W - padR - tw - 12;
+      const by = refY - 19 >= padT + 2 ? refY - 19 : Math.min(baseY - 18, refY + 4);
+      ctx.fillStyle = hexToRgba(cSurface, 0.9);
+      ctx.fillRect(bx, by, tw + 10, 16);
+      ctx.fillStyle = strokeColor;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, bx + 5, by + 8);
+      ctx.restore();
+    };
+
+    if (isDualLatency) {
+      if (refAvg > 0) {
+        drawRefLine(
+          yFor(refAvg),
+          tr.avgRefTtft(fmtSec(refAvg, state.lang)),
+          "left",
+          seriesList.length === 1 ? hexToRgba(leftHeaderColor, 0.8) : hexToRgba(cMuted, 0.72),
+          [5, 4]
+        );
+      }
+      if (refAvgR > 0) {
+        drawRefLine(
+          yForR(refAvgR),
+          tr.avgRefDur(fmtSec(refAvgR, state.lang)),
+          "right",
+          seriesList.length === 1 ? hexToRgba(rightHeaderColor, 0.85) : hexToRgba(cMuted, 0.65),
+          [2, 3]
+        );
+      }
+    } else if (isInstant && (refAvg > 0 || metric === "cache_hit")) {
       const refText = metric === "speed"
         ? fmtSpeed(refAvg, state.lang)
         : metric === "cache_hit"
           ? `${refAvg.toFixed(1)}%`
           : fmtSec(refAvg, state.lang);
-      const label = tr.avgRef(refText);
-      ctx.font = `600 10.5px ${cFont}`;
-      const tw = ctx.measureText(label).width;
-      const bx = W - padR - tw - 12;
-      const by = refY - 19 >= padT + 2 ? refY - 19 : Math.min(baseY - 18, refY + 4);
-      ctx.fillStyle = hexToRgba(cSurface, 0.9);
-      ctx.fillRect(bx, by, tw + 10, 16);
-      ctx.fillStyle = cMuted;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText(label, bx + 5, by + 8);
-      ctx.restore();
+      drawRefLine(yFor(refAvg), tr.avgRef(refText), "right", hexToRgba(cMuted, 0.65), [5, 4]);
     }
 
     ctx.restore();
@@ -3422,6 +3746,14 @@ export function createUsageDashboard(mount, adapter) {
         let totalCnt = 0;
         seriesList.forEach((s, si) => {
           const cell = slot.perSeries[si];
+          if (isDualLatency) {
+            if (!cell.cnt && !cell.cnt2) return;
+            const valL = cell.cnt > 0 ? cell.sum / cell.cnt : 0;
+            const valR = cell.cnt2 > 0 ? cell.sum2 / cell.cnt2 : 0;
+            totalCnt += Math.max(cell.cnt, cell.cnt2);
+            rows.push({ key: s.key, color: s.color, val: valR || valL, valL, valR, cnt: Math.max(cell.cnt, cell.cnt2) });
+            return;
+          }
           if (!cell.cnt) return;
           const val = isInstant ? cell.sum / cell.cnt : cell.sum;
           sum += val;
@@ -3435,7 +3767,14 @@ export function createUsageDashboard(mount, adapter) {
         const totalTag = !isInstant && rows.length > 1 ? `<span class="tip-val">${esc(formatMetricVal(metric, sum, state.lang))}</span>` : (totalCnt ? `<span class="tip-val">${totalCnt} ${esc(tr.tipCalls)}</span>` : "");
         const rowsHtml = rows.length
           ? rows
-              .map((r) => `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(formatMetricVal(metric, r.val, state.lang))}</span></div>`)
+              .map((r) => {
+                if (isDualLatency) {
+                  const lTxt = r.valL > 0 ? fmtSec(r.valL, state.lang) : "—";
+                  const rTxt = r.valR > 0 ? fmtSec(r.valR, state.lang) : "—";
+                  return `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(`${lTxt} / ${rTxt}`)}</span></div>`;
+                }
+                return `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val">${esc(formatMetricVal(metric, r.val, state.lang))}</span></div>`;
+              })
               .join("")
           : `<div class="tip-row"><span class="tip-name">${esc(tr.emptySlot)}</span></div>`;
         showTooltip(`<div class="tip-title"><span>${esc(title)}</span>${totalTag}</div>${rowsHtml}`, clientX, clientY);
@@ -3449,13 +3788,21 @@ export function createUsageDashboard(mount, adapter) {
       for (const s of seriesList) {
         const idx = nearestSortedIndex(s.px, mx);
         const px = s.px[idx];
-        const py = yFor(s.ys[idx]);
+        const py1 = !Number.isNaN(s.ys[idx]) ? yFor(s.ys[idx]) : NaN;
+        const py2 = isDualLatency && s.ys2 && !Number.isNaN(s.ys2[idx]) ? yForR(s.ys2[idx]) : NaN;
         const dxPx = Math.abs(px - mx);
-        const dyPx = Math.abs(py - my);
+        let dyPx = 0;
+        if (!Number.isNaN(py1) && !Number.isNaN(py2)) {
+          dyPx = Math.min(Math.abs(py1 - my), Math.abs(py2 - my));
+        } else if (!Number.isNaN(py1)) {
+          dyPx = Math.abs(py1 - my);
+        } else if (!Number.isNaN(py2)) {
+          dyPx = Math.abs(py2 - my);
+        }
         const score = dxPx * 2.2 + dyPx * 0.45;
         if (score < bestScore) {
           bestScore = score;
-          best = { s, idx, px, py };
+          best = { s, idx, px, py1, py2 };
         }
       }
 
@@ -3464,7 +3811,7 @@ export function createUsageDashboard(mount, adapter) {
         return;
       }
 
-      const { s, idx, px, py } = best;
+      const { s, idx, px, py1, py2 } = best;
 
       octx.save();
       octx.beginPath();
@@ -3475,23 +3822,54 @@ export function createUsageDashboard(mount, adapter) {
       octx.lineTo(Math.round(px) + 0.5, baseY);
       octx.stroke();
 
-      octx.beginPath();
-      octx.arc(px, py, 7.5, 0, Math.PI * 2);
-      octx.fillStyle = hexToRgba(s.color, 0.22);
-      octx.fill();
+      if (isDualLatency && !Number.isNaN(py2)) {
+        const durCol = getDurColor(s);
+        octx.beginPath();
+        octx.arc(px, py2, 7.5, 0, Math.PI * 2);
+        octx.fillStyle = hexToRgba(durCol, 0.2);
+        octx.fill();
 
-      octx.beginPath();
-      octx.arc(px, py, 4.2, 0, Math.PI * 2);
-      octx.fillStyle = s.color;
-      octx.fill();
-      octx.strokeStyle = cSurface;
-      octx.lineWidth = 2;
-      octx.stroke();
+        octx.beginPath();
+        octx.arc(px, py2, 4.2, 0, Math.PI * 2);
+        octx.fillStyle = cSurface;
+        octx.fill();
+        octx.strokeStyle = durCol;
+        octx.lineWidth = 2.2;
+        octx.stroke();
+      }
+
+      if (!Number.isNaN(py1)) {
+        octx.beginPath();
+        octx.arc(px, py1, 7.5, 0, Math.PI * 2);
+        octx.fillStyle = hexToRgba(s.color, 0.22);
+        octx.fill();
+
+        octx.beginPath();
+        octx.arc(px, py1, 4.2, 0, Math.PI * 2);
+        octx.fillStyle = s.color;
+        octx.fill();
+        octx.strokeStyle = cSurface;
+        octx.lineWidth = 2;
+        octx.stroke();
+      }
       octx.restore();
 
       const timeStr = formatFullTipTime(s.xs[idx]);
       let detailRows = "";
-      if (isInstant) {
+      if (isDualLatency) {
+        const tfMs = s.ys[idx];
+        const durMs = s.ys2 ? s.ys2[idx] : NaN;
+        const durCol = getDurColor(s);
+        const tfStr = !Number.isNaN(tfMs) && tfMs > 0 ? fmtSec(tfMs, state.lang) : "—";
+        const durStr = !Number.isNaN(durMs) && durMs > 0 ? fmtSec(durMs, state.lang) : "—";
+        const decMs = !Number.isNaN(tfMs) && !Number.isNaN(durMs) && durMs > tfMs ? durMs - tfMs : 0;
+        detailRows =
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span></div>` +
+          `<div class="tip-row"><span class="tip-name">${esc(tr.tipTtft)}</span><span class="tip-val">${esc(tfStr)}</span></div>` +
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${durCol};opacity:0.8"></span>${esc(tr.tipDuration)}</span><span class="tip-val">${esc(durStr)}</span></div>` +
+          (decMs > 0 ? `<div class="tip-row"><span class="tip-name">${esc(tr.tipDecode)}</span><span class="tip-val">${esc(fmtSec(decMs, state.lang))}</span></div>` : "") +
+          `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
+      } else if (isInstant) {
         const mainVal = metric === "speed"
           ? fmtSpeed(s.ys[idx], state.lang)
           : metric === "cache_hit"
@@ -4215,6 +4593,16 @@ export function createUsageDashboard(mount, adapter) {
         const next = btn.getAttribute("data-cacheyscale");
         if (next && next !== state.cacheYScale) {
           state.cacheYScale = next;
+          updateAnalyticsOnly();
+        }
+      });
+    });
+
+    card.querySelectorAll("[data-latmode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-latmode");
+        if (next && next !== state.latencyMode) {
+          state.latencyMode = next;
           updateAnalyticsOnly();
         }
       });
