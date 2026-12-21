@@ -153,6 +153,19 @@ function parseModelElement(modelName) {
   return null;
 }
 
+function shortModelLabel(modelName) {
+  const raw = String(modelName || "").trim();
+  if (!raw) return "—";
+  const low = raw.toLowerCase();
+  if (low === "gemini-flash-worker-agy") return "flash-worker";
+  if (low === "gemini-pro-orchestrator-g1-pro") return "orchestrator";
+  const el = parseModelElement(raw);
+  if (el) {
+    return el.variantTag ? `${el.name} ${el.variantTag}` : el.name;
+  }
+  return raw.replace(/^gemini-(?:4-)?/i, "");
+}
+
 function renderElementTile(el, { size = "tile", title = "" } = {}) {
   const tip = title || el.model || `${el.num} ${el.name}`;
   const numHtml = size !== "xs" ? `<span class="elem-num">${el.num}</span>` : "";
@@ -222,7 +235,11 @@ const I18N = {
       allPriced: "按公开价目本地估算",
       cacheDetail: (r, d) => `命中 ${r} / 输入 ${d}`,
       timedCount: (n) => `${n} 次计时`,
+      timedShort: (n) => `${n} 次`,
       avgTtft: (s) => `首字平均 ${s}`,
+      ttftShort: (s) => `首字 ${s}`,
+      speedModelTip: (model, speed, cnt, ttft) =>
+        `${model} · ${speed} · ${cnt} 次计时${ttft ? ` · 首字平均 ${ttft}` : ""} · 点击查看该模型速度曲线`,
       tokPerSec: "token/秒",
       speedScopeTag: "不含纯工具/短尾",
       speedScopeTip: "常规稳态回复按解码阶段计算（无思考摘要时仅计正文 Token）；纯工具调用与短尾解码请求在「请求明细」中保留端到端速度，不计入均速、模型榜与速度图表",
@@ -432,7 +449,11 @@ const I18N = {
       allPriced: "Local list-price estimate",
       cacheDetail: (r, d) => `${r} hit / ${d} input`,
       timedCount: (n) => `${n} timed`,
+      timedShort: (n) => `${n}×`,
       avgTtft: (s) => `avg TTFT ${s}`,
+      ttftShort: (s) => `TTFT ${s}`,
+      speedModelTip: (model, speed, cnt, ttft) =>
+        `${model} · ${speed} · ${cnt} timed${ttft ? ` · avg TTFT ${ttft}` : ""} · Click to filter speed chart`,
       tokPerSec: "tok/s",
       speedScopeTag: "Excl. tool/short",
       speedScopeTip: "Steady-state replies measure decode-phase tok/s (answer tokens only when thinking is silent); tool-only and short-tail calls keep E2E speed in Requests only and are excluded from speed aggregates",
@@ -2131,6 +2152,111 @@ export function createUsageDashboard(mount, adapter) {
     return `<div id="settings-quota-status"></div>`;
   }
 
+  function renderSpeedKpiCell(data) {
+    const tr = t();
+    const timedModels = (data.models || [])
+      .filter((m) => m.avg_speed > 0 && (m.speed_count || 0) > 0)
+      .sort((a, b) => (b.speed_count || 0) - (a.speed_count || 0) || (b.tokens || 0) - (a.tokens || 0));
+
+    if (!timedModels.length) {
+      return `
+          <div class="kpi-cell kpi-cell-speed" id="kpi-speed-cell">
+            <div class="kpi-label">
+              <span>${esc(tr.kpi.speed)}</span>
+              <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
+            </div>
+            <div class="kpi-value">—</div>
+            <div class="kpi-sub">—</div>
+          </div>`;
+    }
+
+    const mode = state.settings.model_display || "element";
+
+    // 1–2 timed models: spacious side-by-side breakdown with tile + speed + count/TTFT
+    if (timedModels.length <= 2) {
+      const itemsHtml = timedModels
+        .map((m) => {
+          const el = parseModelElement(m.model);
+          const color = hashColor(m.model);
+          const spInt = Math.round(m.avg_speed);
+          const isSel = state.selectedSeries === m.model;
+          const ttftStr = m.avg_ttft_ms ? fmtSec(m.avg_ttft_ms, state.lang) : "";
+          const tip = tr.kpi.speedModelTip(m.model, fmtSpeed(m.avg_speed, state.lang), m.speed_count || 0, ttftStr);
+          let leadHtml = "";
+          if (mode !== "text" && el) {
+            const tile = renderElementTile(el, { size: "sm", title: m.model });
+            const extra = mode === "element_name"
+              ? `<span class="speed-duo-name">${esc(shortModelLabel(m.model))}</span>`
+              : el.variantTag
+                ? `<span class="elem-variant-badge">${esc(el.variantTag)}</span>`
+                : "";
+            leadHtml = `${tile}${extra}`;
+          } else {
+            leadHtml = `<span class="speed-chip-dot" style="background:${color};margin-left:0"></span><span class="speed-duo-name">${esc(shortModelLabel(m.model))}</span>`;
+          }
+          const subParts = [tr.kpi.timedShort(m.speed_count || 0)];
+          if (ttftStr) subParts.push(tr.kpi.ttftShort(ttftStr));
+          const unitStr = timedModels.length === 1 ? tr.kpi.tokPerSec : "tok/s";
+          return `
+            <button class="speed-duo-item${isSel ? " selected" : ""}" type="button" data-speed-model="${esc(m.model)}" title="${esc(tip)}">
+              <div class="speed-duo-main">
+                ${leadHtml}
+                <span class="speed-duo-val">${spInt}<span class="unit">${esc(unitStr)}</span></span>
+              </div>
+              <div class="speed-duo-sub">${esc(subParts.join(" · "))}</div>
+            </button>`;
+        })
+        .join("");
+
+      return `
+          <div class="kpi-cell kpi-cell-speed" id="kpi-speed-cell">
+            <div class="kpi-label">
+              <span>${esc(tr.kpi.speed)}</span>
+              <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
+            </div>
+            <div class="kpi-speed-duo${timedModels.length === 1 ? " single" : ""}">${itemsHtml}</div>
+          </div>`;
+    }
+
+    // 3+ timed models: ultra-compact per-model speed chips (unit in header so all models fit cleanly)
+    const chipsHtml = timedModels
+      .map((m) => {
+        const el = parseModelElement(m.model);
+        const color = hashColor(m.model);
+        const spInt = Math.round(m.avg_speed);
+        const isSel = state.selectedSeries === m.model;
+        const ttftStr = m.avg_ttft_ms ? fmtSec(m.avg_ttft_ms, state.lang) : "";
+        const tip = tr.kpi.speedModelTip(m.model, fmtSpeed(m.avg_speed, state.lang), m.speed_count || 0, ttftStr);
+        let leadHtml = "";
+        if (mode !== "text" && el) {
+          const tile = renderElementTile(el, { size: "xs", title: m.model });
+          const extra = mode === "element_name"
+            ? `<span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`
+            : el.variantTag
+              ? `<span class="speed-chip-tag">${esc(el.variantTag)}</span>`
+              : "";
+          leadHtml = `${tile}${extra}`;
+        } else {
+          leadHtml = `<span class="speed-chip-dot" style="background:${color}"></span><span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`;
+        }
+        return `
+          <button class="speed-model-chip${isSel ? " selected" : ""}" type="button" data-speed-model="${esc(m.model)}" title="${esc(tip)}">
+            ${leadHtml}
+            <span class="speed-chip-val">${spInt}</span>
+          </button>`;
+      })
+      .join("");
+
+    return `
+        <div class="kpi-cell kpi-cell-speed" id="kpi-speed-cell">
+          <div class="kpi-label">
+            <span class="kpi-label-left"><span>${esc(tr.kpi.speed)}</span><span class="kpi-label-unit">tok/s</span></span>
+            <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
+          </div>
+          <div class="kpi-speed-chips">${chipsHtml}</div>
+        </div>`;
+  }
+
   function renderOverviewBento(data) {
     const tr = t();
     const tot = data.totals || {};
@@ -2145,20 +2271,8 @@ export function createUsageDashboard(mount, adapter) {
     const pOut = totalTok ? (out / totalTok) * 100 : 0;
     const pCache = totalTok ? (cacheAll / totalTok) * 100 : 0;
 
-    const costUnknown = tot.cost_unknown || 0;
-    const costText = `${money(tot.cost || 0)}${costUnknown > 0 ? "+" : ""}`;
-    const costSub = costUnknown > 0 ? tr.kpi.unpriced(costUnknown) : tr.kpi.allPriced;
-
     const hitPct = (tot.cache_hit || 0) * 100;
     const hitDen = inp + cr;
-
-    const speedNum = tot.avg_speed ? Math.round(tot.avg_speed) : 0;
-    const speedDisplay = speedNum
-      ? `${speedNum}<span class="unit">${esc(tr.kpi.tokPerSec)}</span>`
-      : "—";
-    const speedSubParts = [];
-    if (tot.speed_count) speedSubParts.push(tr.kpi.timedCount(tot.speed_count));
-    if (tot.avg_ttft_ms) speedSubParts.push(tr.kpi.avgTtft(fmtSec(tot.avg_ttft_ms, state.lang)));
 
     return `
       <section class="card overview-bento">
@@ -2182,14 +2296,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
           </div>
-          <div class="kpi-cell">
-            <div class="kpi-label">
-              <span>${esc(tr.kpi.speed)}</span>
-              <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
-            </div>
-            <div class="kpi-value">${speedDisplay}</div>
-            <div class="kpi-sub">${esc(speedSubParts.join(" · ") || "—")}</div>
-          </div>
+          ${renderSpeedKpiCell(data)}
         </div>
         ${renderEmbeddedHeatmap(data)}
       </section>`;
@@ -3870,6 +3977,7 @@ export function createUsageDashboard(mount, adapter) {
         state.page = 1;
         state.fetchOffset = 0;
         state.fetchLimit = defaultFetchLimit;
+        syncSpeedKpiSelection();
         updateAnalyticsOnly();
       });
     });
@@ -3900,11 +4008,38 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  function syncSpeedKpiSelection() {
+    mount.querySelectorAll("[data-speed-model]").forEach((btn) => {
+      const m = btn.getAttribute("data-speed-model");
+      btn.classList.toggle("selected", Boolean(m && state.selectedSeries === m));
+    });
+  }
+
   function bindQuotaEvents() {
     mount.querySelectorAll("[data-action='refresh-quota']").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         void refreshQuota({ force: true });
+      });
+    });
+  }
+
+  function bindSpeedKpiEvents() {
+    mount.querySelectorAll("[data-speed-model]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const model = btn.getAttribute("data-speed-model");
+        if (!model) return;
+        if (state.selectedSeries === model && state.metric === "speed") {
+          state.selectedSeries = null;
+        } else {
+          state.selectedSeries = model;
+          state.metric = "speed";
+        }
+        state.page = 1;
+        state.fetchOffset = 0;
+        state.fetchLimit = defaultFetchLimit;
+        syncSpeedKpiSelection();
+        updateAnalyticsOnly();
       });
     });
   }
@@ -4061,6 +4196,7 @@ export function createUsageDashboard(mount, adapter) {
     bindAnalyticsEvents();
     bindHeatmapEvents();
     bindQuotaEvents();
+    bindSpeedKpiEvents();
 
     mount.querySelectorAll("[data-req-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
