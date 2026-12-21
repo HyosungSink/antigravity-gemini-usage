@@ -60,6 +60,18 @@ const dashboard = createUsageDashboard(mount, {
     }
     return res.json();
   },
+  fetchQuota: async ({ force = false } = {}) => {
+    const res = await fetch(force ? "/api/quota?force=1" : "/api/quota", { cache: "no-store" });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.error) detail = body.error;
+      } catch {}
+      throw new Error(detail);
+    }
+    return res.json();
+  },
 });
 
 if (window.__BOOT_DATA__ && window.__BOOT_DATA__.totals) {

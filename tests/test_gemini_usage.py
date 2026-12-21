@@ -1178,6 +1178,185 @@ class UsageTests(unittest.TestCase):
             self.assertIn("纯工具 1", md)
             self.assertIn("短尾解码 4", md)
 
+    def test_server_quota_parsing_caching_degradation_and_mcp_endpoint(self) -> None:
+        sample_stdout = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Shared per-group limits",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Gemini Neon, Hydrogen",
+                            "buckets": [
+                                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.861, "reset_time": "2026-12-26T11:40:19Z"},
+                                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.901, "reset_time": "2026-12-21T11:00:17Z"},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Claude Opus 5.5, Sonnet 5.5",
+                            "buckets": [
+                                {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1},
+                                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1},
+                            ],
+                        },
+                    ],
+                },
+            },
+        })
+
+        # 1. Parser sorts 5h before weekly & computes clean short names
+        parsed = module._parse_agy_usage_output(sample_stdout, "", 0)
+        self.assertEqual(parsed["status"], "ok")
+        self.assertEqual([g["short_name"] for g in parsed["groups"]], ["Gemini", "Claude/GPT"])
+        self.assertEqual([b["window"] for b in parsed["groups"][0]["buckets"]], ["5h", "weekly"])
+        self.assertAlmostEqual(parsed["groups"][0]["buckets"][0]["remaining_fraction"], 0.901, places=3)
+
+        # 2. Outdated CLI and unsupported auth degrade cleanly
+        outdated = module._parse_agy_usage_output("Usage of agy:\n  --help\n", "", 2)
+        self.assertEqual(outdated["status"], "unavailable")
+        self.assertEqual(outdated["reason"], "cli_outdated")
+        byok = module._parse_agy_usage_output(json.dumps({"status": "ERROR", "error": "Not available when signed in with API key"}), "", 1)
+        self.assertEqual(byok["status"], "unavailable")
+        self.assertEqual(byok["reason"], "not_supported_auth")
+
+        # 3. Disk cache, hit-without-exec, transient failure preservation, and MCP get_quota tool
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "cache"
+            settings_file = tmp_path / "settings.json"
+            count_file = tmp_path / "calls.txt"
+            mode_file = tmp_path / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+
+            fake_agy = tmp_path / "fake_agy.py"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"cf = Path({str(count_file)!r})\n"
+                f"mf = Path({str(mode_file)!r})\n"
+                "n = int(cf.read_text()) if cf.exists() else 0\n"
+                "cf.write_text(str(n + 1))\n"
+                "mode = mf.read_text().strip()\n"
+                "if mode == 'ok':\n"
+                f"    sys.stdout.write({sample_stdout!r})\n"
+                "    sys.exit(0)\n"
+                "sys.stderr.write('temporary network error\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+
+            old_cache_env = os.environ.get("ANTIGRAVITY_USAGE_CACHE_DIR")
+            old_agy_env = os.environ.get("ANTIGRAVITY_AGY_BIN")
+            old_set_env = os.environ.get("ANTIGRAVITY_USAGE_SETTINGS_PATH")
+            try:
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_AGY_BIN"] = "none"
+                module._QUOTA_MEM_CACHE = (None, None)
+
+                # Missing binary -> cli_missing
+                miss = module.fetch_server_quota(force=True)
+                self.assertEqual(miss["status"], "unavailable")
+                self.assertEqual(miss["reason"], "cli_missing")
+
+                # Valid fake agy -> fetches once, writes cache, second non-forced call hits cache (calls == 1)
+                os.environ["ANTIGRAVITY_AGY_BIN"] = str(fake_agy)
+                first = module.fetch_server_quota(force=True)
+                self.assertEqual(first["status"], "ok")
+                self.assertEqual(len(first["groups"]), 2)
+                self.assertFalse(first["stale"])
+                self.assertEqual(int(count_file.read_text()), 1)
+
+                second = module.fetch_server_quota(force=False)
+                self.assertEqual(second["status"], "ok")
+                self.assertEqual(int(count_file.read_text()), 1)
+
+                # Non-blocking read_cached_quota returns snapshot immediately
+                cached = module.read_cached_quota()
+                self.assertIsNotNone(cached)
+                self.assertEqual(len(cached["groups"]), 2)
+
+                # Transient failure on forced refresh preserves last good groups with stale=True and backoff
+                mode_file.write_text("fail", encoding="utf-8")
+                failed = module.fetch_server_quota(force=True)
+                self.assertEqual(failed["status"], "ok")
+                self.assertEqual(len(failed["groups"]), 2)
+                self.assertTrue(failed["stale"])
+                self.assertFalse(failed["needs_refresh"])
+                self.assertEqual(int(count_file.read_text()), 2)
+
+                # Non-forced call during backoff does NOT re-invoke agy
+                backoff = module.fetch_server_quota(force=False)
+                self.assertEqual(int(count_file.read_text()), 2)
+                self.assertTrue(backoff["stale"])
+
+                # MCP server exposes get_quota (<=60 chars), save_settings supports show_server_quota
+                mode_file.write_text("ok", encoding="utf-8")
+                mcp_env = {
+                    **os.environ,
+                    "ANTIGRAVITY_USAGE_CACHE_DIR": str(cache_dir),
+                    "ANTIGRAVITY_USAGE_SETTINGS_PATH": str(settings_file),
+                    "ANTIGRAVITY_AGY_BIN": str(fake_agy),
+                }
+                with subprocess.Popen(
+                    ["node", str(MCP_SCRIPT)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=mcp_env,
+                ) as mcp_proc:
+                    try:
+                        def mcp_rpc(msg):
+                            mcp_proc.stdin.write(json.dumps(msg) + "\n")
+                            mcp_proc.stdin.flush()
+                            return json.loads(mcp_proc.stdout.readline())
+
+                        tools = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                        tool_names = {t["name"] for t in tools["result"]["tools"]}
+                        self.assertIn("get_quota", tool_names)
+                        for tname in tool_names:
+                            full = f"mcp_antigravity-gemini-usage_gemini-usage_{tname}"
+                            self.assertLessEqual(len(full), 60)
+
+                        qres = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "get_quota", "arguments": {"force": True}},
+                        })
+                        qsc = qres["result"]["structuredContent"]
+                        self.assertEqual(qsc["status"], "ok")
+                        self.assertFalse(qsc["stale"])
+                        self.assertEqual(len(qsc["groups"]), 2)
+
+                        sres = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "save_settings", "arguments": {"show_server_quota": False}},
+                        })
+                        self.assertFalse(sres["result"]["structuredContent"]["show_server_quota"])
+                    finally:
+                        mcp_proc.terminate()
+                        mcp_proc.wait(timeout=5)
+            finally:
+                module._QUOTA_MEM_CACHE = (None, None)
+                for key, old in (
+                    ("ANTIGRAVITY_USAGE_CACHE_DIR", old_cache_env),
+                    ("ANTIGRAVITY_AGY_BIN", old_agy_env),
+                    ("ANTIGRAVITY_USAGE_SETTINGS_PATH", old_set_env),
+                ):
+                    if old is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = old
+
 
 if __name__ == "__main__":
     unittest.main()

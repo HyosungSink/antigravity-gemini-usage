@@ -26,6 +26,9 @@ function cleanDate(value) {
 // --- Persistent async Python worker (Node & Bun compatible) ---
 let workerProc = null;
 let workerSeq = 0;
+let quotaProc = null;
+let quotaInflight = null;
+let quotaInflightForced = false;
 const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
@@ -216,6 +219,75 @@ async function queryReport({ period = "default", start = "", end = "", source = 
   })();
 
   inflight.set(key, run);
+  return run;
+}
+
+function stopQuotaProc(targetProc = quotaProc) {
+  if (!targetProc) return;
+  if (!targetProc.killed) {
+    try { targetProc.kill(); } catch {}
+  }
+  if (quotaProc === targetProc) {
+    quotaProc = null;
+  }
+}
+
+function queryQuota({ force = false } = {}) {
+  const forced = Boolean(force);
+  if (quotaInflight && (!forced || quotaInflightForced)) {
+    return quotaInflight;
+  }
+  if (forced && quotaProc) {
+    stopQuotaProc();
+  }
+  const run = new Promise((resolve, reject) => {
+    const args = [REPORTER, "--quota"];
+    if (forced) args.push("--force");
+    let proc;
+    try {
+      proc = spawn("python3", args, { cwd: HERE, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    quotaProc = proc;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (quotaProc === proc) quotaProc = null;
+      if (quotaInflight === run) {
+        quotaInflight = null;
+        quotaInflightForced = false;
+      }
+      if (err) reject(err);
+      else {
+        microCache.clear();
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => {
+      stopQuotaProc(proc);
+      finish(new Error("quota query timed out"));
+    }, 30000);
+    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.on("error", (err) => finish(err));
+    proc.on("close", (code) => {
+      if (settled) return;
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        finish(null, parsed);
+      } catch {
+        finish(new Error((stderr || `quota helper exited (${code})`).trim()));
+      }
+    });
+  });
+  quotaInflight = run;
+  quotaInflightForced = forced;
   return run;
 }
 
@@ -463,6 +535,16 @@ export async function startServer({ port = 3498 } = {}) {
       }
       return;
     }
+    if (url.pathname === "/api/quota") {
+      try {
+        const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+        const data = await queryQuota({ force });
+        sendJson(res, 200, data, reqOrigin, headOnly);
+      } catch (error) {
+        sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+      }
+      return;
+    }
     if (url.pathname === "/api/health") {
       sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true }, reqOrigin, headOnly);
       return;
@@ -482,11 +564,12 @@ export async function startServer({ port = 3498 } = {}) {
     sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
 
-  const onProcessExit = () => { stopWorker(); };
+  const onProcessExit = () => { stopWorker(); stopQuotaProc(); };
   process.once("exit", onProcessExit);
   server.on("close", () => {
     process.removeListener("exit", onProcessExit);
     stopWorker();
+    stopQuotaProc();
   });
 
   await new Promise((resolve, reject) => {
@@ -503,6 +586,7 @@ export async function startServer({ port = 3498 } = {}) {
 
   const stop = () => new Promise((resolve) => {
     stopWorker();
+    stopQuotaProc();
     server.close(() => resolve());
     if (typeof server.closeAllConnections === "function") {
       server.closeAllConnections();

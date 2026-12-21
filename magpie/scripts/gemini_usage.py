@@ -17,7 +17,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -116,6 +118,11 @@ SHORT_DECODE_MS = 1000
 THINKING_SHORT_DECODE_MS = 1500
 TOOL_SHORT_DECODE_MS = 400
 MAX_TTFT_RATIO = 0.90
+QUOTA_CACHE_VERSION = 1
+QUOTA_TTL_SEC = 180
+QUOTA_FAIL_TTL_SEC = 120
+QUOTA_UNAVAIL_TTL_SEC = 600
+QUOTA_TIMEOUT_SEC = 25
 
 DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "model_display": "element",
@@ -126,8 +133,10 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "default_x_scale": "active",
     "default_additive_mode": "cumulative",
     "semantic_colors": True,
+    "show_server_quota": True,
 }
 _SETTINGS_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any]] = (None, dict(DEFAULT_UI_SETTINGS))
+_QUOTA_MEM_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (None, None)
 
 
 def extract_effort(raw: Any) -> str:
@@ -1036,6 +1045,8 @@ def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[
         out["default_additive_mode"] = raw["default_additive_mode"]
     if isinstance(raw.get("semantic_colors"), bool):
         out["semantic_colors"] = raw["semantic_colors"]
+    if isinstance(raw.get("show_server_quota"), bool):
+        out["show_server_quota"] = raw["show_server_quota"]
     return out
 
 
@@ -1083,6 +1094,355 @@ def save_ui_settings(patch: Any, reset: bool = False) -> dict[str, Any]:
         st = _stat_pair(path)
         _SETTINGS_CACHE = ((str(path), st[0], st[1]), dict(updated))
     return updated
+
+
+def _quota_cache_file_path() -> Path | None:
+    override = os.environ.get("ANTIGRAVITY_USAGE_CACHE_DIR")
+    if override is not None:
+        cleaned = override.strip()
+        if not cleaned or cleaned.lower() in ("0", "none", "off", "false"):
+            return None
+        return Path(cleaned) / f"quota-cache-v{QUOTA_CACHE_VERSION}.json"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    return base / "antigravity-gemini-usage" / f"quota-cache-v{QUOTA_CACHE_VERSION}.json"
+
+
+def _find_agy_binary() -> str | None:
+    env_bin = os.environ.get("ANTIGRAVITY_AGY_BIN")
+    if env_bin is not None:
+        cleaned = env_bin.strip()
+        if not cleaned or cleaned.lower() in ("0", "none", "off", "false"):
+            return None
+        candidate = Path(cleaned)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        found_env = shutil.which(cleaned)
+        return found_env if found_env else None
+    found = shutil.which("agy")
+    if found:
+        return found
+    home = Path.home()
+    candidates: list[Path]
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        candidates = [
+            local_app / "Antigravity" / "bin" / "agy.exe",
+            home / ".local" / "bin" / "agy.exe",
+            home / ".gemini" / "antigravity" / "bin" / "agy.exe",
+        ]
+    else:
+        candidates = [
+            home / ".local" / "bin" / "agy",
+            home / ".gemini" / "antigravity" / "bin" / "agy",
+            home / "Library" / "Application Support" / "Antigravity" / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+        ]
+    for path in candidates:
+        try:
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        except OSError:
+            continue
+    return None
+
+
+def _short_quota_group_name(name: str) -> str:
+    low = name.strip().lower()
+    if "gemini" in low:
+        return "Gemini"
+    if "claude" in low and "gpt" in low:
+        return "Claude/GPT"
+    if "claude" in low:
+        return "Claude"
+    if "gpt" in low:
+        return "GPT"
+    return name.strip()[:14] or "Quota"
+
+
+def _quota_bucket_order(window: str, bucket_id: str) -> tuple[int, str]:
+    w = (window or "").strip().lower()
+    bid = (bucket_id or "").strip().lower()
+    if w in ("5h", "5-hour", "five_hour") or "5h" in bid:
+        return (0, bid)
+    if w in ("weekly", "7d", "week") or "weekly" in bid:
+        return (1, bid)
+    return (2, bid)
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _parse_agy_usage_output(stdout: str, stderr: str, returncode: int) -> dict[str, Any]:
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    low_combined = combined.lower()
+    if "usage of agy:" in low_combined or "unknown command" in low_combined or "unknown subcommand" in low_combined:
+        return {"status": "unavailable", "reason": "cli_outdated", "groups": []}
+
+    payload = _extract_json_object(stdout)
+    if payload is None:
+        if any(tok in low_combined for tok in ("api key", "not signed in", "not logged in", "unauthenticated", "login")):
+            return {"status": "unavailable", "reason": "not_supported_auth", "groups": []}
+        return {
+            "status": "error",
+            "reason": f"invalid_output_rc_{returncode}",
+            "message": (stderr or stdout or "").strip()[:240],
+            "groups": [],
+        }
+
+    status_str = str(payload.get("status") or "").upper()
+    resp_text = str(payload.get("response") or "").strip()
+    cmd = payload.get("command") if isinstance(payload.get("command"), dict) else {}
+    data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
+
+    if status_str and status_str != "SUCCESS":
+        err_msg = str(payload.get("error") or resp_text or stderr or "").strip()
+        low_err = err_msg.lower()
+        if any(tok in low_err for tok in ("api key", "not signed in", "not logged in", "unauthenticated", "login", "not available")):
+            return {"status": "unavailable", "reason": "not_supported_auth", "message": err_msg[:240], "groups": []}
+        return {"status": "error", "reason": "command_failed", "message": err_msg[:240], "groups": []}
+
+    raw_groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    groups: list[dict[str, Any]] = []
+    for raw_g in raw_groups:
+        if not isinstance(raw_g, dict):
+            continue
+        g_name = str(raw_g.get("name") or "").strip()
+        if not g_name:
+            continue
+        g_desc = str(raw_g.get("description") or "").strip()
+        raw_buckets = raw_g.get("buckets") if isinstance(raw_g.get("buckets"), list) else []
+        buckets: list[dict[str, Any]] = []
+        for raw_b in raw_buckets:
+            if not isinstance(raw_b, dict):
+                continue
+            frac = raw_b.get("remaining_fraction")
+            try:
+                frac_f = max(0.0, min(1.0, float(frac))) if frac is not None else None
+            except (TypeError, ValueError):
+                frac_f = None
+            if frac_f is None:
+                continue
+            bid = str(raw_b.get("id") or "").strip()
+            bwin = str(raw_b.get("window") or "").strip()
+            buckets.append(
+                {
+                    "id": bid,
+                    "name": str(raw_b.get("name") or "").strip(),
+                    "window": bwin,
+                    "remaining_fraction": round(frac_f, 4),
+                    "reset_time": str(raw_b.get("reset_time") or "").strip(),
+                    "description": str(raw_b.get("description") or "").strip(),
+                }
+            )
+        buckets.sort(key=lambda b: _quota_bucket_order(b["window"], b["id"]))
+        if buckets:
+            groups.append(
+                {
+                    "name": g_name,
+                    "short_name": _short_quota_group_name(g_name),
+                    "description": g_desc,
+                    "buckets": buckets,
+                }
+            )
+
+    summary_text = str(data.get("summary") or "").strip()
+    if not groups and resp_text:
+        low_resp = resp_text.lower()
+        if any(tok in low_resp for tok in ("api key", "not available", "not signed in", "not logged in")):
+            return {"status": "unavailable", "reason": "not_supported_auth", "message": resp_text[:240], "groups": []}
+        summary_text = resp_text[:240]
+
+    if not groups and not summary_text:
+        return {"status": "unavailable", "reason": "empty_quota", "groups": []}
+
+    return {
+        "status": "ok",
+        "description": str(data.get("description") or "").strip(),
+        "summary_text": summary_text,
+        "groups": groups,
+    }
+
+
+def _read_raw_quota_cache() -> dict[str, Any] | None:
+    global _QUOTA_MEM_CACHE
+    path = _quota_cache_file_path()
+    if path is None:
+        return None
+    st = _stat_pair(path)
+    if st == (0, 0):
+        _QUOTA_MEM_CACHE = ((str(path), 0, 0), None)
+        return None
+    cache_key = (str(path), st[0], st[1])
+    prev_key, prev_val = _QUOTA_MEM_CACHE
+    if prev_key == cache_key:
+        return dict(prev_val) if isinstance(prev_val, dict) else None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("version") != QUOTA_CACHE_VERSION:
+        return None
+    _QUOTA_MEM_CACHE = (cache_key, raw)
+    return dict(raw)
+
+
+def _write_quota_cache(payload: dict[str, Any]) -> None:
+    global _QUOTA_MEM_CACHE
+    path = _quota_cache_file_path()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".quota-", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        st = _stat_pair(path)
+        _QUOTA_MEM_CACHE = ((str(path), st[0], st[1]), dict(payload))
+    except OSError:
+        pass
+
+
+def _decorate_quota_snapshot(raw: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+    ts_now = time.time() if now_ts is None else now_ts
+    attempt_ts = float(raw.get("last_attempt_at") or raw.get("fetched_at") or 0)
+    ttl = int(raw.get("ttl_sec") or QUOTA_TTL_SEC)
+    age_sec = max(0, round(ts_now - float(raw.get("fetched_at") or attempt_ts))) if (raw.get("fetched_at") or attempt_ts) else 0
+    needs_refresh = (ts_now - attempt_ts) >= ttl if attempt_ts > 0 else True
+    out = dict(raw)
+    out["age_sec"] = age_sec
+    out["needs_refresh"] = needs_refresh
+    out["stale"] = bool(raw.get("stale") or needs_refresh)
+    return out
+
+
+def read_cached_quota() -> dict[str, Any] | None:
+    """Fast non-blocking read of the disk-cached agy server quota snapshot."""
+    raw = _read_raw_quota_cache()
+    if raw is None:
+        return None
+    return _decorate_quota_snapshot(raw)
+
+
+def fetch_server_quota(force: bool = False) -> dict[str, Any]:
+    """Safely query server quota via official `agy usage --json` with disk caching."""
+    now_ts = time.time()
+    cached = _read_raw_quota_cache()
+    if not force and cached is not None:
+        decorated = _decorate_quota_snapshot(cached, now_ts)
+        if not decorated["needs_refresh"]:
+            return decorated
+
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    agy_bin = _find_agy_binary()
+    if not agy_bin:
+        result: dict[str, Any] = {
+            "version": QUOTA_CACHE_VERSION,
+            "status": "unavailable",
+            "reason": "cli_missing",
+            "source": "agy_cli",
+            "fetched_at": round(now_ts, 3),
+            "fetched_at_iso": now_iso,
+            "last_attempt_at": round(now_ts, 3),
+            "ttl_sec": QUOTA_UNAVAIL_TTL_SEC,
+            "groups": [],
+        }
+        _write_quota_cache(result)
+        return _decorate_quota_snapshot(result, now_ts)
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=QUOTA_TIMEOUT_SEC,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000)
+        parsed = _parse_agy_usage_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+    except subprocess.TimeoutExpired:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000)
+        parsed = {"status": "error", "reason": "timeout", "message": "agy usage timed out", "groups": []}
+    except OSError as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000)
+        parsed = {"status": "error", "reason": "exec_error", "message": str(exc)[:240], "groups": []}
+
+    done_ts = time.time()
+    done_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    if parsed.get("status") == "ok":
+        result = {
+            "version": QUOTA_CACHE_VERSION,
+            "status": "ok",
+            "source": "agy_cli",
+            "fetched_at": round(done_ts, 3),
+            "fetched_at_iso": done_iso,
+            "last_attempt_at": round(done_ts, 3),
+            "ttl_sec": QUOTA_TTL_SEC,
+            "elapsed_ms": elapsed_ms,
+            "description": parsed.get("description", ""),
+            "summary_text": parsed.get("summary_text", ""),
+            "groups": parsed.get("groups", []),
+            "stale": False,
+        }
+        _write_quota_cache(result)
+        return _decorate_quota_snapshot(result, done_ts)
+
+    # On transient failure, keep last good cached quota snapshot intact with a stale flag & retry backoff.
+    if parsed.get("status") == "error" and cached and cached.get("status") == "ok" and (cached.get("groups") or cached.get("summary_text")):
+        preserved = dict(cached)
+        preserved["last_attempt_at"] = round(done_ts, 3)
+        preserved["ttl_sec"] = QUOTA_FAIL_TTL_SEC
+        preserved["last_error"] = parsed.get("reason", "error")
+        preserved["stale"] = True
+        _write_quota_cache(preserved)
+        return _decorate_quota_snapshot(preserved, done_ts)
+
+    ttl_sec = QUOTA_UNAVAIL_TTL_SEC if parsed.get("status") == "unavailable" else QUOTA_FAIL_TTL_SEC
+    result = {
+        "version": QUOTA_CACHE_VERSION,
+        "status": parsed.get("status", "error"),
+        "reason": parsed.get("reason", "error"),
+        "message": parsed.get("message", ""),
+        "source": "agy_cli",
+        "fetched_at": round(done_ts, 3),
+        "fetched_at_iso": done_iso,
+        "last_attempt_at": round(done_ts, 3),
+        "ttl_sec": ttl_sec,
+        "elapsed_ms": elapsed_ms,
+        "groups": [],
+    }
+    _write_quota_cache(result)
+    return _decorate_quota_snapshot(result, done_ts)
 
 
 def _serialize_records_compact(
@@ -2071,6 +2431,8 @@ def serialize_report(
         reqs = reqs[safe_offset : safe_offset + limit]
     elif safe_offset > 0:
         reqs = reqs[safe_offset:]
+    ui_settings = load_ui_settings()
+    cached_quota = read_cached_quota() if ui_settings.get("show_server_quota", True) else None
     return {
         **data,
         "requests_matched": matched_count,
@@ -2085,7 +2447,8 @@ def serialize_report(
         "files": files,
         "errors": errors,
         "side_question_duplicates": side_duplicates,
-        "settings": load_ui_settings(),
+        "settings": ui_settings,
+        "quota": cached_quota,
     }
 
 
@@ -2257,10 +2620,15 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="Max recent requests in JSON output (0 = all)")
     parser.add_argument("--offset", type=int, default=0, help="Zero-based offset for requests slice in JSON output")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--quota", action="store_true", help="Query cached/live server quota via official agy CLI")
+    parser.add_argument("--force", action="store_true", help="Bypass quota cache TTL when used with --quota")
     parser.add_argument("--worker", action="store_true", help="Run persistent stdin/stdout JSON worker")
     args = parser.parse_args()
     if args.worker:
         return run_worker()
+    if args.quota:
+        print(json.dumps(fetch_server_quota(force=args.force), ensure_ascii=False, separators=(",", ":")))
+        return 0
     eff_period = load_ui_settings().get("default_period", "7d") if args.period == "default" else args.period
     if args.as_json:
         print(

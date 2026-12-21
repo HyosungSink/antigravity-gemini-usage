@@ -89,6 +89,23 @@ async function boot() {
       }
       return patch;
     },
+    fetchQuota: async ({ force = false } = {}) => {
+      const res = await app.callServerTool({
+        name: "get_quota",
+        arguments: force ? { force: true } : {},
+      });
+      if (res && res.isError) {
+        const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to load server quota";
+        throw new Error(msg);
+      }
+      if (res && res.structuredContent) {
+        return res.structuredContent;
+      }
+      if (res && res.content && res.content[0] && res.content[0].text) {
+        return JSON.parse(res.content[0].text);
+      }
+      return null;
+    },
   });
 
   // Register ALL handlers BEFORE connect() so no host notification is missed.

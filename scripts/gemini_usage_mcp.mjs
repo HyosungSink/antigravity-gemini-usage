@@ -33,6 +33,9 @@ function escHtml(value) {
 let workerProc = null;
 let workerSeq = 0;
 let warmupStarted = false;
+let quotaProc = null;
+let quotaInflight = null;
+let quotaInflightForced = false;
 const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
@@ -229,6 +232,75 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
   return run;
 }
 
+function stopQuotaProc(targetProc = quotaProc) {
+  if (!targetProc) return;
+  if (!targetProc.killed) {
+    try { targetProc.kill(); } catch {}
+  }
+  if (quotaProc === targetProc) {
+    quotaProc = null;
+  }
+}
+
+function queryQuota({ force = false } = {}) {
+  const forced = Boolean(force);
+  if (quotaInflight && (!forced || quotaInflightForced)) {
+    return quotaInflight;
+  }
+  if (forced && quotaProc) {
+    stopQuotaProc();
+  }
+  const run = new Promise((resolve, reject) => {
+    const args = [REPORTER, "--quota"];
+    if (forced) args.push("--force");
+    let proc;
+    try {
+      proc = spawn("python3", args, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    quotaProc = proc;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (quotaProc === proc) quotaProc = null;
+      if (quotaInflight === run) {
+        quotaInflight = null;
+        quotaInflightForced = false;
+      }
+      if (err) reject(err);
+      else {
+        microCache.clear();
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => {
+      stopQuotaProc(proc);
+      finish(new Error("quota query timed out"));
+    }, 30000);
+    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.on("error", (err) => finish(err));
+    proc.on("close", (code) => {
+      if (settled) return;
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        finish(null, parsed);
+      } catch {
+        finish(new Error((stderr || `quota helper exited (${code})`).trim()));
+      }
+    });
+  });
+  quotaInflight = run;
+  quotaInflightForced = forced;
+  return run;
+}
+
 function triggerWarmup() {
   if (warmupStarted) return;
   warmupStarted = true;
@@ -368,7 +440,22 @@ const appSettingsTool = {
       default_x_scale: { type: "string", enum: ["active", "linear"] },
       default_additive_mode: { type: "string", enum: ["cumulative", "per_call"] },
       semantic_colors: { type: "boolean" },
+      show_server_quota: { type: "boolean" },
       reset: { type: "boolean" },
+    },
+  },
+  _meta: {
+    ui: { visibility: ["app"] },
+  },
+};
+
+const appQuotaTool = {
+  name: "get_quota",
+  description: "App-only tool to fetch cached or refreshed server quota asynchronously via the official agy CLI.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      force: { type: "boolean", description: "Bypass the 3-minute cache TTL and refresh immediately" },
     },
   },
   _meta: {
@@ -404,7 +491,7 @@ async function handle(message) {
     return;
   }
   if (message.method === "tools/list") {
-    send(result(message.id, { tools: [showTool, appDataTool, appSettingsTool] }));
+    send(result(message.id, { tools: [showTool, appDataTool, appSettingsTool, appQuotaTool] }));
     return;
   }
   if (message.method === "resources/list") {
@@ -492,6 +579,14 @@ async function handle(message) {
         }));
         return;
       }
+      if (name === appQuotaTool.name) {
+        const quota = await queryQuota({ force: Boolean(args.force) });
+        send(result(message.id, {
+          content: [{ type: "text", text: JSON.stringify(quota) }],
+          structuredContent: quota,
+        }));
+        return;
+      }
       send(error(message.id, -32602, `unknown tool: ${name}`));
     } catch (err) {
       send(result(message.id, {
@@ -515,10 +610,10 @@ input.on("line", (line) => {
     process.stderr.write(`${e?.stack || e}\n`);
   }
 });
-input.on("close", () => { stopWorker(); });
-process.on("SIGTERM", () => { stopWorker(); process.exit(0); });
-process.on("SIGINT", () => { stopWorker(); process.exit(0); });
-process.on("exit", () => { stopWorker(); });
+input.on("close", () => { stopWorker(); stopQuotaProc(); });
+process.on("SIGTERM", () => { stopWorker(); stopQuotaProc(); process.exit(0); });
+process.on("SIGINT", () => { stopWorker(); stopQuotaProc(); process.exit(0); });
+process.on("exit", () => { stopWorker(); stopQuotaProc(); });
 
 // Eagerly preload HTML and warm Python worker right at process start (parallel with MCP handshake)
 loadAppHtml();

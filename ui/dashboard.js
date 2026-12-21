@@ -9,6 +9,7 @@ const DEFAULT_SETTINGS = {
   default_x_scale: "active",
   default_additive_mode: "cumulative",
   semantic_colors: true,
+  show_server_quota: true,
 };
 
 const LS_SETTINGS_KEY = "antigravity_gemini_usage_settings_v1";
@@ -90,6 +91,9 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   }
   if (typeof raw.semantic_colors === "boolean") {
     out.semantic_colors = raw.semantic_colors;
+  }
+  if (typeof raw.show_server_quota === "boolean") {
+    out.show_server_quota = raw.show_server_quota;
   }
   return out;
 }
@@ -222,6 +226,19 @@ const I18N = {
       tokPerSec: "token/秒",
       speedScopeTag: "不含纯工具/短尾",
       speedScopeTip: "常规稳态回复按解码阶段计算（无思考摘要时仅计正文 Token）；纯工具调用与短尾解码请求在「请求明细」中保留端到端速度，不计入均速、模型榜与速度图表",
+      quotaTag: "额度",
+      quotaRefreshing: "额度刷新中…",
+      quotaLoadingHint: "后台正在通过 agy CLI 查询服务端额度…",
+      quotaCached: "缓存",
+      quotaJustNow: "刚刚",
+      quotaRefreshTip: (timeStr, stale) =>
+        `通过官方 agy usage --json 查询服务端额度${timeStr ? ` · 上次更新 ${timeStr}` : ""}${stale ? "（缓存）" : ""} · 点击立即刷新`,
+      quotaWin5h: "5h",
+      quotaWinWeekly: "周",
+      quotaBucketTip: (group, winName, pctText, resetText) =>
+        `${group} · ${winName}剩余 ${pctText}${resetText ? ` · ${resetText}` : ""}`,
+      quotaResetAt: (timeText, remText) => `预计 ${timeText} 重置（剩余 ${remText}）`,
+      quotaUnused: "当前未消耗",
     },
     metrics: {
       tokens: "Token",
@@ -319,7 +336,8 @@ const I18N = {
       }
       return `说明：无思考摘要时仅按正文 Token 测速；纯工具与短尾解码请求仅在「请求明细」保留端到端速度，不计入均速、模型榜与速度曲线${suffix}`;
     },
-    footerNote: (files) => `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算（未查询服务端额度）· 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`,
+    footerNote: (files, hasQuota = false) =>
+      `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算${hasQuota ? "（服务端额度经由官方 agy CLI 异步缓存查询）" : "（未查询服务端额度）"} · 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`,
     dedupNote: (n) => `已去重 ${n} 条 Side question 请求`,
     totalLabel: "合计",
     secUnit: "秒",
@@ -356,6 +374,14 @@ const I18N = {
       autoRefreshDesc: "按设定周期静默检查本机新请求并自动更新，切回前台时也会自动同步；无变化时不重绘，页面隐藏、正在输入或切至设置页时自动暂停",
       autoRefreshOff: "关闭",
       autoRefreshSec: (n) => `${n} 秒`,
+      serverQuotaLabel: "服务端剩余额度显示",
+      serverQuotaDesc: "在「估算费用」卡片内后台异步调用官方 agy usage --json 展示 Gemini 与 Claude/GPT 5 小时/周剩余额度（3 分钟缓存，不碰凭据、不阻塞首屏；未装新版 agy CLI 时自动隐藏）",
+      quotaStatusOk: (tStr) => `已连接 agy CLI${tStr ? ` · 上次更新 ${tStr}` : ""}`,
+      quotaStatusLoading: "正在后台调用 agy usage 查询…",
+      quotaStatusMissing: "未检测到 agy CLI，已自动隐藏",
+      quotaStatusOutdated: "当前 agy CLI 版本不支持 usage 子命令，请运行 agy update 升级至 v1.5.22+",
+      quotaStatusAuth: "当前登录方式不支持服务端额度查询（如纯 API Key），已自动隐藏",
+      quotaStatusError: "上次查询失败，将在下次间隔自动重试",
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
       defaultAdditiveLabel: "累加指标默认曲线",
@@ -365,7 +391,7 @@ const I18N = {
       semanticColorsLabel: "明细表语义着色",
       semanticColorsDesc: "按阈值或档位着色：推理档位（minimal 灰 / low 蓝 / medium 绿 / high 橙 / xhigh 红）、缓存命中率（≥90% / 50–90% / <50%）、首字（<6s / 6–15s / ≥15s）与总耗时（<10s / 10–25s / ≥25s）",
       aboutReadTitle: "本地只读解析",
-      aboutReadDesc: "仅读取本机 Antigravity 会话日志与只读 SQLite，不修改任何原始数据，不请求远程额度接口。",
+      aboutReadDesc: "默认只读解析本机 Antigravity 会话日志与 SQLite，不修改原始数据、不读取 OAuth 或 API Key；开启服务端额度时仅调用官方 agy usage CLI。",
       aboutSpeedTitle: "输出速度口径",
       aboutSpeedDesc: "稳态回复按解码阶段计算 tok/s，无思考摘要时仅计正文 Token 避免静默思考虚高；纯工具调用与短尾解码（解码 < 1s、首字占比 > 90% 或短思考摘要 < 1.5s）在明细保留端到端速度，不计入均速与速度图表。",
       aboutCostTitle: "费用估算口径",
@@ -410,6 +436,19 @@ const I18N = {
       tokPerSec: "tok/s",
       speedScopeTag: "Excl. tool/short",
       speedScopeTip: "Steady-state replies measure decode-phase tok/s (answer tokens only when thinking is silent); tool-only and short-tail calls keep E2E speed in Requests only and are excluded from speed aggregates",
+      quotaTag: "Quota",
+      quotaRefreshing: "Refreshing…",
+      quotaLoadingHint: "Checking server quota via agy CLI in background…",
+      quotaCached: "cached",
+      quotaJustNow: "now",
+      quotaRefreshTip: (timeStr, stale) =>
+        `Server quota via official agy usage --json${timeStr ? ` · Updated ${timeStr}` : ""}${stale ? " (cached)" : ""} · Click to refresh`,
+      quotaWin5h: "5h",
+      quotaWinWeekly: "7d",
+      quotaBucketTip: (group, winName, pctText, resetText) =>
+        `${group} · ${winName}: ${pctText} remaining${resetText ? ` · ${resetText}` : ""}`,
+      quotaResetAt: (timeText, remText) => `Resets ${timeText} (in ${remText})`,
+      quotaUnused: "Unused",
     },
     metrics: {
       tokens: "Tokens",
@@ -507,7 +546,8 @@ const I18N = {
       }
       return `Note: Silent-thinking turns use answer tokens only; tool-only and short-tail decode calls keep E2E speed in Requests only and are excluded from speed stats${suffix}`;
     },
-    footerNote: (files) => `Read-only from ${files} local transcripts · Cost is estimated (server quota not queried) · Tool-only & short-tail calls keep E2E speed in Requests only`,
+    footerNote: (files, hasQuota = false) =>
+      `Read-only from ${files} local transcripts · Cost is estimated${hasQuota ? " (server quota cached asynchronously via official agy CLI)" : " (server quota not queried)"} · Tool-only & short-tail calls keep E2E speed in Requests only`,
     dedupNote: (n) => `${n} duplicate Side question calls removed`,
     totalLabel: "Total",
     secUnit: "s",
@@ -544,6 +584,14 @@ const I18N = {
       autoRefreshDesc: "Silently checks for new local requests on an interval and on focus; skips redraws when unchanged and pauses while hidden, typing, or in Settings",
       autoRefreshOff: "Off",
       autoRefreshSec: (n) => `${n}s`,
+      serverQuotaLabel: "Server quota display",
+      serverQuotaDesc: "Asynchronously runs official `agy usage --json` in the background (3-min cache, zero credential access, non-blocking) to show Gemini & Claude/GPT 5h/weekly quota inside the Cost card; hides automatically if unavailable",
+      quotaStatusOk: (tStr) => `Connected via agy CLI${tStr ? ` · Updated ${tStr}` : ""}`,
+      quotaStatusLoading: "Querying agy usage in background…",
+      quotaStatusMissing: "agy CLI not found — hidden automatically",
+      quotaStatusOutdated: "agy CLI is outdated — run `agy update` to v1.5.22+ to enable",
+      quotaStatusAuth: "Current sign-in method does not expose quota (e.g. raw API key) — hidden automatically",
+      quotaStatusError: "Last quota check failed; will retry automatically",
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
       defaultAdditiveLabel: "Default additive curve",
@@ -553,7 +601,7 @@ const I18N = {
       semanticColorsLabel: "Table semantic colors",
       semanticColorsDesc: "Color-code Effort (minimal / low / medium / high / xhigh), Cache Hit (≥90% / 50–90% / <50%), TTFT (<6s / 6–15s / ≥15s), and Duration (<10s / 10–25s / ≥25s)",
       aboutReadTitle: "Local read-only access",
-      aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without modifying session files or calling remote quota APIs.",
+      aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without touching session files, OAuth tokens, or API keys; optional server quota delegates strictly to the official agy CLI.",
       aboutSpeedTitle: "Speed methodology",
       aboutSpeedDesc: "Steady-state replies measure decode-phase tok/s using answer tokens only when thinking is silent; tool-only and short-tail calls (<1s decode, >90% TTFT, or <1.5s after a thinking summary) keep E2E speed in Requests only and are excluded from speed aggregates.",
       aboutCostTitle: "Cost estimation",
@@ -841,6 +889,7 @@ const ICONS = {
   settings: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
   check: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
   refresh: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
+  refreshSm: `<svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
   bar: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="16" x2="5" y2="10"/><line x1="10" y1="16" x2="10" y2="5"/><line x1="15" y1="16" x2="15" y2="8"/></svg>`,
   area: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 14 7.5 9.5 11.5 12 17 5.5"/></svg>`,
   search: `<svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>`,
@@ -886,6 +935,8 @@ export function createUsageDashboard(mount, adapter) {
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
     data: null,
+    quota: null,
+    quotaLoading: false,
     decodedSeries: null,
     decodedRawRef: null,
     loading: false,
@@ -899,6 +950,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   let fetchSeq = 0;
+  let quotaFetchSeq = 0;
   let saveSeq = 0;
   let savedBadgeTimer = null;
   let pageFetchTimer = null;
@@ -1003,8 +1055,104 @@ export function createUsageDashboard(mount, adapter) {
     fn();
   }
 
+  function adoptCachedQuota(quota) {
+    if (!quota || typeof quota !== "object") return false;
+    const cur = state.quota;
+    const curTs = Number(cur?.last_attempt_at || cur?.fetched_at || 0);
+    const nextTs = Number(quota.last_attempt_at || quota.fetched_at || 0);
+    if (!cur || nextTs > curTs || (nextTs === curTs && cur.status !== quota.status)) {
+      state.quota = quota;
+      return true;
+    }
+    return false;
+  }
+
+  function quotaNeedsRefresh() {
+    if (!state.settings.show_server_quota || !adapter.fetchQuota) return false;
+    if (state.quotaLoading) return false;
+    const q = state.quota;
+    if (!q) return true;
+    const attemptTs = Number(q.last_attempt_at || q.fetched_at || 0);
+    const ttlSec = Number(q.ttl_sec || 180);
+    if (!attemptTs) return true;
+    return (Date.now() / 1000) - attemptTs >= ttlSec;
+  }
+
+  function updateQuotaViewsInPlace() {
+    if (!state.data) return;
+    if (state.activeTab === "overview") {
+      const oldCell = mount.querySelector("#kpi-cost-cell");
+      if (oldCell) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = renderCostKpiCell(state.data).trim();
+        const nextCell = tpl.content.firstElementChild;
+        if (nextCell) {
+          oldCell.replaceWith(nextCell);
+          bindQuotaEvents();
+        }
+      }
+      const footerSpan = mount.querySelector(".foot > span:first-child");
+      if (footerSpan) {
+        footerSpan.textContent = t().footerNote(state.data.files ?? 0, hasActiveQuotaDisplay());
+      }
+    } else if (state.activeTab === "settings") {
+      const statusEl = mount.querySelector("#settings-quota-status");
+      if (statusEl) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = renderSettingsQuotaStatus().trim();
+        const nextEl = tpl.content.firstElementChild;
+        if (nextEl) statusEl.replaceWith(nextEl);
+      }
+    }
+  }
+
+  async function refreshQuota({ force = false } = {}) {
+    if (!adapter.fetchQuota || !state.settings.show_server_quota) return;
+    if (state.quotaLoading && !force) return;
+    const seq = ++quotaFetchSeq;
+    state.quotaLoading = true;
+    updateQuotaViewsInPlace();
+    try {
+      const res = await adapter.fetchQuota({ force });
+      if (seq !== quotaFetchSeq) return;
+      if (res && typeof res === "object") {
+        state.quota = res;
+      }
+    } catch {
+      if (seq !== quotaFetchSeq) return;
+      if (!state.quota) {
+        state.quota = {
+          status: "error",
+          reason: "fetch_failed",
+          last_attempt_at: Date.now() / 1000,
+          ttl_sec: 120,
+          groups: [],
+        };
+      } else {
+        state.quota = {
+          ...state.quota,
+          stale: true,
+          last_attempt_at: Date.now() / 1000,
+          ttl_sec: 120,
+        };
+      }
+    } finally {
+      if (seq === quotaFetchSeq) {
+        state.quotaLoading = false;
+        updateQuotaViewsInPlace();
+      }
+    }
+  }
+
+  function maybeRefreshQuota() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!quotaNeedsRefresh()) return;
+    void refreshQuota({ force: false });
+  }
+
   function applySettingsToRuntime(nextSettings, { isHydration = false } = {}) {
     const prevRefreshSec = state.settings ? state.settings.auto_refresh_sec : null;
+    const prevShowQuota = state.settings ? state.settings.show_server_quota : null;
     state.settings = sanitizeSettings(nextSettings);
     writeLocalSettings(state.settings);
     state.lang = state.settings.lang === "auto" ? hostLang : state.settings.lang;
@@ -1014,6 +1162,9 @@ export function createUsageDashboard(mount, adapter) {
     }
     if (prevRefreshSec !== state.settings.auto_refresh_sec) {
       scheduleAutoRefresh();
+    }
+    if (state.settings.show_server_quota && prevShowQuota === false) {
+      maybeRefreshQuota();
     }
   }
 
@@ -1424,14 +1575,19 @@ export function createUsageDashboard(mount, adapter) {
       }
       state.error = null;
       if (unchanged) {
+        if (data.quota && adoptCachedQuota(data.quota)) {
+          updateQuotaViewsInPlace();
+        }
         const subEl = mount.querySelector(".brand-sub");
         if (subEl) {
           subEl.textContent = t().updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs);
         }
+        maybeRefreshQuota();
         scheduleAutoRefresh();
         return;
       }
       hydrateSettingsFromData(data);
+      if (data.quota) adoptCachedQuota(data.quota);
       if (data.period && state.period === "default") {
         state.period = data.period;
       }
@@ -1464,6 +1620,7 @@ export function createUsageDashboard(mount, adapter) {
       const scrollY = keepScroll ? window.scrollY : 0;
       render();
       if (keepScroll && scrollY > 0) window.scrollTo(0, scrollY);
+      maybeRefreshQuota();
       scheduleAutoRefresh();
     } catch (err) {
       if (seq !== fetchSeq) return;
@@ -1491,6 +1648,7 @@ export function createUsageDashboard(mount, adapter) {
     lastDataFingerprint = computeDataFingerprint(data);
     lastFetchCompletedAt = Date.now();
     hydrateSettingsFromData(data);
+    if (data.quota) adoptCachedQuota(data.quota);
     if (data.period) state.period = data.period;
     if (data.source) state.source = data.source;
     if (data.period === "custom") {
@@ -1516,6 +1674,7 @@ export function createUsageDashboard(mount, adapter) {
     }
     state.loading = false;
     render();
+    maybeRefreshQuota();
     scheduleAutoRefresh();
   }
 
@@ -1704,6 +1863,206 @@ export function createUsageDashboard(mount, adapter) {
       </div>`;
   }
 
+  function formatQuotaResetShort(isoStr) {
+    if (!isoStr) return "";
+    const targetMs = Date.parse(isoStr);
+    if (!Number.isFinite(targetMs)) return "";
+    const diffMs = targetMs - Date.now();
+    if (diffMs <= 60_000) return "<1m";
+    const mins = Math.round(diffMs / 60_000);
+    if (mins < 60) return `${mins}m`;
+    const hours = diffMs / 3_600_000;
+    if (hours < 24) return `${Math.round(hours)}h`;
+    const days = Math.round(hours / 24);
+    return `${days}d`;
+  }
+
+  function formatQuotaResetFull(isoStr) {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    const diffMs = d.getTime() - Date.now();
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    const timeText = sameDay
+      ? (state.lang === "zh" ? `今日 ${hh}:${mm}` : `today ${hh}:${mm}`)
+      : `${mo}-${da} ${hh}:${mm}`;
+    if (diffMs <= 60_000) {
+      return t().kpi.quotaResetAt(timeText, state.lang === "zh" ? "<1 分钟" : "<1m");
+    }
+    const totalMins = Math.round(diffMs / 60_000);
+    const days = Math.floor(totalMins / 1440);
+    const hrs = Math.floor((totalMins % 1440) / 60);
+    const mins = totalMins % 60;
+    let remText = "";
+    if (state.lang === "zh") {
+      if (days > 0) remText = `${days} 天${hrs > 0 ? ` ${hrs} 小时` : ""}`;
+      else if (hrs > 0) remText = `${hrs} 小时${mins > 0 ? ` ${mins} 分钟` : ""}`;
+      else remText = `${mins} 分钟`;
+    } else {
+      if (days > 0) remText = `${days}d${hrs > 0 ? ` ${hrs}h` : ""}`;
+      else if (hrs > 0) remText = `${hrs}h${mins > 0 ? ` ${mins}m` : ""}`;
+      else remText = `${mins}m`;
+    }
+    return t().kpi.quotaResetAt(timeText, remText);
+  }
+
+  function formatQuotaAgeShort(quota) {
+    if (!quota || !quota.fetched_at) return "";
+    const ageSec = Math.max(0, Math.round(Date.now() / 1000 - Number(quota.fetched_at)));
+    if (ageSec < 60) return t().kpi.quotaJustNow;
+    const mins = Math.round(ageSec / 60);
+    if (mins < 60) return `${mins}m`;
+    return `${Math.round(mins / 60)}h`;
+  }
+
+  function hasActiveQuotaDisplay() {
+    if (!state.settings.show_server_quota) return false;
+    const q = state.quota;
+    return Boolean(q && q.status === "ok" && ((q.groups && q.groups.length > 0) || q.summary_text));
+  }
+
+  function renderCostKpiCell(data) {
+    const tr = t();
+    const tot = data.totals || {};
+    const costUnknown = tot.cost_unknown || 0;
+    const costText = `${money(tot.cost || 0)}${costUnknown > 0 ? "+" : ""}`;
+    const costSub = costUnknown > 0 ? tr.kpi.unpriced(costUnknown) : tr.kpi.allPriced;
+
+    const showQuotaSetting = Boolean(state.settings.show_server_quota && adapter.fetchQuota);
+    const q = state.quota;
+    const isUnavailable = Boolean(q && q.status === "unavailable");
+    const hasGroups = Boolean(q && q.status === "ok" && q.groups && q.groups.length > 0);
+    const hasSummary = Boolean(q && q.status === "ok" && !hasGroups && q.summary_text);
+    const showQuotaArea = showQuotaSetting && !isUnavailable && (hasGroups || hasSummary || state.quotaLoading);
+
+    let refreshBtnHtml = "";
+    if (showQuotaSetting && !isUnavailable && (hasGroups || hasSummary || state.quotaLoading || (q && q.status === "error"))) {
+      const updatedStr = q?.fetched_at_iso ? formatUpdatedTime(q.fetched_at_iso) : "";
+      const isStale = Boolean(q && q.stale && q.last_error);
+      let btnLabel = tr.kpi.quotaTag;
+      if (state.quotaLoading) {
+        btnLabel = tr.kpi.quotaRefreshing;
+      } else if (isStale) {
+        btnLabel = `${tr.kpi.quotaTag} · ${tr.kpi.quotaCached}`;
+      } else if (hasGroups || hasSummary) {
+        const ageTxt = formatQuotaAgeShort(q);
+        btnLabel = ageTxt ? `${tr.kpi.quotaTag} · ${ageTxt}` : tr.kpi.quotaTag;
+      }
+      refreshBtnHtml = `
+        <button class="quota-refresh-btn${state.quotaLoading ? " spinning" : ""}${isStale ? " stale" : ""}" type="button" data-action="refresh-quota" title="${esc(tr.kpi.quotaRefreshTip(updatedStr, isStale))}">
+          <span>${esc(btnLabel)}</span>
+          ${ICONS.refreshSm}
+        </button>`;
+    }
+
+    let quotaBoxHtml = "";
+    if (hasGroups) {
+      const rowsHtml = q.groups
+        .map((g) => {
+          const buckets = g.buckets || [];
+          const bucketsHtml = buckets
+            .map((b) => {
+              const frac = Math.max(0, Math.min(1, Number(b.remaining_fraction ?? 0)));
+              const pctVal = frac * 100;
+              const pctInt = Math.round(pctVal);
+              const pctPrecise = pctVal >= 99.95 ? "100%" : `${pctVal.toFixed(1)}%`;
+              const winLow = String(b.window || b.id || "").toLowerCase();
+              const winLabel = winLow.includes("5h")
+                ? tr.kpi.quotaWin5h
+                : winLow.includes("week") || winLow.includes("7d")
+                  ? tr.kpi.quotaWinWeekly
+                  : (b.window || b.name || "").slice(0, 6);
+              const winFull = winLow.includes("5h")
+                ? (state.lang === "zh" ? "5 小时额度" : "5-hour limit")
+                : winLow.includes("week") || winLow.includes("7d")
+                  ? (state.lang === "zh" ? "周额度" : "Weekly limit")
+                  : (b.name || b.window || "");
+              const tier = frac >= 0.5 ? "q-ok" : frac >= 0.2 ? "q-warn" : "q-low";
+              const resetShort = frac < 0.999 && b.reset_time ? formatQuotaResetShort(b.reset_time) : "";
+              const resetFull = frac < 0.999 && b.reset_time
+                ? formatQuotaResetFull(b.reset_time)
+                : (frac >= 0.999 ? tr.kpi.quotaUnused : (b.description || ""));
+              const tip = tr.kpi.quotaBucketTip(g.name || g.short_name, winFull, pctPrecise, resetFull);
+              return `
+                <span class="quota-bucket ${tier}" title="${esc(tip)}">
+                  <span class="quota-win">${esc(winLabel)}</span>
+                  <span class="quota-bar"><span class="quota-bar-fill" style="width:${pctVal.toFixed(1)}%"></span></span>
+                  <span class="quota-pct">${pctInt}%</span>
+                  ${resetShort ? `<span class="quota-reset">${esc(resetShort)}</span>` : ""}
+                </span>`;
+            })
+            .join("");
+          return `
+            <div class="quota-row" title="${esc(g.description || g.name)}">
+              <span class="quota-group">${esc(g.short_name || g.name)}</span>
+              <div class="quota-buckets${buckets.length <= 1 ? " single" : ""}">${bucketsHtml}</div>
+            </div>`;
+        })
+        .join("");
+      quotaBoxHtml = `<div class="kpi-quota-box${state.quotaLoading ? " is-loading" : ""}">${rowsHtml}</div>`;
+    } else if (hasSummary) {
+      quotaBoxHtml = `<div class="kpi-quota-box${state.quotaLoading ? " is-loading" : ""}"><div class="quota-summary-text" title="${esc(q.summary_text)}">${esc(q.summary_text)}</div></div>`;
+    } else if (showQuotaArea && state.quotaLoading) {
+      quotaBoxHtml = `<div class="kpi-quota-box is-loading"><div class="quota-loading-hint">${esc(tr.kpi.quotaLoadingHint)}</div></div>`;
+    }
+
+    if (showQuotaArea) {
+      return `
+          <div class="kpi-cell kpi-cell-cost" id="kpi-cost-cell">
+            <div class="kpi-label">
+              <span>${esc(tr.kpi.cost)}</span>
+              ${refreshBtnHtml}
+            </div>
+            <div class="kpi-cost-row">
+              <div class="kpi-value money">${esc(costText)}</div>
+              <span class="kpi-inline-sub" title="${esc(costSub)}">${esc(costSub)}</span>
+            </div>
+            ${quotaBoxHtml}
+          </div>`;
+    }
+    return `
+          <div class="kpi-cell" id="kpi-cost-cell">
+            <div class="kpi-label">
+              <span>${esc(tr.kpi.cost)}</span>
+              ${refreshBtnHtml}
+            </div>
+            <div class="kpi-value money">${esc(costText)}</div>
+            <div class="kpi-sub">${esc(costSub)}</div>
+          </div>`;
+  }
+
+  function renderSettingsQuotaStatus() {
+    const st = t().settings;
+    if (!state.settings.show_server_quota) {
+      return `<div id="settings-quota-status"></div>`;
+    }
+    const q = state.quota;
+    if (state.quotaLoading) {
+      return `<div id="settings-quota-status"><span class="settings-status-pill">${esc(st.quotaStatusLoading)}</span></div>`;
+    }
+    if (q && q.status === "ok") {
+      const tStr = q.fetched_at_iso ? formatUpdatedTime(q.fetched_at_iso) : "";
+      return `<div id="settings-quota-status"><span class="settings-status-pill ok">${esc(st.quotaStatusOk(tStr))}</span></div>`;
+    }
+    if (q && q.status === "unavailable") {
+      const msg = q.reason === "cli_missing"
+        ? st.quotaStatusMissing
+        : q.reason === "cli_outdated"
+          ? st.quotaStatusOutdated
+          : st.quotaStatusAuth;
+      return `<div id="settings-quota-status"><span class="settings-status-pill warn">${esc(msg)}</span></div>`;
+    }
+    if (q && q.status === "error") {
+      return `<div id="settings-quota-status"><span class="settings-status-pill warn">${esc(st.quotaStatusError)}</span></div>`;
+    }
+    return `<div id="settings-quota-status"></div>`;
+  }
+
   function renderOverviewBento(data) {
     const tr = t();
     const tot = data.totals || {};
@@ -1746,11 +2105,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="kpi-sub">${esc(tr.kpi.input)} ${esc(compact(inp))} · ${esc(tr.kpi.output)} ${esc(compact(out))} · ${esc(tr.kpi.cache)} ${esc(compact(cacheAll))}</div>
           </div>
-          <div class="kpi-cell">
-            <div class="kpi-label">${esc(tr.kpi.cost)}</div>
-            <div class="kpi-value money">${esc(costText)}</div>
-            <div class="kpi-sub">${esc(costSub)}</div>
-          </div>
+          ${renderCostKpiCell(data)}
           <div class="kpi-cell">
             <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
             <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
@@ -3102,6 +3457,24 @@ export function createUsageDashboard(mount, adapter) {
                 .join("")}
             </div>
           </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.serverQuotaLabel)}</div>
+              <div class="settings-row-desc">${esc(st.serverQuotaDesc)}</div>
+              ${renderSettingsQuotaStatus()}
+            </div>
+            <button
+              class="toggle-switch${cfg.show_server_quota ? " on" : ""}"
+              type="button"
+              role="switch"
+              aria-checked="${cfg.show_server_quota ? "true" : "false"}"
+              aria-label="${esc(st.serverQuotaLabel)}"
+              data-setting-toggle="show_server_quota"
+            >
+              <span class="toggle-knob"></span>
+            </button>
+          </div>
         </div>
 
         <div class="card settings-card">
@@ -3287,7 +3660,7 @@ export function createUsageDashboard(mount, adapter) {
         ${renderCustomRangeBar(data)}
         ${pageBodyHtml}
         <footer class="foot">
-          <span>${esc(tr.footerNote(data.files ?? 0))}</span>
+          <span>${esc(tr.footerNote(data.files ?? 0, hasActiveQuotaDisplay()))}</span>
           ${dedupHtml}
         </footer>
       </div>`;
@@ -3459,6 +3832,15 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  function bindQuotaEvents() {
+    mount.querySelectorAll("[data-action='refresh-quota']").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void refreshQuota({ force: true });
+      });
+    });
+  }
+
   function bindHeatmapEvents() {
     const hmBox = mount.querySelector(".kpi-heatmap");
     if (!hmBox) return;
@@ -3610,6 +3992,7 @@ export function createUsageDashboard(mount, adapter) {
 
     bindAnalyticsEvents();
     bindHeatmapEvents();
+    bindQuotaEvents();
 
     mount.querySelectorAll("[data-req-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3867,11 +4250,13 @@ export function createUsageDashboard(mount, adapter) {
   const onVisibilityChange = () => {
     if (typeof document !== "undefined" && !document.hidden) {
       triggerForegroundRefresh();
+      maybeRefreshQuota();
       scheduleAutoRefresh();
     }
   };
   const onWindowFocus = () => {
     triggerForegroundRefresh();
+    maybeRefreshQuota();
   };
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
