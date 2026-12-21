@@ -235,7 +235,7 @@ const I18N = {
       allPriced: "按公开价目本地估算",
       cacheDetail: (r, d) => `命中 ${r} / 输入 ${d}`,
       cacheModelTip: (model, hitPct, r, d) =>
-        `${model} · 缓存命中率 ${hitPct} · 命中 ${r} / 输入 ${d} · 点击筛选该模型`,
+        `${model} · 缓存命中率 ${hitPct} · 命中 ${r} / 输入 ${d} · 点击查看该模型缓存命中率曲线`,
       timedCount: (n) => `${n} 次计时`,
       timedShort: (n) => `${n} 次`,
       avgTtft: (s) => `首字平均 ${s}`,
@@ -263,6 +263,7 @@ const I18N = {
       tokens: "Token",
       cost: "费用",
       requests: "请求",
+      cache_hit: "缓存命中率",
       speed: "速度",
       ttft_ms: "首字耗时",
     },
@@ -275,6 +276,7 @@ const I18N = {
     badgeCumulative: (n) => `${n} 个请求点 · 累加累计`,
     badgePerCall: (n) => `${n} 个请求点 · 逐次用量`,
     badgeInstant: (n) => `${n} 个计时点 · 逐请求瞬时`,
+    badgeCacheHit: (n) => `${n} 个请求点 · 逐请求命中率`,
     badgeReqBar: (n) => `${n} 次请求 · 活跃密度`,
     idleFolded: (n) => `已折叠 ${n} 段空闲`,
     avgRef: (v) => `均值 ${v}`,
@@ -451,7 +453,7 @@ const I18N = {
       allPriced: "Local list-price estimate",
       cacheDetail: (r, d) => `${r} hit / ${d} input`,
       cacheModelTip: (model, hitPct, r, d) =>
-        `${model} · Cache hit ${hitPct} · ${r} hit / ${d} input · Click to filter model`,
+        `${model} · Cache hit ${hitPct} · ${r} hit / ${d} input · Click to filter cache hit chart`,
       timedCount: (n) => `${n} timed`,
       timedShort: (n) => `${n}×`,
       avgTtft: (s) => `avg TTFT ${s}`,
@@ -479,6 +481,7 @@ const I18N = {
       tokens: "Tokens",
       cost: "Cost",
       requests: "Requests",
+      cache_hit: "Cache Hit",
       speed: "Speed",
       ttft_ms: "TTFT",
     },
@@ -491,6 +494,7 @@ const I18N = {
     badgeCumulative: (n) => `${n} points · Cumulative`,
     badgePerCall: (n) => `${n} points · Per request`,
     badgeInstant: (n) => `${n} timed · Instantaneous`,
+    badgeCacheHit: (n) => `${n} points · Per-request hit rate`,
     badgeReqBar: (n) => `${n} reqs · Density`,
     idleFolded: (n) => `${n} idle gaps folded`,
     avgRef: (v) => `Avg ${v}`,
@@ -689,6 +693,7 @@ function formatMetricVal(metric, value, lang) {
   if (metric === "tokens") return compact(n);
   if (metric === "cost") return money(n, true);
   if (metric === "requests") return String(Math.round(n));
+  if (metric === "cache_hit") return `${n.toFixed(1)}%`;
   if (metric === "speed") return n > 0 ? `${Math.round(n)} ${lang === "zh" ? "tok/s" : "tok/s"}` : "0";
   if (metric === "ttft_ms") return n > 0 ? `${(n / 1000).toFixed(1)}s` : "0s";
   return String(n);
@@ -745,12 +750,14 @@ function decodeSeries(raw) {
   const costRaw = raw.cost || [];
   const spRaw = raw.sp || [];
   const tfRaw = raw.tf || [];
+  const chRaw = raw.ch || [];
   const ts = new Float64Array(n);
   const m = new Uint16Array(n);
   const tok = new Float64Array(n);
   const cost = new Float64Array(n);
   const sp = new Float64Array(n);
   const tf = new Float64Array(n);
+  const ch = new Float64Array(n);
   let cur = Number(raw.t0) || 0;
   for (let i = 0; i < n; i++) {
     cur += Number(dt[i]) || 0;
@@ -763,8 +770,11 @@ function decodeSeries(raw) {
     sp[i] = s > 0 ? s : NaN;
     const f = Number(tfRaw[i]);
     tf[i] = f > 0 ? f : NaN;
+    const hRaw = chRaw[i];
+    const h = hRaw != null ? Number(hRaw) : NaN;
+    ch[i] = Number.isFinite(h) && h >= 0 ? h / 100 : NaN;
   }
-  return { models: raw.models || [], n, ts, m, tok, cost, sp, tf };
+  return { models: raw.models || [], n, ts, m, tok, cost, sp, tf, ch };
 }
 
 /** Pixel-exact min-max decimation on precomputed pixel X coords: preserves 100% of peaks/valleys. */
@@ -996,7 +1006,7 @@ export function createUsageDashboard(mount, adapter) {
     if (!data) return "";
     const tot = data.totals || {};
     const models = (data.models || [])
-      .map((m) => `${m.model}:${m.requests}:${m.tokens}:${m.cost ?? ""}:${m.avg_speed ?? 0}:${m.avg_ttft_ms ?? 0}`)
+      .map((m) => `${m.model}:${m.requests}:${m.tokens}:${m.cost ?? ""}:${m.cache_hit ?? 0}:${m.avg_speed ?? 0}:${m.avg_ttft_ms ?? 0}`)
       .join(",");
     const reqs = (data.requests || [])
       .map((r) => `${r.conversation}|${r.step ?? ""}|${r.time}|${r.model}|${r.output ?? 0}|${r.thinking_tokens ?? 0}|${r.answer_tokens ?? 0}|${r.duration_ms ?? 0}|${r.ttft_ms ?? 0}|${r.speed ?? 0}|${r.speed_kind || ""}|${r.cost ?? ""}`)
@@ -1004,7 +1014,7 @@ export function createUsageDashboard(mount, adapter) {
     const ser = data.series || {};
     const sCount = ser.count || 0;
     const sTail = sCount > 0
-      ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}`
+      ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}:${ser.ch?.[sCount - 1] ?? ""}`
       : "0";
     return [
       data.period || "",
@@ -1804,6 +1814,7 @@ export function createUsageDashboard(mount, adapter) {
     if (metric === "tokens") return item.tokens || 0;
     if (metric === "cost") return item.cost || 0;
     if (metric === "requests") return item.requests || 0;
+    if (metric === "cache_hit") return (item.cache_hit || 0) * 100;
     if (metric === "speed") return item.avg_speed || 0;
     if (metric === "ttft_ms") return item.avg_ttft_ms || 0;
     return 0;
@@ -2390,9 +2401,11 @@ export function createUsageDashboard(mount, adapter) {
     const metric = state.metric;
 
     const sortedItems = [...items].sort((a, b) => getItemMetricValue(b, metric) - getItemMetricValue(a, metric));
-    const maxVal = sortedItems.reduce((acc, it) => Math.max(acc, getItemMetricValue(it, metric)), 0);
+    const maxVal = metric === "cache_hit"
+      ? 100
+      : sortedItems.reduce((acc, it) => Math.max(acc, getItemMetricValue(it, metric)), 0);
 
-    const metricKeys = ["tokens", "cost", "requests", "speed", "ttft_ms"];
+    const metricKeys = ["tokens", "cost", "requests", "cache_hit", "speed", "ttft_ms"];
     const metricTabsHtml = metricKeys
       .map(
         (k) =>
@@ -2400,7 +2413,7 @@ export function createUsageDashboard(mount, adapter) {
       )
       .join("");
 
-    const isInstant = metric === "speed" || metric === "ttft_ms";
+    const isInstant = metric === "speed" || metric === "ttft_ms" || metric === "cache_hit";
     const supportsPerCallToggle = (metric === "tokens" || metric === "cost") && state.chartType === "area";
     const additiveToggleHtml = supportsPerCallToggle
       ? `<div class="seg">
@@ -2423,12 +2436,14 @@ export function createUsageDashboard(mount, adapter) {
         if (!allowedSet.has(decoded.m[i])) continue;
         if (metric === "speed" && (Number.isNaN(decoded.sp[i]) || decoded.sp[i] <= 0)) continue;
         if (metric === "ttft_ms" && (Number.isNaN(decoded.tf[i]) || decoded.tf[i] <= 0)) continue;
+        if (metric === "cache_hit" && Number.isNaN(decoded.ch[i])) continue;
         if (metric === "cost" && Number.isNaN(decoded.cost[i])) continue;
         activePointCount++;
       }
     }
     let badgeText = "";
-    if (isInstant) badgeText = tr.badgeInstant(activePointCount);
+    if (metric === "cache_hit") badgeText = tr.badgeCacheHit(activePointCount);
+    else if (isInstant) badgeText = tr.badgeInstant(activePointCount);
     else if (metric === "requests" && state.chartType === "bar") badgeText = tr.badgeReqBar(activePointCount);
     else if (state.chartType === "bar" || (supportsPerCallToggle && state.additiveMode === "per_call")) badgeText = tr.badgePerCall(activePointCount);
     else badgeText = tr.badgeCumulative(activePointCount);
@@ -2438,7 +2453,7 @@ export function createUsageDashboard(mount, adapter) {
           .map((item) => {
             const color = hashColor(item.key);
             const val = getItemMetricValue(item, metric);
-            const ratio = maxVal > 0 ? Math.max(2, (val / maxVal) * 100) : 0;
+            const ratio = maxVal > 0 ? Math.max(val > 0 ? 2 : 0, Math.min(100, (val / maxVal) * 100)) : 0;
             const isSelected = state.selectedSeries === item.key;
             const isDimmed = state.selectedSeries && !isSelected;
             const sharePct = `${Math.round((item.share || 0) * 100)}%`;
@@ -2525,7 +2540,7 @@ export function createUsageDashboard(mount, adapter) {
     }
 
     const metric = state.metric;
-    const isInstant = metric === "speed" || metric === "ttft_ms";
+    const isInstant = metric === "speed" || metric === "ttft_ms" || metric === "cache_hit";
     const isCumulative = !isInstant && state.chartType === "area" && (metric === "requests" || state.additiveMode === "cumulative");
     const isActiveScale = state.xScale === "active";
     const modelNames = decoded.models;
@@ -2554,10 +2569,11 @@ export function createUsageDashboard(mount, adapter) {
       if (metric === "tokens") val = decoded.tok[i];
       else if (metric === "cost") val = decoded.cost[i];
       else if (metric === "requests") val = 1;
+      else if (metric === "cache_hit") val = decoded.ch[i];
       else if (metric === "speed") val = decoded.sp[i];
       else val = decoded.tf[i];
       if (Number.isNaN(val)) continue;
-      if (isInstant && val <= 0) continue;
+      if ((metric === "speed" || metric === "ttft_ms") && val <= 0) continue;
 
       const tMs = decoded.ts[i];
       const gIdx = globalTsList.length;
@@ -2664,7 +2680,8 @@ export function createUsageDashboard(mount, adapter) {
     if (pillEl) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
-      if (isInstant) modeLabel = tr.badgeInstant(M);
+      if (metric === "cache_hit") modeLabel = tr.badgeCacheHit(M);
+      else if (isInstant) modeLabel = tr.badgeInstant(M);
       else if (metric === "requests" && state.chartType === "bar") modeLabel = tr.badgeReqBar(M);
       else if (state.chartType === "bar" || ((metric === "tokens" || metric === "cost") && state.additiveMode === "per_call")) modeLabel = tr.badgePerCall(M);
       else modeLabel = tr.badgeCumulative(M);
@@ -2756,21 +2773,25 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // Reference average for instantaneous metrics (Speed / TTFT)
+    // Reference average for instantaneous metrics (Cache Hit / Speed / TTFT)
     let refAvg = 0;
     if (isInstant) {
       if (state.selectedSeries) {
         const mInfo = (state.data.models || []).find((m) => m.model === state.selectedSeries);
-        refAvg = mInfo ? (metric === "speed" ? mInfo.avg_speed : mInfo.avg_ttft_ms) : 0;
+        if (metric === "speed") refAvg = mInfo ? mInfo.avg_speed : 0;
+        else if (metric === "cache_hit") refAvg = mInfo ? (mInfo.cache_hit || 0) * 100 : 0;
+        else refAvg = mInfo ? mInfo.avg_ttft_ms : 0;
       } else {
-        refAvg = metric === "speed" ? (state.data.totals?.avg_speed || 0) : (state.data.totals?.avg_ttft_ms || 0);
+        if (metric === "speed") refAvg = state.data.totals?.avg_speed || 0;
+        else if (metric === "cache_hit") refAvg = (state.data.totals?.cache_hit || 0) * 100;
+        else refAvg = state.data.totals?.avg_ttft_ms || 0;
       }
       if (refAvg > rawMax) rawMax = refAvg;
     }
 
     let yCeilingRaw = rawMax;
     let yClipped = false;
-    if (isInstant && totalVisiblePts >= 20) {
+    if (isInstant && metric !== "cache_hit" && totalVisiblePts >= 20) {
       const allVals = [];
       if (barSlots) {
         for (const slot of barSlots.slots) {
@@ -2793,7 +2814,9 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    const { yMax, yTicks } = computeNiceYAxis(yCeilingRaw, { integerOnly: metric === "requests" });
+    const { yMax, yTicks } = metric === "cache_hit"
+      ? { yMax: 100, yTicks: 4 }
+      : computeNiceYAxis(yCeilingRaw, { integerOnly: metric === "requests" });
     const yFor = (v) => {
       const clamped = Math.min(yMax, Math.max(0, v));
       return baseY - (clamped / yMax) * plotH;
@@ -2827,6 +2850,7 @@ export function createUsageDashboard(mount, adapter) {
     ctx.clearRect(0, 0, W, H);
 
     const fmtTickY = (v) => {
+      if (metric === "cache_hit") return `${Math.round(v)}%`;
       if (v === 0) return "0";
       if (metric === "tokens") return compact(v);
       if (metric === "cost") {
@@ -3141,7 +3165,7 @@ export function createUsageDashboard(mount, adapter) {
               const h = Math.max(2, baseY - yTop);
               const x = cx - barW / 2 + ai * (subW + 1);
               ctx.fillStyle = hexToRgba(seriesList[item.si].color, 0.88);
-              ctx.fillRect(x, yTop, subW, h);
+              ctx.fillRect(x, baseY - h, subW, h);
               if (yClipped && item.val > yMax) {
                 const ox = x + subW / 2;
                 const oy = padT + 4;
@@ -3165,7 +3189,7 @@ export function createUsageDashboard(mount, adapter) {
           const x = s.px[j] - barW / 2;
           const yTop = yFor(s.ys[j]);
           const h = Math.max(2, baseY - yTop);
-          ctx.fillRect(x, yTop, barW, h);
+          ctx.fillRect(x, baseY - h, barW, h);
           if (yClipped && s.ys[j] > yMax) {
             const ox = s.px[j];
             const oy = padT + 4;
@@ -3182,8 +3206,8 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // 5. Average Reference Line for instantaneous metrics (Speed / TTFT)
-    if (isInstant && refAvg > 0) {
+    // 5. Average Reference Line for instantaneous metrics (Cache Hit / Speed / TTFT)
+    if (isInstant && (refAvg > 0 || metric === "cache_hit")) {
       const refY = Math.round(yFor(refAvg)) + 0.5;
       ctx.save();
       ctx.beginPath();
@@ -3193,11 +3217,16 @@ export function createUsageDashboard(mount, adapter) {
       ctx.moveTo(padL, refY);
       ctx.lineTo(W - padR, refY);
       ctx.stroke();
-      const label = tr.avgRef(metric === "speed" ? fmtSpeed(refAvg, state.lang) : fmtSec(refAvg, state.lang));
+      const refText = metric === "speed"
+        ? fmtSpeed(refAvg, state.lang)
+        : metric === "cache_hit"
+          ? `${refAvg.toFixed(1)}%`
+          : fmtSec(refAvg, state.lang);
+      const label = tr.avgRef(refText);
       ctx.font = `600 10.5px ${cFont}`;
       const tw = ctx.measureText(label).width;
       const bx = W - padR - tw - 12;
-      const by = Math.max(padT + 2, refY - 19);
+      const by = refY - 19 >= padT + 2 ? refY - 19 : Math.min(baseY - 18, refY + 4);
       ctx.fillStyle = hexToRgba(cSurface, 0.9);
       ctx.fillRect(bx, by, tw + 10, 16);
       ctx.fillStyle = cMuted;
@@ -3318,7 +3347,11 @@ export function createUsageDashboard(mount, adapter) {
       const timeStr = formatFullTipTime(s.xs[idx]);
       let detailRows = "";
       if (isInstant) {
-        const mainVal = metric === "speed" ? fmtSpeed(s.ys[idx], state.lang) : fmtSec(s.ys[idx], state.lang);
+        const mainVal = metric === "speed"
+          ? fmtSpeed(s.ys[idx], state.lang)
+          : metric === "cache_hit"
+            ? `${s.ys[idx].toFixed(1)}%`
+            : fmtSec(s.ys[idx], state.lang);
         detailRows =
           `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(mainVal)}</span></div>` +
           `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
@@ -4128,7 +4161,12 @@ export function createUsageDashboard(mount, adapter) {
       btn.addEventListener("click", () => {
         const model = btn.getAttribute("data-cache-model");
         if (!model) return;
-        state.selectedSeries = state.selectedSeries === model ? null : model;
+        if (state.selectedSeries === model && state.metric === "cache_hit") {
+          state.selectedSeries = null;
+        } else {
+          state.selectedSeries = model;
+          state.metric = "cache_hit";
+        }
         state.page = 1;
         state.fetchOffset = 0;
         state.fetchLimit = defaultFetchLimit;

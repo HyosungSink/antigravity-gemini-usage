@@ -2140,6 +2140,7 @@ def _build_series(
             "cost": [],
             "sp": [],
             "tf": [],
+            "ch": [],
         }
 
     model_idx = {name: i for i, name in enumerate(model_order)}
@@ -2155,6 +2156,7 @@ def _build_series(
     cost_arr: list[int] = []
     sp_arr: list[int] = []
     tf_arr: list[int] = []
+    ch_arr: list[int] = []
 
     append_dt = dt_arr.append
     append_m = m_arr.append
@@ -2162,6 +2164,7 @@ def _build_series(
     append_cost = cost_arr.append
     append_sp = sp_arr.append
     append_tf = tf_arr.append
+    append_ch = ch_arr.append
 
     for rec in selected_asc:
         ts_val = rec.get("ts")
@@ -2187,6 +2190,8 @@ def _build_series(
         append_sp(round(sp) if sp and sp > 0 else 0)
         tf = rec.get("ttft_ms", 0)
         append_tf(int(tf) if tf and tf > 0 else 0)
+        ch_den = inp + cr
+        append_ch(round(cr * 10_000 / ch_den) if ch_den > 0 else -1)
 
     return {
         "mode": "per_request",
@@ -2199,6 +2204,7 @@ def _build_series(
         "cost": cost_arr,
         "sp": sp_arr,
         "tf": tf_arr,
+        "ch": ch_arr,
     }
 
 

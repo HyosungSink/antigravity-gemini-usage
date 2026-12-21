@@ -157,6 +157,20 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(series["dt"][1], round((d2.timestamp() - d1.timestamp()) * 1000))
         self.assertEqual(series["sp"], [0, 120])
         self.assertEqual(series["tok"], [1050, 1050])
+        self.assertEqual(series["ch"], [9000, 9000])
+
+        # Verify 0% cold miss encodes as 0 (not omitted) and 0-denominator encodes as -1
+        cold = make(d1, 10, 60.0)
+        cold["input"] = 1000
+        cold["cache_read"] = 0
+        empty_in = make(d2, 11, 60.0)
+        empty_in["input"] = 0
+        empty_in["cache_read"] = 0
+        ch_agg = module.aggregate([cold, empty_in], "custom", "all", start_date="2026-12-10", end_date="2026-12-12")
+        self.assertEqual(ch_agg["series"]["ch"], [0, -1])
+
+        empty_agg = module.aggregate([], "7d", "all")
+        self.assertEqual(empty_agg["series"]["ch"], [])
 
         single = module.aggregate(records, "custom", "all", start_date="2026-12-12", end_date="2026-12-12")
         self.assertEqual(single["totals"]["requests"], 1)
