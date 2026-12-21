@@ -222,6 +222,7 @@ const I18N = {
     rangeBounds: (minD, maxD) => `本地记录：${minD} ~ ${maxD}`,
     kpi: {
       tokens: "Token",
+      tokenBreakdown: "Token 构成",
       requests: "请求",
       cost: "估算费用",
       cacheHit: "缓存命中率",
@@ -229,6 +230,8 @@ const I18N = {
       input: "输入",
       output: "输出",
       cache: "缓存",
+      cacheReadShort: "读取",
+      cacheWriteShort: "写入",
       sessions: (n) => `${n} 个会话`,
       activeDays: (n) => `活跃 ${n} 天`,
       unpriced: (n) => `${n} 次调用未计价`,
@@ -440,6 +443,7 @@ const I18N = {
     rangeBounds: (minD, maxD) => `Local history: ${minD} ~ ${maxD}`,
     kpi: {
       tokens: "Tokens",
+      tokenBreakdown: "Token Mix",
       requests: "Requests",
       cost: "Est. Cost",
       cacheHit: "Cache Hit Rate",
@@ -447,6 +451,8 @@ const I18N = {
       input: "In",
       output: "Out",
       cache: "Cache",
+      cacheReadShort: "Read",
+      cacheWriteShort: "Write",
       sessions: (n) => `${n} sessions`,
       activeDays: (n) => `${n} active days`,
       unpriced: (n) => `${n} unpriced calls`,
@@ -2167,12 +2173,29 @@ export function createUsageDashboard(mount, adapter) {
     return `<div id="settings-quota-status"></div>`;
   }
 
-  function renderCacheKpiCell(data) {
+  function describeDonutSlice(cx, cy, rOuter, rInner, startDeg, endDeg) {
+    const rad = (d) => (d * Math.PI) / 180;
+    const largeArc = endDeg - startDeg > 180 ? 1 : 0;
+    const x1 = cx + rOuter * Math.cos(rad(startDeg));
+    const y1 = cy + rOuter * Math.sin(rad(startDeg));
+    const x2 = cx + rOuter * Math.cos(rad(endDeg));
+    const y2 = cy + rOuter * Math.sin(rad(endDeg));
+    const x3 = cx + rInner * Math.cos(rad(endDeg));
+    const y3 = cy + rInner * Math.sin(rad(endDeg));
+    const x4 = cx + rInner * Math.cos(rad(startDeg));
+    const y4 = cy + rInner * Math.sin(rad(startDeg));
+    return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} L ${x3.toFixed(2)} ${y3.toFixed(2)} A ${rInner} ${rInner} 0 ${largeArc} 0 ${x4.toFixed(2)} ${y4.toFixed(2)} Z`;
+  }
+
+  function renderTokenCacheKpiCell(data) {
     const tr = t();
     const tot = data.totals || {};
+    const totalTok = tot.tokens || 0;
     const inp = tot.input || 0;
+    const out = tot.output || 0;
     const cr = tot.cache_read || 0;
-    const hitPct = (tot.cache_hit || 0) * 100;
+    const cw = tot.cache_write || 0;
+    const cacheAll = cr + cw;
     const hitDen = inp + cr;
     const useColors = state.settings.semantic_colors !== false;
     const mode = state.settings.model_display || "element";
@@ -2180,21 +2203,6 @@ export function createUsageDashboard(mount, adapter) {
     const cacheModels = (data.models || [])
       .filter((m) => (m.input || 0) + (m.cache_read || 0) > 0)
       .sort((a, b) => ((b.input || 0) + (b.cache_read || 0)) - ((a.input || 0) + (a.cache_read || 0)));
-
-    const totalBlockHtml = `
-            <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
-            <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
-            <div class="kpi-bar">
-              <div class="kpi-bar-fill" style="width:${Math.min(100, Math.max(0, hitPct)).toFixed(1)}%;background:linear-gradient(90deg,#10b981,#059669)"></div>
-            </div>
-            <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>`;
-
-    if (cacheModels.length <= 1) {
-      return `
-          <div class="kpi-cell" id="kpi-cache-cell">
-            ${totalBlockHtml}
-          </div>`;
-    }
 
     const renderLead = (m, tileSize = "xs") => {
       const el = parseModelElement(m.model);
@@ -2211,8 +2219,10 @@ export function createUsageDashboard(mount, adapter) {
       return `<span class="speed-chip-dot" style="background:${color}"></span><span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`;
     };
 
-    let sideHtml = "";
-    if (cacheModels.length <= 2) {
+    let modelsHtml = "";
+    if (!cacheModels.length) {
+      modelsHtml = `<div class="kpi-sub">—</div>`;
+    } else if (cacheModels.length <= 2) {
       const rowsHtml = cacheModels
         .map((m) => {
           const mDen = (m.input || 0) + (m.cache_read || 0);
@@ -2229,7 +2239,7 @@ export function createUsageDashboard(mount, adapter) {
             </button>`;
         })
         .join("");
-      sideHtml = `<div class="cache-model-list">${rowsHtml}</div>`;
+      modelsHtml = `<div class="cache-model-list">${rowsHtml}</div>`;
     } else {
       const chipsHtml = cacheModels
         .map((m) => {
@@ -2245,13 +2255,116 @@ export function createUsageDashboard(mount, adapter) {
             </button>`;
         })
         .join("");
-      sideHtml = `<div class="kpi-cache-chips">${chipsHtml}</div>`;
+      modelsHtml = `<div class="kpi-cache-chips">${chipsHtml}</div>`;
     }
 
+    // Token composition donut/pie chart data
+    const slices = [
+      {
+        key: "cache",
+        label: tr.kpi.cache,
+        value: cacheAll,
+        share: totalTok ? cacheAll / totalTok : 0,
+        color: "#10b981",
+        extra: cw > 0 ? `${tr.kpi.cacheReadShort} ${compact(cr)} · ${tr.kpi.cacheWriteShort} ${compact(cw)}` : "",
+      },
+      {
+        key: "input",
+        label: tr.kpi.input,
+        value: inp,
+        share: totalTok ? inp / totalTok : 0,
+        color: "#6366f1",
+        extra: "",
+      },
+      {
+        key: "output",
+        label: tr.kpi.output,
+        value: out,
+        share: totalTok ? out / totalTok : 0,
+        color: "#f59e0b",
+        extra: "",
+      },
+    ];
+
+    const activeSlices = slices
+      .map((s, idx) => ({ ...s, idx }))
+      .filter((s) => s.value > 0);
+
+    let piePathsHtml = "";
+    if (!totalTok || !activeSlices.length) {
+      piePathsHtml = `<circle cx="50" cy="50" r="36.5" fill="none" stroke="var(--bar-track)" stroke-width="16" />`;
+    } else if (activeSlices.length === 1) {
+      const only = activeSlices[0];
+      const fullRing = "M 50 5.5 A 44.5 44.5 0 1 0 50 94.5 A 44.5 44.5 0 1 0 50 5.5 Z M 50 21.5 A 28.5 28.5 0 1 1 50 78.5 A 28.5 28.5 0 1 1 50 21.5 Z";
+      piePathsHtml = `<path class="token-pie-slice is-full" data-pie-idx="${only.idx}" d="${fullRing}" fill="${only.color}" fill-rule="evenodd" />`;
+    } else {
+      const degs = activeSlices.map((s) => s.share * 360);
+      const MIN_DEG = 10;
+      for (let pass = 0; pass < 3; pass++) {
+        let lockedSum = 0;
+        let freeSum = 0;
+        const locked = degs.map((d) => {
+          if (d < MIN_DEG) {
+            lockedSum += MIN_DEG;
+            return true;
+          }
+          freeSum += d;
+          return false;
+        });
+        if (lockedSum === 0 || freeSum <= 0) break;
+        const budget = 360 - lockedSum;
+        for (let i = 0; i < degs.length; i++) {
+          degs[i] = locked[i] ? MIN_DEG : (degs[i] / freeSum) * budget;
+        }
+      }
+      let cursor = -90;
+      piePathsHtml = activeSlices
+        .map((s, i) => {
+          const start = cursor;
+          const end = start + degs[i];
+          cursor = end;
+          const d = describeDonutSlice(50, 50, 44.5, 28.5, start, end);
+          return `<path class="token-pie-slice" data-pie-idx="${s.idx}" d="${d}" fill="${s.color}" />`;
+        })
+        .join("");
+    }
+
+    const totalCompact = compact(totalTok);
+    const totalSizeClass = totalCompact.length >= 5 ? " is-sm" : "";
+    const legendHtml = slices
+      .map((s, idx) => {
+        const shareStr = totalTok ? pct(s.share, 1) : "0.0%";
+        const exactStr = Number(s.value).toLocaleString();
+        return `
+          <div class="token-pie-leg-row" data-pie-idx="${idx}" data-pie-label="${esc(s.label)}" data-pie-val="${esc(exactStr)}" data-pie-pct="${esc(pct(s.share, 2))}" data-pie-color="${s.color}" data-pie-extra="${esc(s.extra)}">
+            <span class="token-pie-leg-name"><span class="token-pie-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
+            <span class="token-pie-leg-vals"><span class="token-pie-leg-num">${esc(compact(s.value))}</span><span class="token-pie-leg-pct">${esc(shareStr)}</span></span>
+          </div>`;
+      })
+      .join("");
+
     return `
-          <div class="kpi-cell kpi-cell-cache" id="kpi-cache-cell">
-            <div class="kpi-cache-left">${totalBlockHtml}</div>
-            <div class="kpi-cache-side">${sideHtml}</div>
+          <div class="kpi-cell kpi-cell-token-cache" id="kpi-token-cache-cell">
+            <div class="kpi-tc-left">
+              <div class="kpi-tc-cache-top">
+                <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
+                <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
+                <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
+              </div>
+              <div class="kpi-tc-cache-models">${modelsHtml}</div>
+            </div>
+            <div class="kpi-tc-right">
+              <div class="kpi-label">${esc(tr.kpi.tokenBreakdown)}</div>
+              <div class="token-pie-wrap">
+                <svg class="token-pie-svg" viewBox="0 0 100 100" role="img" aria-label="${esc(`${tr.kpi.tokens}: ${totalCompact}`)}">
+                  ${piePathsHtml}
+                </svg>
+                <div class="token-pie-center">
+                  <span class="token-pie-total${totalSizeClass}">${esc(totalCompact)}</span>
+                </div>
+              </div>
+              <div class="token-pie-legend">${legendHtml}</div>
+            </div>
           </div>`;
   }
 
@@ -2361,34 +2474,11 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function renderOverviewBento(data) {
-    const tr = t();
-    const tot = data.totals || {};
-    const totalTok = tot.tokens || 0;
-    const inp = tot.input || 0;
-    const out = tot.output || 0;
-    const cr = tot.cache_read || 0;
-    const cw = tot.cache_write || 0;
-    const cacheAll = cr + cw;
-
-    const pIn = totalTok ? (inp / totalTok) * 100 : 0;
-    const pOut = totalTok ? (out / totalTok) * 100 : 0;
-    const pCache = totalTok ? (cacheAll / totalTok) * 100 : 0;
-
     return `
       <section class="card overview-bento">
         <div class="kpi-grid">
-          <div class="kpi-cell">
-            <div class="kpi-label">${esc(tr.kpi.tokens)}</div>
-            <div class="kpi-value">${esc(compact(totalTok))}</div>
-            <div class="kpi-bar" title="${esc(`${tr.kpi.input} ${compact(inp)} · ${tr.kpi.output} ${compact(out)} · ${tr.kpi.cache} ${compact(cacheAll)}`)}">
-              <div class="kpi-bar-seg" style="width:${pIn.toFixed(1)}%;background:#6366f1"></div>
-              <div class="kpi-bar-seg" style="width:${pOut.toFixed(1)}%;background:#f59e0b"></div>
-              <div class="kpi-bar-seg" style="width:${pCache.toFixed(1)}%;background:#10b981"></div>
-            </div>
-            <div class="kpi-sub">${esc(tr.kpi.input)} ${esc(compact(inp))} · ${esc(tr.kpi.output)} ${esc(compact(out))} · ${esc(tr.kpi.cache)} ${esc(compact(cacheAll))}</div>
-          </div>
+          ${renderTokenCacheKpiCell(data)}
           ${renderCostKpiCell(data)}
-          ${renderCacheKpiCell(data)}
           ${renderSpeedKpiCell(data)}
         </div>
         ${renderEmbeddedHeatmap(data)}
@@ -4176,6 +4266,58 @@ export function createUsageDashboard(mount, adapter) {
     });
   }
 
+  function bindTokenPieEvents() {
+    const box = mount.querySelector("#kpi-token-cache-cell");
+    if (!box) return;
+    const slices = [...box.querySelectorAll(".token-pie-slice")];
+    const rows = [...box.querySelectorAll(".token-pie-leg-row")];
+    if (!rows.length) return;
+
+    const setActive = (idx) => {
+      slices.forEach((el) => {
+        const match = idx != null && el.getAttribute("data-pie-idx") === String(idx);
+        el.classList.toggle("is-active", match);
+        el.classList.toggle("is-dim", idx != null && !match);
+      });
+      rows.forEach((el) => {
+        const match = idx != null && el.getAttribute("data-pie-idx") === String(idx);
+        el.classList.toggle("is-active", match);
+      });
+    };
+
+    const showPieTip = (idx, ev) => {
+      const row = rows.find((r) => r.getAttribute("data-pie-idx") === String(idx));
+      if (!row) return;
+      const label = row.getAttribute("data-pie-label") || "";
+      const val = row.getAttribute("data-pie-val") || "";
+      const pctText = row.getAttribute("data-pie-pct") || "";
+      const color = row.getAttribute("data-pie-color") || "#10b981";
+      const extra = row.getAttribute("data-pie-extra") || "";
+      const extraHtml = extra ? `<div class="tip-row"><span class="tip-name">${esc(extra)}</span></div>` : "";
+      showTooltip(
+        `<div class="tip-title"><span><span class="swatch" style="background:${color};margin-right:5px"></span>${esc(label)}</span><span class="tip-val">${esc(pctText)}</span></div>` +
+        `<div class="tip-row"><span class="tip-name">${esc(t().kpi.tokens)}</span><span class="tip-val">${esc(val)}</span></div>${extraHtml}`,
+        ev.clientX,
+        ev.clientY
+      );
+    };
+
+    [...slices, ...rows].forEach((el) => {
+      const idx = el.getAttribute("data-pie-idx");
+      el.addEventListener("mouseenter", (ev) => {
+        setActive(idx);
+        showPieTip(idx, ev);
+      });
+      el.addEventListener("mousemove", (ev) => {
+        showPieTip(idx, ev);
+      });
+      el.addEventListener("mouseleave", () => {
+        setActive(null);
+        hideTooltip();
+      });
+    });
+  }
+
   function bindHeatmapEvents() {
     const hmBox = mount.querySelector(".kpi-heatmap");
     if (!hmBox) return;
@@ -4329,6 +4471,7 @@ export function createUsageDashboard(mount, adapter) {
     bindHeatmapEvents();
     bindQuotaEvents();
     bindSpeedKpiEvents();
+    bindTokenPieEvents();
 
     mount.querySelectorAll("[data-req-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
