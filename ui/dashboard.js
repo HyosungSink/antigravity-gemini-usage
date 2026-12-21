@@ -2254,7 +2254,7 @@ export function createUsageDashboard(mount, adapter) {
       return `<span class="speed-chip-dot" style="background:${color}"></span><span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`;
     };
 
-    const buildModelEntry = (m, isRow) => {
+    const buildModelEntry = (m, tileSize) => {
       const mDen = (m.input || 0) + (m.cache_read || 0);
       const mHit = m.cache_hit ?? (mDen ? (m.cache_read || 0) / mDen : 0);
       const tier = !useColors || !mDen ? "" : mHit >= 0.9 ? " lat-fast" : mHit >= 0.5 ? " lat-med" : " lat-slow";
@@ -2278,18 +2278,9 @@ export function createUsageDashboard(mount, adapter) {
         ? `<span class="mmc-speed" data-jump-metric="speed"><span class="mmc-speed-num">${spInt}</span><span class="mmc-speed-unit">tok/s</span></span>`
         : `<span class="mmc-speed mmc-empty" data-jump-metric="speed">—</span>`;
 
-      if (isRow) {
-        return `
-            <button class="model-metric-row${isSel ? " selected" : ""}" type="button" data-model-item="${esc(m.model)}" title="${esc(tip)}">
-              <span class="mmc-lead">${renderLead(m, "sm")}</span>
-              ${hitHtml}
-              <span class="mmc-sep" aria-hidden="true">·</span>
-              ${speedHtml}
-            </button>`;
-      }
       return `
-            <button class="model-metric-chip${isSel ? " selected" : ""}" type="button" data-model-item="${esc(m.model)}" title="${esc(tip)}">
-              <span class="mmc-lead">${renderLead(m, "xs")}</span>
+            <button class="model-metric-row${isSel ? " selected" : ""}" type="button" data-model-item="${esc(m.model)}" title="${esc(tip)}">
+              <span class="mmc-lead">${renderLead(m, tileSize)}</span>
               ${hitHtml}
               <span class="mmc-sep" aria-hidden="true">·</span>
               ${speedHtml}
@@ -2299,10 +2290,9 @@ export function createUsageDashboard(mount, adapter) {
     let modelsHtml = "";
     if (!activeModels.length) {
       modelsHtml = `<div class="kpi-sub">—</div>`;
-    } else if (activeModels.length <= 3) {
-      modelsHtml = `<div class="model-metric-list">${activeModels.map((m) => buildModelEntry(m, true)).join("")}</div>`;
     } else {
-      modelsHtml = `<div class="model-metric-chips">${activeModels.map((m) => buildModelEntry(m, false)).join("")}</div>`;
+      const tileSize = activeModels.length <= 3 ? "sm" : "xs";
+      modelsHtml = `<div class="model-metric-list${activeModels.length > 3 ? " is-dense" : ""}">${activeModels.map((m) => buildModelEntry(m, tileSize)).join("")}</div>`;
     }
 
     return `
@@ -2429,13 +2419,9 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function renderOverviewBento(data) {
-    const activeModelCount = (data.models || []).filter(
-      (m) => (m.input || 0) + (m.cache_read || 0) > 0 || (m.speed_count || 0) > 0
-    ).length;
-    const gridCls = activeModelCount >= 4 ? "kpi-grid has-multi-chips" : "kpi-grid";
     return `
       <section class="card overview-bento">
-        <div class="${gridCls}">
+        <div class="kpi-grid">
           ${renderCacheSpeedKpiCell(data)}
           ${renderTokenPieKpiCell(data)}
           ${renderCostKpiCell(data)}
