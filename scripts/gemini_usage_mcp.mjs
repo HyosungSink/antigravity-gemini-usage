@@ -357,6 +357,7 @@ const appSettingsTool = {
       lang: { type: "string", enum: ["auto", "zh", "en"] },
       default_period: { type: "string", enum: ["today", "7d", "30d", "all"] },
       rows_per_page: { type: "integer", minimum: 1, maximum: 500 },
+      auto_refresh_sec: { type: "integer", enum: [0, 5, 10, 30] },
       default_x_scale: { type: "string", enum: ["active", "linear"] },
       default_additive_mode: { type: "string", enum: ["cumulative", "per_call"] },
       semantic_colors: { type: "boolean" },

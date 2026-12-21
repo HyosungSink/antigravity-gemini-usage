@@ -5,6 +5,7 @@ const DEFAULT_SETTINGS = {
   lang: "auto",
   default_period: "7d",
   rows_per_page: 15,
+  auto_refresh_sec: 10,
   default_x_scale: "active",
   default_additive_mode: "cumulative",
   semantic_colors: true,
@@ -73,6 +74,12 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     const rpp = Number(raw.rows_per_page);
     if (Number.isInteger(rpp) && rpp >= 1 && rpp <= 500) {
       out.rows_per_page = rpp;
+    }
+  }
+  if (raw.auto_refresh_sec !== undefined && raw.auto_refresh_sec !== null && typeof raw.auto_refresh_sec !== "boolean") {
+    const ar = Number(raw.auto_refresh_sec);
+    if (ar === 0 || ar === 5 || ar === 10 || ar === 30) {
+      out.auto_refresh_sec = ar;
     }
   }
   if (raw.default_x_scale === "active" || raw.default_x_scale === "linear") {
@@ -187,6 +194,7 @@ const I18N = {
     allModels: "全部模型",
     localOnly: "仅本地数据",
     updatedAt: (t, ms) => `更新于 ${t}${ms != null ? ` · ${ms}ms` : ""}`,
+    autoRefreshTip: (s) => (s > 0 ? `每 ${s} 秒自动静默刷新（切回前台时也会自动同步）` : "自动刷新已关闭（可点击刷新按钮或在设置页开启）"),
     loading: "正在读取本地会话…",
     refresh: "刷新",
     periods: { today: "今天", "7d": "近 7 天", "30d": "近 30 天", all: "全部", custom: "自定义" },
@@ -328,6 +336,10 @@ const I18N = {
       rowsPerPageLabel: "明细每页显示条数",
       rowsPerPageDesc: "支持输入 1–500 之间的任意整数（默认 15 条，也可在明细页底部分页栏直接修改）",
       rowsSuffix: "条/页",
+      autoRefreshLabel: "自动刷新间隔",
+      autoRefreshDesc: "按设定周期静默检查本机新请求并自动更新，切回前台时也会自动同步；无变化时不重绘，页面隐藏、正在输入或切至设置页时自动暂停",
+      autoRefreshOff: "关闭",
+      autoRefreshSec: (n) => `${n} 秒`,
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
       defaultAdditiveLabel: "累加指标默认曲线",
@@ -354,6 +366,7 @@ const I18N = {
     allModels: "All models",
     localOnly: "Local only",
     updatedAt: (t, ms) => `Updated ${t}${ms != null ? ` · ${ms}ms` : ""}`,
+    autoRefreshTip: (s) => (s > 0 ? `Auto-refreshes silently every ${s}s (and when returning to foreground)` : "Auto-refresh is off (use Refresh or enable in Settings)"),
     loading: "Reading local sessions…",
     refresh: "Refresh",
     periods: { today: "Today", "7d": "7D", "30d": "30D", all: "All", custom: "Custom" },
@@ -495,6 +508,10 @@ const I18N = {
       rowsPerPageLabel: "Rows per page",
       rowsPerPageDesc: "Enter any integer from 1 to 500 (default 15; also editable in the pagination bar)",
       rowsSuffix: "/ page",
+      autoRefreshLabel: "Auto-refresh interval",
+      autoRefreshDesc: "Silently checks for new local requests on an interval and on focus; skips redraws when unchanged and pauses while hidden, typing, or in Settings",
+      autoRefreshOff: "Off",
+      autoRefreshSec: (n) => `${n}s`,
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
       defaultAdditiveLabel: "Default additive curve",
@@ -839,6 +856,10 @@ export function createUsageDashboard(mount, adapter) {
   let saveSeq = 0;
   let savedBadgeTimer = null;
   let pageFetchTimer = null;
+  let autoRefreshTimer = null;
+  let silentRefreshInFlight = false;
+  let lastDataFingerprint = "";
+  let lastFetchCompletedAt = 0;
   let tooltipEl = null;
   let resizeObserver = null;
   let chartRenderTimer = null;
@@ -846,6 +867,86 @@ export function createUsageDashboard(mount, adapter) {
   let hoverRafId = 0;
   let isPointerDown = false;
   let pendingBlurCommit = null;
+
+  function computeDataFingerprint(data) {
+    if (!data) return "";
+    const tot = data.totals || {};
+    const models = (data.models || [])
+      .map((m) => `${m.model}:${m.requests}:${m.tokens}:${m.cost ?? ""}:${m.avg_speed ?? 0}:${m.avg_ttft_ms ?? 0}`)
+      .join(",");
+    const reqs = (data.requests || [])
+      .map((r) => `${r.conversation}|${r.step ?? ""}|${r.time}|${r.model}|${r.output ?? 0}|${r.duration_ms ?? 0}|${r.ttft_ms ?? 0}|${r.speed ?? 0}|${r.cost ?? ""}`)
+      .join(";");
+    const ser = data.series || {};
+    const sCount = ser.count || 0;
+    const sTail = sCount > 0
+      ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}`
+      : "0";
+    return [
+      data.period || "",
+      data.start_date || "",
+      data.end_date || "",
+      data.source || "",
+      data.requests_total ?? 0,
+      data.requests_matched ?? 0,
+      data.requests_offset ?? 0,
+      data.files ?? 0,
+      data.errors ?? 0,
+      data.side_question_duplicates ?? 0,
+      tot.requests ?? 0,
+      tot.tokens ?? 0,
+      tot.input ?? 0,
+      tot.output ?? 0,
+      tot.cache_read ?? 0,
+      tot.cache_write ?? 0,
+      tot.cost ?? 0,
+      tot.cost_unknown ?? 0,
+      tot.avg_speed ?? 0,
+      tot.speed_count ?? 0,
+      tot.speed_e2e_excluded ?? 0,
+      tot.avg_ttft_ms ?? 0,
+      tot.conversations ?? 0,
+      tot.active_days ?? 0,
+      sCount,
+      sTail,
+      models,
+      reqs,
+      JSON.stringify(data.settings || {}),
+    ].join("\x1f");
+  }
+
+  function isEditableFocused() {
+    if (typeof document === "undefined") return false;
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+  }
+
+  function canRunSilentRefresh() {
+    if (!state.data) return false;
+    if ((state.settings.auto_refresh_sec || 0) <= 0) return false;
+    if (typeof document !== "undefined" && document.hidden) return false;
+    if (state.activeTab === "settings") return false;
+    if (state.loading || silentRefreshInFlight || searchTimer || pageFetchTimer) return false;
+    if (state.settingsSaveState === "saving" || isPointerDown || isEditableFocused()) return false;
+    return true;
+  }
+
+  function scheduleAutoRefresh() {
+    clearTimeout(autoRefreshTimer);
+    autoRefreshTimer = null;
+    const sec = state.settings.auto_refresh_sec || 0;
+    if (sec <= 0) return;
+    autoRefreshTimer = setTimeout(() => {
+      autoRefreshTimer = null;
+      if (canRunSilentRefresh()) {
+        void refresh({ keepScroll: true, silent: true });
+      } else {
+        scheduleAutoRefresh();
+      }
+    }, sec * 1000);
+  }
 
   function flushPendingBlurCommit() {
     if (!pendingBlurCommit) return;
@@ -855,12 +956,16 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function applySettingsToRuntime(nextSettings, { isHydration = false } = {}) {
+    const prevRefreshSec = state.settings ? state.settings.auto_refresh_sec : null;
     state.settings = sanitizeSettings(nextSettings);
     writeLocalSettings(state.settings);
     state.lang = state.settings.lang === "auto" ? hostLang : state.settings.lang;
     if (isHydration) {
       state.xScale = state.settings.default_x_scale;
       state.additiveMode = state.settings.default_additive_mode;
+    }
+    if (prevRefreshSec !== state.settings.auto_refresh_sec) {
+      scheduleAutoRefresh();
     }
   }
 
@@ -1223,15 +1328,26 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  async function refresh({ keepScroll = true } = {}) {
-    clearTimeout(searchTimer);
-    searchTimer = null;
-    clearTimeout(pageFetchTimer);
-    pageFetchTimer = null;
+  async function refresh({ keepScroll = true, silent = false } = {}) {
+    if (silent) {
+      if (!canRunSilentRefresh()) {
+        scheduleAutoRefresh();
+        return;
+      }
+      silentRefreshInFlight = true;
+    } else {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+      clearTimeout(pageFetchTimer);
+      pageFetchTimer = null;
+      silentRefreshInFlight = false;
+      state.loading = true;
+      state.error = null;
+      updateLoadingIndicator();
+    }
+    clearTimeout(autoRefreshTimer);
+    autoRefreshTimer = null;
     const seq = ++fetchSeq;
-    state.loading = true;
-    state.error = null;
-    updateLoadingIndicator();
     const start = performance.now();
     const wantFilter = getDesiredRequestFilter();
     try {
@@ -1246,7 +1362,27 @@ export function createUsageDashboard(mount, adapter) {
         q: wantFilter.q,
       });
       if (seq !== fetchSeq) return;
+      const hadError = Boolean(state.error);
+      const nextFp = computeDataFingerprint(data);
+      const unchanged = silent && !hadError && Boolean(state.data) && nextFp === lastDataFingerprint;
       state.data = data;
+      lastDataFingerprint = nextFp;
+      lastFetchCompletedAt = Date.now();
+      state.lastLatencyMs = Math.max(1, Math.round(performance.now() - start));
+      if (silent) {
+        silentRefreshInFlight = false;
+      } else {
+        state.loading = false;
+      }
+      state.error = null;
+      if (unchanged) {
+        const subEl = mount.querySelector(".brand-sub");
+        if (subEl) {
+          subEl.textContent = t().updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs);
+        }
+        scheduleAutoRefresh();
+        return;
+      }
       hydrateSettingsFromData(data);
       if (data.period && state.period === "default") {
         state.period = data.period;
@@ -1277,24 +1413,35 @@ export function createUsageDashboard(mount, adapter) {
           return;
         }
       }
-      state.lastLatencyMs = Math.max(1, Math.round(performance.now() - start));
-      state.loading = false;
-      state.error = null;
       const scrollY = keepScroll ? window.scrollY : 0;
       render();
       if (keepScroll && scrollY > 0) window.scrollTo(0, scrollY);
+      scheduleAutoRefresh();
     } catch (err) {
       if (seq !== fetchSeq) return;
+      if (silent) {
+        silentRefreshInFlight = false;
+        scheduleAutoRefresh();
+        return;
+      }
       state.loading = false;
       state.error = err?.message || String(err);
       render();
+      scheduleAutoRefresh();
+    } finally {
+      if (silent && seq === fetchSeq) {
+        silentRefreshInFlight = false;
+      }
     }
   }
 
   function setData(data, latencyMs = null) {
     if (!data) return;
     fetchSeq++;
+    silentRefreshInFlight = false;
     state.data = data;
+    lastDataFingerprint = computeDataFingerprint(data);
+    lastFetchCompletedAt = Date.now();
     hydrateSettingsFromData(data);
     if (data.period) state.period = data.period;
     if (data.source) state.source = data.source;
@@ -1321,6 +1468,7 @@ export function createUsageDashboard(mount, adapter) {
     }
     state.loading = false;
     render();
+    scheduleAutoRefresh();
   }
 
   function setLang(lang) {
@@ -2861,6 +3009,18 @@ export function createUsageDashboard(mount, adapter) {
               </label>
             </div>
           </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.autoRefreshLabel)}</div>
+              <div class="settings-row-desc">${esc(st.autoRefreshDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.autoRefreshLabel)}">
+              ${[0, 5, 10, 30]
+                .map((s) => `<button class="seg-btn${cfg.auto_refresh_sec === s ? " active" : ""}" data-setting="auto_refresh_sec" data-value="${s}">${esc(s === 0 ? st.autoRefreshOff : st.autoRefreshSec(s))}</button>`)
+                .join("")}
+            </div>
+          </div>
         </div>
 
         <div class="card settings-card">
@@ -3035,7 +3195,7 @@ export function createUsageDashboard(mount, adapter) {
             </nav>
             <div class="brand-inline">
               <span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>
-              <span class="brand-sub">${esc(tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs))}</span>
+              <span class="brand-sub" title="${esc(tr.autoRefreshTip(state.settings.auto_refresh_sec || 0))}">${esc(tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs))}</span>
             </div>
           </div>
           <div class="topbar-controls">
@@ -3278,6 +3438,7 @@ export function createUsageDashboard(mount, adapter) {
       btn.addEventListener("click", () => {
         const next = btn.getAttribute("data-tab");
         if (next && next !== state.activeTab) {
+          const prevTab = state.activeTab;
           state.activeTab = next;
           if (next === "requests") {
             const pg = state.data ? computeRequestsPagination(state.data) : null;
@@ -3300,6 +3461,10 @@ export function createUsageDashboard(mount, adapter) {
           }
           render();
           window.scrollTo(0, 0);
+          if (prevTab === "settings" && next !== "settings") {
+            triggerForegroundRefresh();
+            scheduleAutoRefresh();
+          }
         }
       });
     });
@@ -3546,7 +3711,7 @@ export function createUsageDashboard(mount, adapter) {
         const key = btn.getAttribute("data-setting");
         const rawVal = btn.getAttribute("data-value");
         if (!key) return;
-        const val = key === "rows_per_page" ? Number(rawVal) : rawVal;
+        const val = (key === "rows_per_page" || key === "auto_refresh_sec") ? Number(rawVal) : rawVal;
         if (state.settings[key] === val) return;
         void updateSettings({ [key]: val });
       });
@@ -3611,24 +3776,49 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
   };
+  // Trigger an immediate silent sync when returning to the tab/window (throttled to 3s)
+  const MIN_FOCUS_REFRESH_MS = 3000;
+  const triggerForegroundRefresh = () => {
+    if (!canRunSilentRefresh()) return;
+    if (Date.now() - lastFetchCompletedAt < MIN_FOCUS_REFRESH_MS) return;
+    void refresh({ keepScroll: true, silent: true });
+  };
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && !document.hidden) {
+      triggerForegroundRefresh();
+      scheduleAutoRefresh();
+    }
+  };
+  const onWindowFocus = () => {
+    triggerForegroundRefresh();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
   if (typeof window !== "undefined") {
     window.addEventListener("pointerup", onWindowPointerUp, true);
     window.addEventListener("pointercancel", onWindowPointerUp, true);
     window.addEventListener("keydown", onWindowKeyDown);
+    window.addEventListener("focus", onWindowFocus);
   }
 
   function destroy() {
     clearTimeout(savedBadgeTimer);
     clearTimeout(pageFetchTimer);
+    clearTimeout(autoRefreshTimer);
     clearTimeout(chartRenderTimer);
     clearTimeout(searchTimer);
     if (hoverRafId) cancelAnimationFrame(hoverRafId);
     if (resizeObserver) resizeObserver.disconnect();
     mount.removeEventListener("pointerdown", onMountPointerDown, true);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     if (typeof window !== "undefined") {
       window.removeEventListener("pointerup", onWindowPointerUp, true);
       window.removeEventListener("pointercancel", onWindowPointerUp, true);
       window.removeEventListener("keydown", onWindowKeyDown);
+      window.removeEventListener("focus", onWindowFocus);
     }
     if (tooltipEl) {
       tooltipEl.remove();

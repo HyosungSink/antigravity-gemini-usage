@@ -118,6 +118,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "lang": "auto",
     "default_period": "7d",
     "rows_per_page": 15,
+    "auto_refresh_sec": 10,
     "default_x_scale": "active",
     "default_additive_mode": "cumulative",
     "semantic_colors": True,
@@ -969,6 +970,9 @@ def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[
     rpp = raw.get("rows_per_page")
     if isinstance(rpp, int) and not isinstance(rpp, bool) and 1 <= rpp <= 500:
         out["rows_per_page"] = rpp
+    ar = raw.get("auto_refresh_sec")
+    if isinstance(ar, int) and not isinstance(ar, bool) and ar in (0, 5, 10, 30):
+        out["auto_refresh_sec"] = ar
     if raw.get("default_x_scale") in ("active", "linear"):
         out["default_x_scale"] = raw["default_x_scale"]
     if raw.get("default_additive_mode") in ("cumulative", "per_call"):
