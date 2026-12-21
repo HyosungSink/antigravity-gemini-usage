@@ -1099,17 +1099,17 @@ button {
 .token-pie-body {
   flex: 1;
   display: grid;
-  grid-template-columns: auto minmax(136px, 200px);
+  grid-template-columns: auto auto;
   justify-content: center;
   align-items: center;
-  gap: 16px;
+  gap: 18px;
   min-width: 0;
 }
 
 .token-pie-wrap {
   position: relative;
-  width: 146px;
-  height: 146px;
+  width: clamp(136px, 13.5vw, 166px);
+  height: clamp(136px, 13.5vw, 166px);
   flex: none;
 }
 
@@ -1155,7 +1155,7 @@ button {
 }
 
 .token-pie-total {
-  font-size: 22px;
+  font-size: 23.5px;
   font-weight: 750;
   letter-spacing: -0.025em;
   color: var(--text);
@@ -1164,11 +1164,11 @@ button {
 }
 
 .token-pie-total.is-sm {
-  font-size: 18.5px;
+  font-size: 19.5px;
 }
 
 .token-pie-sub {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-muted);
   line-height: 1;
@@ -1178,7 +1178,6 @@ button {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  width: 100%;
   min-width: 0;
 }
 
@@ -1186,7 +1185,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   padding: 3px 6px;
   margin: 0 -6px;
   border-radius: 6px;
@@ -1230,6 +1229,8 @@ button {
 .token-pie-leg-num {
   font-weight: 700;
   color: var(--text);
+  min-width: 42px;
+  text-align: right;
 }
 
 .token-pie-leg-pct {
@@ -2953,28 +2954,31 @@ table.req-table tr.detail-row td {
     padding: 10px 12px;
   }
   .token-pie-body {
-    grid-template-columns: auto minmax(126px, 180px);
-    gap: 10px;
+    grid-template-columns: auto auto;
+    gap: 12px;
   }
   .token-pie-wrap {
-    width: 120px;
-    height: 120px;
+    width: clamp(122px, 12.2vw, 146px);
+    height: clamp(122px, 12.2vw, 146px);
   }
   .token-pie-total {
-    font-size: 18.5px;
+    font-size: 20px;
   }
   .token-pie-total.is-sm {
-    font-size: 16px;
+    font-size: 17px;
   }
   .token-pie-legend {
     gap: 9px;
   }
   .token-pie-leg-row {
     font-size: 12px;
-    gap: 6px;
+    gap: 8px;
   }
   .token-pie-leg-vals {
     gap: 5px;
+  }
+  .token-pie-leg-num {
+    min-width: 38px;
   }
   .token-pie-leg-pct {
     font-size: 10.5px;
