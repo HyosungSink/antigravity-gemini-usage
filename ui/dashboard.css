@@ -569,6 +569,15 @@ button {
   min-width: 0;
 }
 
+.kpi-grid.has-multi-chips {
+  grid-template-columns: minmax(264px, 1.04fr) minmax(0, 1.34fr) minmax(222px, 0.86fr);
+}
+
+.kpi-grid.has-multi-chips .kpi-cell-cache-speed {
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
 .kpi-cell {
   padding: 12px 16px;
   position: relative;
@@ -976,17 +985,19 @@ button {
 }
 
 .model-metric-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 5px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4.5px;
+  width: 100%;
   min-width: 0;
 }
 
 .model-metric-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4.5px;
-  padding: 2px 6.5px 2px 3px;
+  justify-content: flex-start;
+  gap: 3px;
+  padding: 2px 5px 2px 2.5px;
   border-radius: 6.5px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
@@ -1034,7 +1045,7 @@ button {
 }
 
 .model-metric-chip .mmc-hit {
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 .mmc-hit.lat-fast { color: var(--green-text); }
@@ -1047,14 +1058,14 @@ button {
 .mmc-sep {
   color: var(--text-muted);
   opacity: 0.55;
-  font-size: 11px;
+  font-size: 10.5px;
   flex: none;
 }
 
 .mmc-speed {
   display: inline-flex;
   align-items: baseline;
-  gap: 2.5px;
+  gap: 2px;
   white-space: nowrap;
   line-height: 1.1;
 }
@@ -1066,7 +1077,7 @@ button {
 }
 
 .model-metric-chip .mmc-speed-num {
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 .mmc-speed-unit {
@@ -1076,7 +1087,7 @@ button {
 }
 
 .model-metric-chip .mmc-speed-unit {
-  font-size: 9.5px;
+  font-size: 9px;
 }
 
 .mmc-empty {
@@ -1108,8 +1119,8 @@ button {
 
 .token-pie-wrap {
   position: relative;
-  width: clamp(136px, 13.5vw, 166px);
-  height: clamp(136px, 13.5vw, 166px);
+  width: clamp(144px, 14.5vw, 172px);
+  height: clamp(144px, 14.5vw, 172px);
   flex: none;
 }
 
@@ -2946,20 +2957,23 @@ table.req-table tr.detail-row td {
   }
 }
 
-@media (max-width: 1240px) and (min-width: 961px) {
+@media (max-width: 1100px) and (min-width: 961px) {
   .kpi-grid {
-    grid-template-columns: minmax(182px, 0.82fr) minmax(0, 1.38fr) minmax(214px, 0.88fr);
+    grid-template-columns: minmax(180px, 0.82fr) minmax(0, 1.38fr) minmax(210px, 0.88fr);
+  }
+  .kpi-grid.has-multi-chips {
+    grid-template-columns: minmax(242px, 1.02fr) minmax(0, 1.32fr) minmax(206px, 0.86fr);
   }
   .kpi-cell {
-    padding: 10px 12px;
+    padding: 10px 11px;
   }
   .token-pie-body {
     grid-template-columns: auto auto;
-    gap: 12px;
+    gap: 10px;
   }
   .token-pie-wrap {
-    width: clamp(122px, 12.2vw, 146px);
-    height: clamp(122px, 12.2vw, 146px);
+    width: clamp(124px, 12.6vw, 146px);
+    height: clamp(124px, 12.6vw, 146px);
   }
   .token-pie-total {
     font-size: 20px;
@@ -3004,7 +3018,8 @@ table.req-table tr.detail-row td {
 }
 
 @media (max-width: 720px) {
-  .kpi-grid {
+  .kpi-grid,
+  .kpi-grid.has-multi-chips {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .kpi-grid > .kpi-cell:nth-child(3) {
@@ -3015,7 +3030,8 @@ table.req-table tr.detail-row td {
 }
 
 @media (max-width: 580px) {
-  .kpi-grid {
+  .kpi-grid,
+  .kpi-grid.has-multi-chips {
     grid-template-columns: 1fr;
   }
   .kpi-grid > .kpi-cell + .kpi-cell {

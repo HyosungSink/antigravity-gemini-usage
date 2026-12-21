@@ -130,7 +130,7 @@
             </div>
           </div>`}function ba(a){return`
       <section class="card overview-bento">
-        <div class="kpi-grid">
+        <div class="${(a.models||[]).filter(i=>(i.input||0)+(i.cache_read||0)>0||(i.speed_count||0)>0).length>=4?"kpi-grid has-multi-chips":"kpi-grid"}">
           ${$a(a)}
           ${ya(a)}
           ${xs(a)}

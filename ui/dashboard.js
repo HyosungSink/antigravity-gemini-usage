@@ -2429,9 +2429,13 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function renderOverviewBento(data) {
+    const activeModelCount = (data.models || []).filter(
+      (m) => (m.input || 0) + (m.cache_read || 0) > 0 || (m.speed_count || 0) > 0
+    ).length;
+    const gridCls = activeModelCount >= 4 ? "kpi-grid has-multi-chips" : "kpi-grid";
     return `
       <section class="card overview-bento">
-        <div class="kpi-grid">
+        <div class="${gridCls}">
           ${renderCacheSpeedKpiCell(data)}
           ${renderTokenPieKpiCell(data)}
           ${renderCostKpiCell(data)}
