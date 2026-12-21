@@ -227,8 +227,8 @@ const I18N = {
       speedScopeTag: "不含纯工具/短尾",
       speedScopeTip: "常规稳态回复按解码阶段计算（无思考摘要时仅计正文 Token）；纯工具调用与短尾解码请求在「请求明细」中保留端到端速度，不计入均速、模型榜与速度图表",
       quotaTag: "额度",
-      quotaRefreshing: "额度刷新中…",
-      quotaLoadingHint: "后台正在通过 agy CLI 查询服务端额度…",
+      quotaRefreshing: "刷新中…",
+      quotaLoadingHint: "正在后台查询服务端额度…",
       quotaCached: "缓存",
       quotaJustNow: "刚刚",
       quotaRefreshTip: (timeStr, stale) =>
@@ -1992,28 +1992,27 @@ export function createUsageDashboard(mount, adapter) {
     if (showQuotaSetting && !isUnavailable && (hasGroups || hasSummary || state.quotaLoading || (q && q.status === "error"))) {
       const updatedStr = q?.fetched_at_iso ? formatUpdatedTime(q.fetched_at_iso) : "";
       const isStale = Boolean(q && q.stale && q.last_error);
-      let btnLabel = tr.kpi.quotaTag;
+      let btnLabel = "";
       if (state.quotaLoading) {
         btnLabel = tr.kpi.quotaRefreshing;
       } else if (isStale) {
-        btnLabel = `${tr.kpi.quotaTag} · ${tr.kpi.quotaCached}`;
+        btnLabel = tr.kpi.quotaCached;
       } else if (hasGroups || hasSummary) {
-        const ageTxt = formatQuotaAgeShort(q);
-        btnLabel = ageTxt ? `${tr.kpi.quotaTag} · ${ageTxt}` : tr.kpi.quotaTag;
+        btnLabel = formatQuotaAgeShort(q);
       }
       refreshBtnHtml = `
-        <button class="quota-refresh-btn${state.quotaLoading ? " spinning" : ""}${isStale ? " stale" : ""}" type="button" data-action="refresh-quota" title="${esc(tr.kpi.quotaRefreshTip(updatedStr, isStale))}">
-          <span>${esc(btnLabel)}</span>
+        <button class="quota-refresh-btn${state.quotaLoading ? " spinning" : ""}${isStale ? " stale" : ""}" type="button" data-action="refresh-quota" aria-label="${esc(tr.kpi.quotaRefreshTip(updatedStr, isStale))}" title="${esc(tr.kpi.quotaRefreshTip(updatedStr, isStale))}">
+          ${btnLabel ? `<span>${esc(btnLabel)}</span>` : ""}
           ${ICONS.refreshSm}
         </button>`;
     }
 
-    let quotaBoxHtml = "";
+    let quotaContentHtml = "";
     if (hasGroups) {
-      const rowsHtml = q.groups
+      const groupsHtml = q.groups
         .map((g) => {
           const buckets = g.buckets || [];
-          const bucketsHtml = buckets
+          const tanksHtml = buckets
             .map((b) => {
               const frac = Math.max(0, Math.min(1, Number(b.remaining_fraction ?? 0)));
               const pctVal = frac * 100;
@@ -2031,46 +2030,49 @@ export function createUsageDashboard(mount, adapter) {
                   ? (state.lang === "zh" ? "周额度" : "Weekly limit")
                   : (b.name || b.window || "");
               const tier = frac >= 0.5 ? "q-ok" : frac >= 0.2 ? "q-warn" : "q-low";
-              const resetShort = frac < 0.999 && b.reset_time ? formatQuotaResetShort(b.reset_time) : "";
+              const isFull = pctVal >= 99.5;
               const resetFull = frac < 0.999 && b.reset_time
                 ? formatQuotaResetFull(b.reset_time)
                 : (frac >= 0.999 ? tr.kpi.quotaUnused : (b.description || ""));
               const tip = tr.kpi.quotaBucketTip(g.name || g.short_name, winFull, pctPrecise, resetFull);
               return `
-                <span class="quota-bucket ${tier}" title="${esc(tip)}">
-                  <span class="quota-win">${esc(winLabel)}</span>
-                  <span class="quota-bar"><span class="quota-bar-fill" style="width:${pctVal.toFixed(1)}%"></span></span>
-                  <span class="quota-pct">${pctInt}%</span>
-                  ${resetShort ? `<span class="quota-reset">${esc(resetShort)}</span>` : ""}
-                </span>`;
+                <div class="quota-tank-item ${tier}${isFull ? " is-full" : ""}" title="${esc(tip)}">
+                  <div class="quota-tank">
+                    <div class="quota-tank-inner">
+                      <span class="quota-tank-fill" style="height:${pctVal.toFixed(1)}%"></span>
+                    </div>
+                    <span class="quota-tank-pct">${pctInt}%</span>
+                  </div>
+                  <span class="quota-tank-win">${esc(winLabel)}</span>
+                </div>`;
             })
             .join("");
           return `
-            <div class="quota-row" title="${esc(g.description || g.name)}">
-              <span class="quota-group">${esc(g.short_name || g.name)}</span>
-              <div class="quota-buckets${buckets.length <= 1 ? " single" : ""}">${bucketsHtml}</div>
+            <div class="quota-group-col" title="${esc(g.description || g.name)}">
+              <span class="quota-group-title">${esc(g.short_name || g.name)}</span>
+              <div class="quota-tanks-row">${tanksHtml}</div>
             </div>`;
         })
         .join("");
-      quotaBoxHtml = `<div class="kpi-quota-box${state.quotaLoading ? " is-loading" : ""}">${rowsHtml}</div>`;
+      quotaContentHtml = `<div class="quota-groups-wrap">${groupsHtml}</div>`;
     } else if (hasSummary) {
-      quotaBoxHtml = `<div class="kpi-quota-box${state.quotaLoading ? " is-loading" : ""}"><div class="quota-summary-text" title="${esc(q.summary_text)}">${esc(q.summary_text)}</div></div>`;
+      quotaContentHtml = `<div class="quota-summary-text" title="${esc(q.summary_text)}">${esc(q.summary_text)}</div>`;
     } else if (showQuotaArea && state.quotaLoading) {
-      quotaBoxHtml = `<div class="kpi-quota-box is-loading"><div class="quota-loading-hint">${esc(tr.kpi.quotaLoadingHint)}</div></div>`;
+      quotaContentHtml = `<div class="quota-loading-hint">${esc(tr.kpi.quotaLoadingHint)}</div>`;
     }
 
     if (showQuotaArea) {
       return `
           <div class="kpi-cell kpi-cell-cost" id="kpi-cost-cell">
-            <div class="kpi-label">
-              <span>${esc(tr.kpi.cost)}</span>
+            <div class="kpi-cost-left">
+              <div class="kpi-label">${esc(tr.kpi.cost)}</div>
+              <div class="kpi-value money">${esc(costText)}</div>
+              <div class="kpi-sub">${esc(costSub)}</div>
+            </div>
+            <div class="kpi-quota-side${state.quotaLoading ? " is-loading" : ""}">
+              ${quotaContentHtml}
               ${refreshBtnHtml}
             </div>
-            <div class="kpi-cost-row">
-              <div class="kpi-value money">${esc(costText)}</div>
-              <span class="kpi-inline-sub" title="${esc(costSub)}">${esc(costSub)}</span>
-            </div>
-            ${quotaBoxHtml}
           </div>`;
     }
     return `
