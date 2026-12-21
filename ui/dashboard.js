@@ -220,8 +220,8 @@ const I18N = {
       timedCount: (n) => `${n} 次计时`,
       avgTtft: (s) => `首字平均 ${s}`,
       tokPerSec: "token/秒",
-      speedScopeTag: "不含纯工具调用",
-      speedScopeTip: "纯工具调用在「请求明细」中保留端到端输出速度，但不计入均速、模型榜与速度图表统计",
+      speedScopeTag: "不含纯工具/短尾",
+      speedScopeTip: "常规稳态回复按解码阶段计算（无思考摘要时仅计正文 Token）；纯工具调用与短尾解码请求在「请求明细」中保留端到端速度，不计入均速、模型榜与速度图表",
     },
     metrics: {
       tokens: "Token",
@@ -279,6 +279,8 @@ const I18N = {
       uncachedIn: "未缓存输入",
       cacheRead: "缓存读取",
       cacheWrite: "缓存写入",
+      outputSplit: "输出拆分",
+      outputSplitVal: (think, ans) => `思考 ${think} · 正文 ${ans}`,
       decodeTime: "解码耗时",
     },
     loadMore: (rem) => `显示更多（还有 ${rem} 条）`,
@@ -300,10 +302,24 @@ const I18N = {
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
       `${req} 个请求${cost ? ` · ${cost}` : ""}${speed ? ` · ${speed}` : ""}${ttft ? ` · 首字 ${ttft}` : ""} · 命中率 ${hit} · ${share}`,
     e2eSpeedTip: "纯工具调用按端到端吞吐（输出 / 总耗时）计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
+    shortSpeedTip: "短尾解码请求（解码 < 1s、首字占比 > 90% 或短思考摘要 < 1.5s）按端到端吞吐计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
+    noTtftSpeedTip: "未记录首字时间的请求按端到端吞吐计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
+    answerSpeedTip: (ans, think) => `无思考摘要，按正文 ${ans} token / 解码耗时计算（已扣除 ${think} 静默思考 token）`,
     e2eDecodeDetail: "端到端（纯工具调用，不计入均速统计）",
-    speedChartNote: (excluded) =>
-      `说明：纯工具调用仅在「请求明细」中保留端到端速度，不计入均速、模型榜与速度曲线统计${excluded > 0 ? `（当前范围已排除 ${excluded} 次纯工具调用）` : ""}`,
-    footerNote: (files) => `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算（未查询服务端额度）· 纯工具调用仅在明细保留端到端速度，不计入速度统计`,
+    shortDecodeDetail: (d) => `${d} · 端到端（短尾解码，不计入均速统计）`,
+    noTtftDecodeDetail: "端到端（无首字时间，不计入均速统计）",
+    answerDecodeDetail: (d, ans) => `${d}（仅正文 ${ans} token 测速）`,
+    speedChartNote: (excluded, toolExcl = 0, shortExcl = 0) => {
+      let suffix = "";
+      if (excluded > 0) {
+        const parts = [];
+        if (toolExcl > 0) parts.push(`纯工具 ${toolExcl}`);
+        if (shortExcl > 0) parts.push(`短尾 ${shortExcl}`);
+        suffix = parts.length ? `（当前已排除 ${excluded} 次：${parts.join(" · ")}）` : `（当前已排除 ${excluded} 次）`;
+      }
+      return `说明：无思考摘要时仅按正文 Token 测速；纯工具与短尾解码请求仅在「请求明细」保留端到端速度，不计入均速、模型榜与速度曲线${suffix}`;
+    },
+    footerNote: (files) => `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算（未查询服务端额度）· 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`,
     dedupNote: (n) => `已去重 ${n} 条 Side question 请求`,
     totalLabel: "合计",
     secUnit: "秒",
@@ -351,7 +367,7 @@ const I18N = {
       aboutReadTitle: "本地只读解析",
       aboutReadDesc: "仅读取本机 Antigravity 会话日志与只读 SQLite，不修改任何原始数据，不请求远程额度接口。",
       aboutSpeedTitle: "输出速度口径",
-      aboutSpeedDesc: "常规回复按解码阶段计算 tok/s；纯工具调用在明细保留端到端速度，不计入均速与速度图表。",
+      aboutSpeedDesc: "稳态回复按解码阶段计算 tok/s，无思考摘要时仅计正文 Token 避免静默思考虚高；纯工具调用与短尾解码（解码 < 1s、首字占比 > 90% 或短思考摘要 < 1.5s）在明细保留端到端速度，不计入均速与速度图表。",
       aboutCostTitle: "费用估算口径",
       aboutCostDesc: "按公开价目与 >200K 长上下文阶梯价本地估算，包含缓存读写与系统压缩调用。",
       aboutConfigTitle: "配置文件位置",
@@ -392,8 +408,8 @@ const I18N = {
       timedCount: (n) => `${n} timed`,
       avgTtft: (s) => `avg TTFT ${s}`,
       tokPerSec: "tok/s",
-      speedScopeTag: "Excl. tool-only",
-      speedScopeTip: "Tool-only calls keep end-to-end speed in Requests, but are excluded from average speed and speed chart stats",
+      speedScopeTag: "Excl. tool/short",
+      speedScopeTip: "Steady-state replies measure decode-phase tok/s (answer tokens only when thinking is silent); tool-only and short-tail calls keep E2E speed in Requests only and are excluded from speed aggregates",
     },
     metrics: {
       tokens: "Tokens",
@@ -451,6 +467,8 @@ const I18N = {
       uncachedIn: "Uncached Input",
       cacheRead: "Cache Read",
       cacheWrite: "Cache Write",
+      outputSplit: "Output Split",
+      outputSplitVal: (think, ans) => `Thinking ${think} · Answer ${ans}`,
       decodeTime: "Decode Time",
     },
     loadMore: (rem) => `Load more (${rem} remaining)`,
@@ -472,10 +490,24 @@ const I18N = {
     breakdownMeta: (req, cost, speed, ttft, hit, share) =>
       `${req} reqs${cost ? ` · ${cost}` : ""}${speed ? ` · ${speed}` : ""}${ttft ? ` · TTFT ${ttft}` : ""} · Hit ${hit} · ${share}`,
     e2eSpeedTip: "Tool-only call end-to-end throughput (output / duration); shown here for reference only, excluded from averages and charts",
+    shortSpeedTip: "Short-tail decode (<1s decode, >90% TTFT, or <1.5s after thinking summary) shown as E2E throughput for reference only, excluded from averages and charts",
+    noTtftSpeedTip: "No first-token timestamp recorded; shown as E2E throughput for reference only, excluded from averages and charts",
+    answerSpeedTip: (ans, think) => `No streamed thinking summary; measured from ${ans} answer tokens / decode time (excluding ${think} silent thinking tokens)`,
     e2eDecodeDetail: "End-to-end (tool-only call, excluded from speed stats)",
-    speedChartNote: (excluded) =>
-      `Note: Tool-only calls keep end-to-end speed in Requests only and are excluded from averages and speed charts${excluded > 0 ? ` (${excluded} excluded in range)` : ""}`,
-    footerNote: (files) => `Read-only from ${files} local transcripts · Cost is estimated (server quota not queried) · Tool-only calls keep E2E speed in Requests only, excluded from speed stats`,
+    shortDecodeDetail: (d) => `${d} · End-to-end (short-tail decode, excluded from speed stats)`,
+    noTtftDecodeDetail: "End-to-end (no TTFT recorded, excluded from speed stats)",
+    answerDecodeDetail: (d, ans) => `${d} (${ans} answer tokens only)`,
+    speedChartNote: (excluded, toolExcl = 0, shortExcl = 0) => {
+      let suffix = "";
+      if (excluded > 0) {
+        const parts = [];
+        if (toolExcl > 0) parts.push(`tool-only ${toolExcl}`);
+        if (shortExcl > 0) parts.push(`short-tail ${shortExcl}`);
+        suffix = parts.length ? ` (${excluded} excluded: ${parts.join(" · ")})` : ` (${excluded} excluded in range)`;
+      }
+      return `Note: Silent-thinking turns use answer tokens only; tool-only and short-tail decode calls keep E2E speed in Requests only and are excluded from speed stats${suffix}`;
+    },
+    footerNote: (files) => `Read-only from ${files} local transcripts · Cost is estimated (server quota not queried) · Tool-only & short-tail calls keep E2E speed in Requests only`,
     dedupNote: (n) => `${n} duplicate Side question calls removed`,
     totalLabel: "Total",
     secUnit: "s",
@@ -523,7 +555,7 @@ const I18N = {
       aboutReadTitle: "Local read-only access",
       aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without modifying session files or calling remote quota APIs.",
       aboutSpeedTitle: "Speed methodology",
-      aboutSpeedDesc: "Standard replies use decode-phase tok/s; tool-only calls keep E2E speed in Requests only and are excluded from speed aggregates.",
+      aboutSpeedDesc: "Steady-state replies measure decode-phase tok/s using answer tokens only when thinking is silent; tool-only and short-tail calls (<1s decode, >90% TTFT, or <1.5s after a thinking summary) keep E2E speed in Requests only and are excluded from speed aggregates.",
       aboutCostTitle: "Cost estimation",
       aboutCostDesc: "Estimated locally with list prices and >200K tiered pricing, including cache tokens and system compaction calls.",
       aboutConfigTitle: "Settings file",
@@ -875,7 +907,7 @@ export function createUsageDashboard(mount, adapter) {
       .map((m) => `${m.model}:${m.requests}:${m.tokens}:${m.cost ?? ""}:${m.avg_speed ?? 0}:${m.avg_ttft_ms ?? 0}`)
       .join(",");
     const reqs = (data.requests || [])
-      .map((r) => `${r.conversation}|${r.step ?? ""}|${r.time}|${r.model}|${r.output ?? 0}|${r.duration_ms ?? 0}|${r.ttft_ms ?? 0}|${r.speed ?? 0}|${r.cost ?? ""}`)
+      .map((r) => `${r.conversation}|${r.step ?? ""}|${r.time}|${r.model}|${r.output ?? 0}|${r.thinking_tokens ?? 0}|${r.answer_tokens ?? 0}|${r.duration_ms ?? 0}|${r.ttft_ms ?? 0}|${r.speed ?? 0}|${r.speed_kind || ""}|${r.cost ?? ""}`)
       .join(";");
     const ser = data.series || {};
     const sCount = ser.count || 0;
@@ -904,6 +936,8 @@ export function createUsageDashboard(mount, adapter) {
       tot.avg_speed ?? 0,
       tot.speed_count ?? 0,
       tot.speed_e2e_excluded ?? 0,
+      tot.speed_tool_excluded ?? 0,
+      tot.speed_short_excluded ?? 0,
       tot.avg_ttft_ms ?? 0,
       tot.conversations ?? 0,
       tot.active_days ?? 0,
@@ -1811,11 +1845,20 @@ export function createUsageDashboard(mount, adapter) {
           .join("")
       : `<div class="chart-empty" style="height:120px">${esc(tr.noChartData)}</div>`;
 
-    const speedExcludedCount = state.selectedSeries
-      ? ((data.models || []).find((m) => m.model === state.selectedSeries)?.speed_e2e_excluded || 0)
+    const activeModelInfo = state.selectedSeries
+      ? (data.models || []).find((m) => m.model === state.selectedSeries)
+      : null;
+    const speedExcludedCount = activeModelInfo
+      ? (activeModelInfo.speed_e2e_excluded || 0)
       : (data.totals?.speed_e2e_excluded || 0);
+    const speedToolExcluded = activeModelInfo
+      ? (activeModelInfo.speed_tool_excluded || 0)
+      : (data.totals?.speed_tool_excluded || 0);
+    const speedShortExcluded = activeModelInfo
+      ? (activeModelInfo.speed_short_excluded || 0)
+      : (data.totals?.speed_short_excluded || 0);
     const speedNoteHtml = metric === "speed"
-      ? `<div class="chart-scope-note">${esc(tr.speedChartNote(speedExcludedCount))}</div>`
+      ? `<div class="chart-scope-note">${esc(tr.speedChartNote(speedExcludedCount, speedToolExcluded, speedShortExcluded))}</div>`
       : "";
 
     return `
@@ -2753,14 +2796,21 @@ export function createUsageDashboard(mount, adapter) {
             const agentIcon = r.kind === "cli" ? ICONS.cliMark : ICONS.agyMark;
             const costCell = r.cost != null ? `<td class="num cost-cell">${esc(money(r.cost))}</td>` : `<td class="num muted-cell">—</td>`;
 
+            const speedKind = r.speed_kind || (r.speed_e2e ? "tool_e2e" : "");
+            const thinkTok = r.thinking_tokens || 0;
+            const ansTok = r.answer_tokens || 0;
             let detailHtml = "";
             if (isExpanded) {
               const decodeMs = durMs > 0 && r.ttft_ms > 0 ? Math.max(0, durMs - r.ttft_ms) : 0;
-              const decodeDisplay = r.speed_e2e
-                ? tr.e2eDecodeDetail
-                : decodeMs
-                  ? fmtSec(decodeMs, state.lang)
-                  : "—";
+              const decodeStr = decodeMs ? fmtSec(decodeMs, state.lang) : "—";
+              let decodeDisplay = decodeStr;
+              if (speedKind === "tool_e2e") decodeDisplay = tr.e2eDecodeDetail;
+              else if (speedKind === "short_e2e") decodeDisplay = tr.shortDecodeDetail(decodeStr);
+              else if (speedKind === "no_ttft_e2e") decodeDisplay = tr.noTtftDecodeDetail;
+              else if (speedKind === "decode_answer" && ansTok > 0) decodeDisplay = tr.answerDecodeDetail(decodeStr, ansTok);
+              const outputSplitDisplay = thinkTok > 0 || ansTok > 0
+                ? tr.detail.outputSplitVal(thinkTok, ansTok)
+                : "—";
               detailHtml = `
                 <tr class="detail-row">
                   <td colspan="10">
@@ -2774,15 +2824,26 @@ export function createUsageDashboard(mount, adapter) {
                       <div><div class="detail-item-label">${esc(tr.detail.uncachedIn)}</div><div class="detail-item-val">${esc(String(r.input || 0))}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.cacheRead)}</div><div class="detail-item-val">${esc(String(r.cache_read || 0))}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.cacheWrite)}</div><div class="detail-item-val">${esc(String(r.cache_write || 0))}</div></div>
+                      <div><div class="detail-item-label">${esc(tr.detail.outputSplit)}</div><div class="detail-item-val">${esc(outputSplitDisplay)}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.decodeTime)}</div><div class="detail-item-val">${esc(decodeDisplay)}</div></div>
                     </div>
                   </td>
                 </tr>`;
             }
 
-            const speedCell = r.speed_e2e && r.speed > 0
-              ? `<td class="num muted-cell" title="${esc(tr.e2eSpeedTip)}">${esc(fmtSpeed(r.speed, state.lang))}</td>`
-              : `<td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
+            let speedCell;
+            if (r.speed_e2e && r.speed > 0) {
+              const e2eTip = speedKind === "short_e2e"
+                ? tr.shortSpeedTip
+                : speedKind === "no_ttft_e2e"
+                  ? tr.noTtftSpeedTip
+                  : tr.e2eSpeedTip;
+              speedCell = `<td class="num muted-cell" title="${esc(e2eTip)}">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
+            } else if (speedKind === "decode_answer" && r.speed > 0 && ansTok > 0) {
+              speedCell = `<td class="num" title="${esc(tr.answerSpeedTip(ansTok, thinkTok))}">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
+            } else {
+              speedCell = `<td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
+            }
 
             return `
               <tr class="req-row${isExpanded ? " expanded" : ""}" data-row="${esc(rowKey)}">

@@ -764,7 +764,7 @@ class UsageTests(unittest.TestCase):
             old_v2.write_text("{}", encoding="utf-8")
             old_v5.write_text("{}", encoding="utf-8")
             store = module.UsageStore(async_save=False)
-            store._write_cache_bytes(cur_cache, '{"version":8,"files":{}}')
+            store._write_cache_bytes(cur_cache, json.dumps({"version": module.CACHE_VERSION, "files": {}}))
             self.assertTrue(cur_cache.exists())
             self.assertFalse(old_v2.exists())
             self.assertFalse(old_v5.exists())
@@ -955,6 +955,228 @@ class UsageTests(unittest.TestCase):
                     os.environ.pop("ANTIGRAVITY_USAGE_SETTINGS_PATH", None)
                 else:
                     os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = old_env
+
+    def test_thinking_token_split_and_short_tail_speed_guards(self) -> None:
+        import sqlite3
+
+        def varint(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                out.append(b | 0x80 if n else b)
+                if not n:
+                    return bytes(out)
+
+        fb = lambda num, payload: varint((num << 3) | 2) + varint(len(payload)) + payload
+        fv = lambda num, val: varint((num << 3) | 0) + varint(val)
+        ts_pb = lambda sec, nanos=0: fv(1, sec) + (fv(2, nanos) if nanos else b"")
+
+        def step_blob(t0, t1, t2, inp, out, cr, resp, gen_idx, think_tok=0, ans_tok=0):
+            usage = fv(2, inp) + fv(3, out) + fv(5, cr)
+            if think_tok or ans_tok:
+                usage += fv(9, think_tok) + fv(10, ans_tok)
+            usage += fb(11, resp.encode("utf-8"))
+            parts = fb(1, ts_pb(*t0))
+            if t1 is not None:
+                parts += fb(6, ts_pb(*t1))
+            parts += fb(7, ts_pb(*t2)) + fb(9, usage) + fb(20, fv(3, gen_idx))
+            return parts
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conv_id = "speed-split-conv"
+            jf = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            jf.parent.mkdir(parents=True)
+            t0 = 1700020000
+            entries = [
+                # 1. Silent thinking (no thinking summary) + 4s decode -> answer-only speed (800 / 4s = 200 tok/s)
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 1000,
+                    "content": "steady reply after silent thinking",
+                },
+                # 2. Streamed thinking summary + 4s decode -> full output speed (1000 / 4s = 250 tok/s)
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0 + 60, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 1000,
+                    "thinking": "detailed streamed thinking summary",
+                    "content": "steady reply with thinking summary",
+                },
+                # 3. Short-tail text reply (dec=200ms < 1000ms) -> short_e2e, real TTFT=10000ms preserved!
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0 + 120, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 145,
+                    "content": "short status update",
+                },
+                # 4. Short thinking summary tail (dec=1200ms < 1500ms) -> short_e2e, real TTFT=4000ms preserved!
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0 + 180, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 600,
+                    "thinking": "brief summary block",
+                    "tool_calls": [{"name": "read_file"}],
+                },
+                # 5. High TTFT ratio (ttft=19s, dur=20.5s -> 92.7% > 90%) -> short_e2e, real TTFT=19000ms preserved!
+                {
+                    "step_index": 5,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0 + 240, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 500,
+                    "content": "reply after very long prefill",
+                },
+                # 6. Pure tool call -> tool_e2e, ttft_ms=0
+                {
+                    "step_index": 6,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0 + 300, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 200,
+                    "tool_calls": [{"name": "run_command"}],
+                },
+                # 7. Missing TTFT timestamp in DB -> no_ttft_e2e, ttft_ms=0
+                {
+                    "step_index": 7,
+                    "source": "MODEL",
+                    "created_at": datetime.fromtimestamp(t0 + 360, timezone.utc).isoformat(),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 250,
+                    "content": "unstreamed reply",
+                },
+            ]
+            jf.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+
+            db = root / "conversations" / f"{conv_id}.db"
+            db.parent.mkdir(parents=True)
+            con = sqlite3.connect(db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+            con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
+            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (fb(1, fb(19, b"gemini-4-neon")),))
+            con.execute("INSERT INTO steps VALUES (1, 15, ?)", (step_blob((t0, 0), (t0 + 4, 0), (t0 + 8, 0), 1000, 1000, 5000, "sp-1", 0, 200, 800),))
+            con.execute("INSERT INTO steps VALUES (2, 15, ?)", (step_blob((t0 + 60, 0), (t0 + 62, 0), (t0 + 66, 0), 1000, 1000, 5000, "sp-2", 0, 600, 400),))
+            con.execute("INSERT INTO steps VALUES (3, 15, ?)", (step_blob((t0 + 120, 0), (t0 + 130, 0), (t0 + 130, 200_000_000), 1000, 145, 5000, "sp-3", 0, 120, 25),))
+            con.execute("INSERT INTO steps VALUES (4, 15, ?)", (step_blob((t0 + 180, 0), (t0 + 184, 0), (t0 + 185, 200_000_000), 1000, 600, 5000, "sp-4", 0, 400, 200),))
+            con.execute("INSERT INTO steps VALUES (5, 15, ?)", (step_blob((t0 + 240, 0), (t0 + 259, 0), (t0 + 260, 500_000_000), 1000, 500, 5000, "sp-5", 0, 100, 400),))
+            con.execute("INSERT INTO steps VALUES (6, 15, ?)", (step_blob((t0 + 300, 0), (t0 + 309, 900_000_000), (t0 + 310, 0), 1000, 200, 5000, "sp-6", 0, 150, 50),))
+            con.execute("INSERT INTO steps VALUES (7, 15, ?)", (step_blob((t0 + 360, 0), None, (t0 + 365, 0), 1000, 250, 5000, "sp-7", 0, 50, 200),))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            for suf in ("-wal", "-shm"):
+                p = Path(f"{db}{suf}")
+                if p.exists():
+                    p.unlink()
+
+            before_files = sorted(p.name for p in db.parent.iterdir())
+            recs, cacheable = module._parse_file_checked(jf, conv_id, "Antigravity", "app")
+            after_files = sorted(p.name for p in db.parent.iterdir())
+            self.assertTrue(cacheable)
+            self.assertEqual(before_files, after_files)
+
+            recs.sort(key=lambda r: r["step"])
+            self.assertEqual(len(recs), 7)
+
+            # 1. Silent thinking -> answer_tokens only (800 / 4s = 200), billing still uses full 1000 output
+            self.assertEqual(recs[0]["thinking_tokens"], 200)
+            self.assertEqual(recs[0]["answer_tokens"], 800)
+            self.assertEqual(recs[0]["speed_kind"], "decode_answer")
+            self.assertFalse(recs[0]["speed_e2e"])
+            self.assertAlmostEqual(recs[0]["speed"], 200.0, places=1)
+            self.assertEqual(recs[0]["output"], 1000)
+
+            # 2. Streamed thinking summary -> full output (1000 / 4s = 250)
+            self.assertEqual(recs[1]["speed_kind"], "decode")
+            self.assertFalse(recs[1]["speed_e2e"])
+            self.assertAlmostEqual(recs[1]["speed"], 250.0, places=1)
+
+            # 3. Short-tail text reply -> short_e2e, real TTFT preserved, honest e2e speed (~14.2)
+            self.assertEqual(recs[2]["speed_kind"], "short_e2e")
+            self.assertTrue(recs[2]["speed_e2e"])
+            self.assertEqual(recs[2]["ttft_ms"], 10000)
+            self.assertAlmostEqual(recs[2]["speed"], 145 / 10.2, places=1)
+
+            # 4. Short thinking summary tail (<1.5s) -> short_e2e, real TTFT preserved
+            self.assertEqual(recs[3]["speed_kind"], "short_e2e")
+            self.assertTrue(recs[3]["speed_e2e"])
+            self.assertEqual(recs[3]["ttft_ms"], 4000)
+
+            # 5. High TTFT ratio (>90%) -> short_e2e, real TTFT preserved
+            self.assertEqual(recs[4]["speed_kind"], "short_e2e")
+            self.assertTrue(recs[4]["speed_e2e"])
+            self.assertEqual(recs[4]["ttft_ms"], 19000)
+
+            # 6. Pure tool call -> tool_e2e, ttft_ms cleared to 0
+            self.assertEqual(recs[5]["speed_kind"], "tool_e2e")
+            self.assertTrue(recs[5]["speed_e2e"])
+            self.assertEqual(recs[5]["ttft_ms"], 0)
+            self.assertAlmostEqual(recs[5]["speed"], 20.0, places=1)
+
+            # 7. Missing TTFT -> no_ttft_e2e, ttft_ms=0
+            self.assertEqual(recs[6]["speed_kind"], "no_ttft_e2e")
+            self.assertTrue(recs[6]["speed_e2e"])
+            self.assertEqual(recs[6]["ttft_ms"], 0)
+            self.assertAlmostEqual(recs[6]["speed"], 50.0, places=1)
+
+            # Aggregate: weighted avg_speed = (800 + 1000) / (4s + 4s) = 225.0 (NOT 250.0!)
+            agg = module.aggregate(recs, "all", "all")
+            self.assertAlmostEqual(agg["totals"]["avg_speed"], 225.0, places=1)
+            self.assertEqual(agg["totals"]["speed_count"], 2)
+            self.assertEqual(agg["totals"]["speed_e2e_excluded"], 5)
+            self.assertEqual(agg["totals"]["speed_tool_excluded"], 1)
+            self.assertEqual(agg["totals"]["speed_short_excluded"], 4)
+            # Real TTFTs from steps 1..5 preserved in avg_ttft_ms: (4+2+10+4+19)/5 = 7.8s
+            self.assertEqual(agg["totals"]["avg_ttft_ms"], 7800)
+            self.assertEqual(agg["series"]["sp"], [200, 250, 0, 0, 0, 0, 0])
+
+            # Compact disk cache v9 roundtrip preserves split & speed_output exactly
+            packed = module._serialize_records_compact([1, 2, 3, 4, 5, 6], "Antigravity", "app", conv_id, recs)
+            _, unpacked = module._deserialize_entry_compact(packed)
+            agg_cached = module.aggregate(unpacked, "all", "all")
+            self.assertAlmostEqual(agg_cached["totals"]["avg_speed"], 225.0, places=1)
+            self.assertEqual(agg_cached["totals"]["speed_tool_excluded"], 1)
+            self.assertEqual(agg_cached["totals"]["speed_short_excluded"], 4)
+            self.assertEqual(unpacked[0]["thinking_tokens"], 200)
+            self.assertEqual(unpacked[0]["answer_tokens"], 800)
+            self.assertEqual(unpacked[0]["speed_kind"], "decode_answer")
+
+            # Serialized report strips internal speed_output, keeps thinking_tokens/answer_tokens/speed_kind
+            rep = module.serialize_report(agg, 1, 0, 0)
+            self.assertNotIn("speed_output", rep["requests"][0])
+            self.assertIn("speed_kind", rep["requests"][0])
+            self.assertIn("thinking_tokens", rep["requests"][0])
+            self.assertIn("answer_tokens", rep["requests"][0])
+
+            # Markdown includes speed exclusion footnote
+            md = module.markdown(agg, 1, 0, 0)
+            self.assertIn("纯工具 1", md)
+            self.assertIn("短尾解码 4", md)
 
 
 if __name__ == "__main__":

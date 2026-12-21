@@ -109,9 +109,13 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 }
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
-CACHE_VERSION = 8
+CACHE_VERSION = 9
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
+SHORT_DECODE_MS = 1000
+THINKING_SHORT_DECODE_MS = 1500
+TOOL_SHORT_DECODE_MS = 400
+MAX_TTFT_RATIO = 0.90
 
 DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "model_display": "element",
@@ -466,6 +470,10 @@ def protobuf_step(data: bytes) -> dict[str, Any] | None:
                 result["cache_write"] = val
             elif field == 5:
                 result["cache_read"] = val
+            elif field == 9:
+                result["thinking_tokens"] = val
+            elif field == 10:
+                result["answer_tokens"] = val
         elif wire == 1:
             uo += 8
         elif wire == 2:
@@ -754,39 +762,84 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
         if from_database and from_database.get("time"):
             at = from_database["time"]
 
-        # Tool-only turns (no visible content, with tool_calls) buffer function-call JSON arguments
-        # server-side until completion (including turns with only a tiny thinking summary flushed at
-        # the end). Measure those turns by end-to-end throughput (output / duration_ms), omit
-        # distorted TTFT, and flag speed_e2e so they stay in Requests without skewing speed stats.
+        raw_think = number(from_database.get("thinking_tokens", 0)) if from_database else 0
+        raw_ans = number(from_database.get("answer_tokens", 0)) if from_database else 0
+        has_token_split = bool(
+            from_database
+            and out > 0
+            and (raw_think > 0 or raw_ans > 0)
+            and (raw_think + raw_ans == out)
+        )
+        thinking_tokens = raw_think if has_token_split else 0
+        answer_tokens = raw_ans if has_token_split else 0
+
+        # Classify decode vs end-to-end speed cleanly:
+        # 1. Tool-only turns (no visible content, with tool_calls) buffer function-call JSON
+        #    arguments server-side until completion (including turns with only a tiny thinking
+        #    summary flushed at the end). Clear distorted TTFT, measure end-to-end throughput,
+        #    and exclude from steady-state speed aggregates.
+        # 2. Regular replies with silent thinking (no streamed thinking summary) finish all
+        #    thinking_tokens before first_token_at (TTFT), so only answer_tokens stream during
+        #    decode_ms — use answer_tokens as the decode-speed numerator (billing/output totals
+        #    still count full output).
+        # 3. Short-tail decode windows (<1s decode, >90% TTFT ratio, or <1.5s post-summary
+        #    decode when thinking summary buffers the first ~170-200 tokens) are dominated by
+        #    first-chunk / summary buffering. Keep their real TTFT intact, show honest
+        #    end-to-end throughput in Requests, and exclude them from steady-state speed stats.
+        has_thinking_summary = bool(item.get("thinking"))
         has_tool_no_content = (
             not is_checkpoint
             and bool(item.get("tool_calls"))
             and not item.get("content")
         )
-        is_pure_tool = has_tool_no_content and not item.get("thinking")
+        is_pure_tool = has_tool_no_content and not has_thinking_summary
         is_e2e_tool = is_pure_tool
         ttft_ms = 0
         duration_ms = 0
         speed = 0.0
+        speed_output = 0
+        speed_kind = ""
         if from_database:
             first = from_database.get("first")
             ended = from_database.get("end")
             if ended and ended >= at:
                 duration_ms = round((ended - at).total_seconds() * 1000)
             raw_ttft_ms = round((first - at).total_seconds() * 1000) if (first and first >= at) else 0
+            raw_decode_ms = (duration_ms - raw_ttft_ms) if (duration_ms > 0 and raw_ttft_ms > 0) else 0
+            ttft_ratio = (raw_ttft_ms / duration_ms) if (duration_ms > 0 and raw_ttft_ms > 0) else 0.0
             if not is_e2e_tool and has_tool_no_content and duration_ms > 0 and raw_ttft_ms > 0:
-                raw_decode_ms = duration_ms - raw_ttft_ms
-                if raw_decode_ms < 400 or (raw_ttft_ms / duration_ms) > 0.90:
+                if raw_decode_ms < TOOL_SHORT_DECODE_MS or ttft_ratio > MAX_TTFT_RATIO:
                     is_e2e_tool = True
             if is_e2e_tool:
                 if duration_ms >= 100 and out > 0:
                     speed = out / (duration_ms / 1000)
-            else:
+                    speed_kind = "tool_e2e"
+            elif duration_ms > 0:
                 ttft_ms = raw_ttft_ms
-                if duration_ms > 0:
-                    decode_ms = duration_ms - ttft_ms
-                    if decode_ms >= 100 and out > 0:
-                        speed = out / (decode_ms / 1000)
+                if raw_ttft_ms == 0:
+                    if duration_ms >= 100 and out > 0:
+                        speed = out / (duration_ms / 1000)
+                        speed_kind = "no_ttft_e2e"
+                else:
+                    silent_thinking_split = bool(
+                        has_token_split and not has_thinking_summary and thinking_tokens > 0
+                    )
+                    decode_num = answer_tokens if silent_thinking_split else out
+                    is_short_tail = (
+                        raw_decode_ms < SHORT_DECODE_MS
+                        or ttft_ratio > MAX_TTFT_RATIO
+                        or (has_thinking_summary and raw_decode_ms < THINKING_SHORT_DECODE_MS)
+                        or (silent_thinking_split and answer_tokens <= 0)
+                    )
+                    if is_short_tail:
+                        if duration_ms >= 100 and out > 0:
+                            speed = out / (duration_ms / 1000)
+                            speed_kind = "short_e2e"
+                    elif decode_num > 0:
+                        speed = decode_num / (raw_decode_ms / 1000)
+                        speed_output = decode_num
+                        speed_kind = "decode_answer" if silent_thinking_split else "decode"
+        is_speed_e2e = bool(speed > 0 and speed_kind in ("tool_e2e", "short_e2e", "no_ttft_e2e"))
         response = from_database.get("response") if from_database else ""
         record = {
             "time": at,
@@ -801,13 +854,17 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "effort": effort,
             "input": inp,
             "output": out,
+            "thinking_tokens": thinking_tokens,
+            "answer_tokens": answer_tokens,
             "cache_read": cache_read,
             "cache_write": cache_write,
             "cost": record_cost(model, inp, out, cache_read, cache_write),
             "ttft_ms": ttft_ms,
             "duration_ms": duration_ms,
             "speed": speed,
-            "speed_e2e": bool(is_e2e_tool and speed > 0),
+            "speed_output": speed_output,
+            "speed_kind": speed_kind,
+            "speed_e2e": is_speed_e2e,
             "response": response,
         }
         if response:
@@ -1046,6 +1103,10 @@ def _serialize_records_compact(
             round(r["speed"], 2) if r["speed"] else 0,
             r.get("response", ""),
             1 if r.get("speed_e2e") else 0,
+            r.get("thinking_tokens", 0),
+            r.get("answer_tokens", 0),
+            r.get("speed_output", 0),
+            r.get("speed_kind", ""),
         ]
         for r in records
     ]
@@ -1087,12 +1148,16 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
                 "effort": extract_effort(raw_model),
                 "input": inp,
                 "output": out,
+                "thinking_tokens": int(row[13]) if len(row) > 13 else 0,
+                "answer_tokens": int(row[14]) if len(row) > 14 else 0,
                 "cache_read": cache_read,
                 "cache_write": cache_write,
                 "cost": record_cost(model, inp, out, cache_read, cache_write),
                 "ttft_ms": int(row[8]),
                 "duration_ms": int(row[9]),
                 "speed": float(row[10]),
+                "speed_output": int(row[15]) if len(row) > 15 else 0,
+                "speed_kind": str(row[16]) if len(row) > 16 else "",
                 "speed_e2e": bool(row[12]) if len(row) > 12 else False,
                 "response": row[11],
             }
@@ -1551,6 +1616,8 @@ def empty_totals() -> dict[str, Any]:
         "_decode_ms": 0,
         "_speed_count": 0,
         "_speed_e2e_excluded": 0,
+        "_speed_tool_excluded": 0,
+        "_speed_short_excluded": 0,
         "_ttft_sum": 0.0,
         "_ttft_count": 0,
         "_duration_sum": 0.0,
@@ -1581,10 +1648,15 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
     if speed and speed > 0:
         if record.get("speed_e2e"):
             totals["_speed_e2e_excluded"] += 1
+            if record.get("speed_kind") in ("short_e2e", "no_ttft_e2e"):
+                totals["_speed_short_excluded"] += 1
+            else:
+                totals["_speed_tool_excluded"] += 1
         else:
             decode_ms = dur - ttft
-            if decode_ms >= 100 and out > 0:
-                totals["_decode_out"] += out
+            speed_out = record.get("speed_output") or out
+            if decode_ms >= 100 and speed_out > 0:
+                totals["_decode_out"] += speed_out
                 totals["_decode_ms"] += decode_ms
                 totals["_speed_count"] += 1
     if ttft and ttft > 0:
@@ -1607,6 +1679,8 @@ def finish(totals: dict[str, Any], total_tokens_for_share: int | None = None) ->
     cleaned["avg_speed"] = round(totals.get("_decode_out", 0) / (decode_ms / 1000), 1) if decode_ms > 0 else 0.0
     cleaned["speed_count"] = speed_count
     cleaned["speed_e2e_excluded"] = totals.get("_speed_e2e_excluded", 0)
+    cleaned["speed_tool_excluded"] = totals.get("_speed_tool_excluded", 0)
+    cleaned["speed_short_excluded"] = totals.get("_speed_short_excluded", 0)
     cleaned["avg_ttft_ms"] = round(totals.get("_ttft_sum", 0.0) / ttft_count) if ttft_count else 0
     cleaned["ttft_count"] = ttft_count
     cleaned["avg_duration_ms"] = round(totals.get("_duration_sum", 0.0) / duration_count) if duration_count else 0
@@ -2004,7 +2078,8 @@ def serialize_report(
         "requests_filter": {"model": model_filter, "q": (req_query or "").strip()},
         "requests_summary": matched_summary,
         "requests": [
-            {key: value for key, value in record.items() if key != "response"} | {"time": record["time"].isoformat()}
+            {key: value for key, value in record.items() if key not in ("response", "speed_output")}
+            | {"time": record["time"].isoformat()}
             for record in reqs
         ],
         "files": files,
@@ -2098,6 +2173,17 @@ def markdown(data: dict[str, Any], files: int, errors: int, side_duplicates: int
         lines.append(f"> 有 {errors} 个会话文件读取失败。")
     if side_duplicates:
         lines.append(f"> 已移除 {side_duplicates} 条与主会话重合的 Side question 请求。")
+    speed_excluded = total.get("speed_e2e_excluded", 0)
+    if speed_excluded:
+        tool_ex = total.get("speed_tool_excluded", 0)
+        short_ex = total.get("speed_short_excluded", 0)
+        parts = []
+        if tool_ex:
+            parts.append(f"纯工具 {tool_ex}")
+        if short_ex:
+            parts.append(f"短尾解码 {short_ex}")
+        detail = f"（{' · '.join(parts)}）" if parts else ""
+        lines.append(f"> 速度统计已扣除静默思考 Token，并排除 {speed_excluded} 次端到端/短尾请求{detail}。")
     return "\n".join(lines)
 
 

@@ -295,6 +295,13 @@ function reportMarkdown(data) {
   if (data.side_question_duplicates) {
     lines.push(`> 已移除 ${data.side_question_duplicates} 条与主会话重合的 Side question 请求。`);
   }
+  if (total.speed_e2e_excluded) {
+    const parts = [];
+    if (total.speed_tool_excluded) parts.push(`纯工具 ${total.speed_tool_excluded}`);
+    if (total.speed_short_excluded) parts.push(`短尾解码 ${total.speed_short_excluded}`);
+    const detail = parts.length ? `（${parts.join(" · ")}）` : "";
+    lines.push(`> 速度统计已扣除静默思考 Token，并排除 ${total.speed_e2e_excluded} 次端到端/短尾请求${detail}。`);
+  }
   return lines.join("\n");
 }
 
