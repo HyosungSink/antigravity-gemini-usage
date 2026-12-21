@@ -621,20 +621,34 @@ function formatMetricVal(metric, value, lang) {
   return String(n);
 }
 
-function niceScaleMax(rawMax) {
-  if (!rawMax || rawMax <= 0) return 4;
-  const exp = Math.floor(Math.log10(rawMax));
-  const base = Math.pow(10, exp);
-  const norm = rawMax / base;
-  let step;
-  if (norm <= 1) step = 1;
-  else if (norm <= 2) step = 2;
-  else if (norm <= 2.5) step = 2.5;
-  else if (norm <= 4) step = 4;
-  else if (norm <= 5) step = 5;
-  else if (norm <= 8) step = 8;
-  else step = 10;
-  return step * base;
+function computeNiceYAxis(rawMax, { integerOnly = false } = {}) {
+  if (!rawMax || rawMax <= 0) return { yMax: 4, yTicks: 4 };
+  const target = rawMax * 1.04;
+  const bases = [1, 1.5, 2, 2.5, 5];
+  const tickPrefs = [4, 5, 3];
+  const expCenter = Math.floor(Math.log10(Math.max(1e-6, target / 4)));
+  const expMin = integerOnly ? Math.max(0, expCenter - 1) : expCenter - 1;
+  const expMax = Math.max(expCenter + 2, integerOnly ? 1 : expCenter + 2);
+  let best = null;
+  for (let exp = expMin; exp <= expMax; exp++) {
+    const pow = Math.pow(10, exp);
+    for (const b of bases) {
+      const step = b * pow;
+      if (integerOnly && Math.abs(step - Math.round(step)) > 1e-6) continue;
+      for (const ticks of tickPrefs) {
+        const yMax = step * ticks;
+        if (yMax < target - 1e-9) continue;
+        const waste = (yMax - rawMax) / rawMax;
+        const stepPenalty = b === 1.5 ? 0.03 : 0;
+        const tickPenalty = ticks === 3 ? 0.02 : ticks === 5 ? 0.01 : 0;
+        const score = waste + stepPenalty + tickPenalty;
+        if (!best || score < best.score) {
+          best = { yMax, yTicks: ticks, score };
+        }
+      }
+    }
+  }
+  return best ? { yMax: best.yMax, yTicks: best.yTicks } : { yMax: target, yTicks: 4 };
 }
 
 function hexToRgba(hex, alpha) {
@@ -2167,7 +2181,7 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    const yMax = niceScaleMax(yCeilingRaw * 1.1);
+    const { yMax, yTicks } = computeNiceYAxis(yCeilingRaw, { integerOnly: metric === "requests" });
     const yFor = (v) => {
       const clamped = Math.min(yMax, Math.max(0, v));
       return baseY - (clamped / yMax) * plotH;
@@ -2203,10 +2217,17 @@ export function createUsageDashboard(mount, adapter) {
     const fmtTickY = (v) => {
       if (v === 0) return "0";
       if (metric === "tokens") return compact(v);
-      if (metric === "cost") return v >= 10 ? `$${Math.round(v)}` : `$${v.toFixed(v < 1 ? 2 : 1)}`;
+      if (metric === "cost") {
+        if (v >= 100) return `$${Math.round(v)}`;
+        if (Math.abs(v - Math.round(v)) < 1e-6) return `$${Math.round(v)}`;
+        return `$${v.toFixed(v < 1 ? 2 : 1)}`;
+      }
       if (metric === "requests") return compact(v);
       if (metric === "speed") return `${Math.round(v)}`;
-      if (metric === "ttft_ms") return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}s`;
+      if (metric === "ttft_ms") {
+        const sec = v / 1000;
+        return Math.abs(sec - Math.round(sec)) < 1e-6 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
+      }
       return String(v);
     };
 
@@ -2239,7 +2260,6 @@ export function createUsageDashboard(mount, adapter) {
     }
 
     // 2. Horizontal gridlines + Y ticks
-    const yTicks = 4;
     ctx.font = `11px ${cFont}`;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
