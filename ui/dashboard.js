@@ -239,6 +239,9 @@ const I18N = {
       cacheDetail: (r, d) => `命中 ${r} / 输入 ${d}`,
       cacheModelTip: (model, hitPct, r, d) =>
         `${model} · 缓存命中率 ${hitPct} · 命中 ${r} / 输入 ${d} · 点击查看该模型缓存命中率曲线`,
+      modelComboTip: (model, hitPct, r, d, speedStr, cnt, ttft) =>
+        `${model} · 缓存命中率 ${hitPct}（命中 ${r} / 输入 ${d}）${speedStr ? ` · 输出速度 ${speedStr}（${cnt} 次计时${ttft ? `，首字平均 ${ttft}` : ""}，不含纯工具/短尾）` : ""} · 点击查看曲线`,
+      tokenTotalSub: "总计",
       timedCount: (n) => `${n} 次计时`,
       timedShort: (n) => `${n} 次`,
       avgTtft: (s) => `首字平均 ${s}`,
@@ -474,6 +477,9 @@ const I18N = {
       cacheDetail: (r, d) => `${r} hit / ${d} input`,
       cacheModelTip: (model, hitPct, r, d) =>
         `${model} · Cache hit ${hitPct} · ${r} hit / ${d} input · Click to filter cache hit chart`,
+      modelComboTip: (model, hitPct, r, d, speedStr, cnt, ttft) =>
+        `${model} · Cache hit ${hitPct} (${r} / ${d})${speedStr ? ` · Speed ${speedStr} (${cnt} timed${ttft ? `, avg TTFT ${ttft}` : ""}, excl. tool/short)` : ""} · Click to inspect`,
+      tokenTotalSub: "Total",
       timedCount: (n) => `${n} timed`,
       timedShort: (n) => `${n}×`,
       avgTtft: (s) => `avg TTFT ${s}`,
@@ -2161,7 +2167,7 @@ export function createUsageDashboard(mount, adapter) {
     if (showQuotaArea) {
       return `
           <div class="kpi-cell kpi-cell-cost" id="kpi-cost-cell">
-            <div class="kpi-cost-left">
+            <div class="kpi-cost-top">
               <div class="kpi-label">
                 <span>${esc(tr.kpi.cost)}</span>
                 ${refreshBtnHtml}
@@ -2169,19 +2175,21 @@ export function createUsageDashboard(mount, adapter) {
               <div class="kpi-value money">${esc(costText)}</div>
               <div class="kpi-sub">${esc(costSub)}</div>
             </div>
-            <div class="kpi-quota-side${state.quotaLoading ? " is-loading" : ""}">
+            <div class="kpi-quota-bottom${state.quotaLoading ? " is-loading" : ""}">
               ${quotaContentHtml}
             </div>
           </div>`;
     }
     return `
-          <div class="kpi-cell" id="kpi-cost-cell">
-            <div class="kpi-label">
-              <span>${esc(tr.kpi.cost)}</span>
-              ${refreshBtnHtml}
+          <div class="kpi-cell kpi-cell-cost is-cost-only" id="kpi-cost-cell">
+            <div class="kpi-cost-top">
+              <div class="kpi-label">
+                <span>${esc(tr.kpi.cost)}</span>
+                ${refreshBtnHtml}
+              </div>
+              <div class="kpi-value money">${esc(costText)}</div>
+              <div class="kpi-sub">${esc(costSub)}</div>
             </div>
-            <div class="kpi-value money">${esc(costText)}</div>
-            <div class="kpi-sub">${esc(costSub)}</div>
           </div>`;
   }
 
@@ -2226,24 +2234,20 @@ export function createUsageDashboard(mount, adapter) {
     return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} L ${x3.toFixed(2)} ${y3.toFixed(2)} A ${rInner} ${rInner} 0 ${largeArc} 0 ${x4.toFixed(2)} ${y4.toFixed(2)} Z`;
   }
 
-  function renderTokenCacheKpiCell(data) {
+  function renderCacheSpeedKpiCell(data) {
     const tr = t();
     const tot = data.totals || {};
-    const totalTok = tot.tokens || 0;
     const inp = tot.input || 0;
-    const out = tot.output || 0;
     const cr = tot.cache_read || 0;
-    const cw = tot.cache_write || 0;
-    const cacheAll = cr + cw;
     const hitDen = inp + cr;
     const useColors = state.settings.semantic_colors !== false;
     const mode = state.settings.model_display || "element";
 
-    const cacheModels = (data.models || [])
-      .filter((m) => (m.input || 0) + (m.cache_read || 0) > 0)
-      .sort((a, b) => ((b.input || 0) + (b.cache_read || 0)) - ((a.input || 0) + (a.cache_read || 0)));
+    const activeModels = (data.models || [])
+      .filter((m) => (m.input || 0) + (m.cache_read || 0) > 0 || (m.speed_count || 0) > 0)
+      .sort((a, b) => ((b.input || 0) + (b.cache_read || 0)) - ((a.input || 0) + (a.cache_read || 0)) || (b.tokens || 0) - (a.tokens || 0));
 
-    const renderLead = (m, tileSize = "xs") => {
+    const renderLead = (m, tileSize = "sm") => {
       const el = parseModelElement(m.model);
       const color = hashColor(m.model);
       if (mode !== "text" && el) {
@@ -2258,46 +2262,78 @@ export function createUsageDashboard(mount, adapter) {
       return `<span class="speed-chip-dot" style="background:${color}"></span><span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`;
     };
 
+    const buildModelEntry = (m, isRow) => {
+      const mDen = (m.input || 0) + (m.cache_read || 0);
+      const mHit = m.cache_hit ?? (mDen ? (m.cache_read || 0) / mDen : 0);
+      const tier = !useColors || !mDen ? "" : mHit >= 0.9 ? " lat-fast" : mHit >= 0.5 ? " lat-med" : " lat-slow";
+      const hasSpeed = m.avg_speed > 0 && (m.speed_count || 0) > 0;
+      const spInt = hasSpeed ? Math.round(m.avg_speed) : 0;
+      const ttftStr = m.avg_ttft_ms ? fmtSec(m.avg_ttft_ms, state.lang) : "";
+      const isSel = state.selectedSeries === m.model;
+      const tip = tr.kpi.modelComboTip(
+        m.model,
+        mDen ? pct(mHit) : "—",
+        compact(m.cache_read || 0),
+        compact(mDen),
+        hasSpeed ? `${spInt} tok/s` : "",
+        m.speed_count || 0,
+        ttftStr
+      );
+      const hitHtml = mDen
+        ? `<span class="mmc-hit${tier}" data-jump-metric="cache_hit">${esc(pct(mHit, 1))}</span>`
+        : `<span class="mmc-hit mmc-empty" data-jump-metric="cache_hit">—</span>`;
+      const speedHtml = hasSpeed
+        ? `<span class="mmc-speed" data-jump-metric="speed"><span class="mmc-speed-num">${spInt}</span><span class="mmc-speed-unit">tok/s</span></span>`
+        : `<span class="mmc-speed mmc-empty" data-jump-metric="speed">—</span>`;
+
+      if (isRow) {
+        return `
+            <button class="model-metric-row${isSel ? " selected" : ""}" type="button" data-model-item="${esc(m.model)}" title="${esc(tip)}">
+              <span class="mmc-lead">${renderLead(m, "sm")}</span>
+              ${hitHtml}
+              <span class="mmc-sep" aria-hidden="true">·</span>
+              ${speedHtml}
+            </button>`;
+      }
+      return `
+            <button class="model-metric-chip${isSel ? " selected" : ""}" type="button" data-model-item="${esc(m.model)}" title="${esc(tip)}">
+              <span class="mmc-lead">${renderLead(m, "xs")}</span>
+              ${hitHtml}
+              <span class="mmc-sep" aria-hidden="true">·</span>
+              ${speedHtml}
+            </button>`;
+    };
+
     let modelsHtml = "";
-    if (!cacheModels.length) {
+    if (!activeModels.length) {
       modelsHtml = `<div class="kpi-sub">—</div>`;
-    } else if (cacheModels.length <= 2) {
-      const rowsHtml = cacheModels
-        .map((m) => {
-          const mDen = (m.input || 0) + (m.cache_read || 0);
-          const mHit = m.cache_hit ?? (mDen ? (m.cache_read || 0) / mDen : 0);
-          const mPctVal = Math.min(100, Math.max(0, mHit * 100));
-          const tier = !useColors ? "" : mHit >= 0.9 ? " lat-fast" : mHit >= 0.5 ? " lat-med" : " lat-slow";
-          const isSel = state.selectedSeries === m.model;
-          const tip = tr.kpi.cacheModelTip(m.model, pct(mHit), compact(m.cache_read || 0), compact(mDen));
-          return `
-            <button class="cache-model-row${isSel ? " selected" : ""}" type="button" data-cache-model="${esc(m.model)}" title="${esc(tip)}">
-              ${renderLead(m, "sm")}
-              <span class="cache-mini-bar"><span class="cache-mini-fill${tier}" style="width:${mPctVal.toFixed(1)}%"></span></span>
-              <span class="cache-model-pct${tier}">${esc(pct(mHit, 1))}</span>
-            </button>`;
-        })
-        .join("");
-      modelsHtml = `<div class="cache-model-list">${rowsHtml}</div>`;
+    } else if (activeModels.length <= 3) {
+      modelsHtml = `<div class="model-metric-list">${activeModels.map((m) => buildModelEntry(m, true)).join("")}</div>`;
     } else {
-      const chipsHtml = cacheModels
-        .map((m) => {
-          const mDen = (m.input || 0) + (m.cache_read || 0);
-          const mHit = m.cache_hit ?? (mDen ? (m.cache_read || 0) / mDen : 0);
-          const tier = !useColors ? "" : mHit >= 0.9 ? " lat-fast" : mHit >= 0.5 ? " lat-med" : " lat-slow";
-          const isSel = state.selectedSeries === m.model;
-          const tip = tr.kpi.cacheModelTip(m.model, pct(mHit), compact(m.cache_read || 0), compact(mDen));
-          return `
-            <button class="cache-model-chip${isSel ? " selected" : ""}" type="button" data-cache-model="${esc(m.model)}" title="${esc(tip)}">
-              ${renderLead(m, "xs")}
-              <span class="cache-chip-val${tier}">${esc(pct(mHit, 1))}</span>
-            </button>`;
-        })
-        .join("");
-      modelsHtml = `<div class="kpi-cache-chips">${chipsHtml}</div>`;
+      modelsHtml = `<div class="model-metric-chips">${activeModels.map((m) => buildModelEntry(m, false)).join("")}</div>`;
     }
 
-    // Token composition donut/pie chart data
+    return `
+          <div class="kpi-cell kpi-cell-cache-speed" id="kpi-cache-speed-cell">
+            <div class="kpi-cs-top">
+              <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
+              <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
+              <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
+            </div>
+            <div class="kpi-cs-models">${modelsHtml}</div>
+          </div>`;
+  }
+
+  function renderTokenPieKpiCell(data) {
+    const tr = t();
+    const tot = data.totals || {};
+    const totalTok = tot.tokens || 0;
+    const inp = tot.input || 0;
+    const out = tot.output || 0;
+    const cr = tot.cache_read || 0;
+    const cw = tot.cache_write || 0;
+    const cacheAll = cr + cw;
+
     const slices = [
       {
         key: "cache",
@@ -2383,23 +2419,16 @@ export function createUsageDashboard(mount, adapter) {
       .join("");
 
     return `
-          <div class="kpi-cell kpi-cell-token-cache" id="kpi-token-cache-cell">
-            <div class="kpi-tc-left">
-              <div class="kpi-tc-cache-top">
-                <div class="kpi-label">${esc(tr.kpi.cacheHit)}</div>
-                <div class="kpi-value">${esc(pct(tot.cache_hit || 0))}</div>
-                <div class="kpi-sub">${esc(tr.kpi.cacheDetail(compact(cr), compact(hitDen)))}</div>
-              </div>
-              <div class="kpi-tc-cache-models">${modelsHtml}</div>
-            </div>
-            <div class="kpi-tc-right">
-              <div class="kpi-label">${esc(tr.kpi.tokenBreakdown)}</div>
+          <div class="kpi-cell kpi-cell-token" id="kpi-token-cell">
+            <div class="kpi-label">${esc(tr.kpi.tokenBreakdown)}</div>
+            <div class="token-pie-body">
               <div class="token-pie-wrap">
                 <svg class="token-pie-svg" viewBox="0 0 100 100" role="img" aria-label="${esc(`${tr.kpi.tokens}: ${totalCompact}`)}">
                   ${piePathsHtml}
                 </svg>
                 <div class="token-pie-center">
                   <span class="token-pie-total${totalSizeClass}">${esc(totalCompact)}</span>
+                  <span class="token-pie-sub">${esc(tr.kpi.tokenTotalSub)}</span>
                 </div>
               </div>
               <div class="token-pie-legend">${legendHtml}</div>
@@ -2407,118 +2436,13 @@ export function createUsageDashboard(mount, adapter) {
           </div>`;
   }
 
-  function renderSpeedKpiCell(data) {
-    const tr = t();
-    const timedModels = (data.models || [])
-      .filter((m) => m.avg_speed > 0 && (m.speed_count || 0) > 0)
-      .sort((a, b) => (b.speed_count || 0) - (a.speed_count || 0) || (b.tokens || 0) - (a.tokens || 0));
-
-    if (!timedModels.length) {
-      return `
-          <div class="kpi-cell kpi-cell-speed" id="kpi-speed-cell">
-            <div class="kpi-label">
-              <span>${esc(tr.kpi.speed)}</span>
-              <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
-            </div>
-            <div class="kpi-value">—</div>
-            <div class="kpi-sub">—</div>
-          </div>`;
-    }
-
-    const mode = state.settings.model_display || "element";
-
-    // 1–2 timed models: spacious side-by-side breakdown with tile + speed + count/TTFT
-    if (timedModels.length <= 2) {
-      const itemsHtml = timedModels
-        .map((m) => {
-          const el = parseModelElement(m.model);
-          const color = hashColor(m.model);
-          const spInt = Math.round(m.avg_speed);
-          const isSel = state.selectedSeries === m.model;
-          const ttftStr = m.avg_ttft_ms ? fmtSec(m.avg_ttft_ms, state.lang) : "";
-          const tip = tr.kpi.speedModelTip(m.model, fmtSpeed(m.avg_speed, state.lang), m.speed_count || 0, ttftStr);
-          let leadHtml = "";
-          if (mode !== "text" && el) {
-            const tile = renderElementTile(el, { size: "sm", title: m.model });
-            const extra = mode === "element_name"
-              ? `<span class="speed-duo-name">${esc(shortModelLabel(m.model))}</span>`
-              : el.variantTag
-                ? `<span class="elem-variant-badge">${esc(el.variantTag)}</span>`
-                : "";
-            leadHtml = `${tile}${extra}`;
-          } else {
-            leadHtml = `<span class="speed-chip-dot" style="background:${color};margin-left:0"></span><span class="speed-duo-name">${esc(shortModelLabel(m.model))}</span>`;
-          }
-          const subParts = [tr.kpi.timedShort(m.speed_count || 0)];
-          if (ttftStr) subParts.push(tr.kpi.ttftShort(ttftStr));
-          const unitStr = timedModels.length === 1 ? tr.kpi.tokPerSec : "tok/s";
-          return `
-            <button class="speed-duo-item${isSel ? " selected" : ""}" type="button" data-speed-model="${esc(m.model)}" title="${esc(tip)}">
-              <div class="speed-duo-main">
-                ${leadHtml}
-                <span class="speed-duo-val">${spInt}<span class="unit">${esc(unitStr)}</span></span>
-              </div>
-              <div class="speed-duo-sub">${esc(subParts.join(" · "))}</div>
-            </button>`;
-        })
-        .join("");
-
-      return `
-          <div class="kpi-cell kpi-cell-speed" id="kpi-speed-cell">
-            <div class="kpi-label">
-              <span>${esc(tr.kpi.speed)}</span>
-              <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
-            </div>
-            <div class="kpi-speed-duo${timedModels.length === 1 ? " single" : ""}">${itemsHtml}</div>
-          </div>`;
-    }
-
-    // 3+ timed models: ultra-compact per-model speed chips (unit in header so all models fit cleanly)
-    const chipsHtml = timedModels
-      .map((m) => {
-        const el = parseModelElement(m.model);
-        const color = hashColor(m.model);
-        const spInt = Math.round(m.avg_speed);
-        const isSel = state.selectedSeries === m.model;
-        const ttftStr = m.avg_ttft_ms ? fmtSec(m.avg_ttft_ms, state.lang) : "";
-        const tip = tr.kpi.speedModelTip(m.model, fmtSpeed(m.avg_speed, state.lang), m.speed_count || 0, ttftStr);
-        let leadHtml = "";
-        if (mode !== "text" && el) {
-          const tile = renderElementTile(el, { size: "xs", title: m.model });
-          const extra = mode === "element_name"
-            ? `<span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`
-            : el.variantTag
-              ? `<span class="speed-chip-tag">${esc(el.variantTag)}</span>`
-              : "";
-          leadHtml = `${tile}${extra}`;
-        } else {
-          leadHtml = `<span class="speed-chip-dot" style="background:${color}"></span><span class="speed-chip-name">${esc(shortModelLabel(m.model))}</span>`;
-        }
-        return `
-          <button class="speed-model-chip${isSel ? " selected" : ""}" type="button" data-speed-model="${esc(m.model)}" title="${esc(tip)}">
-            ${leadHtml}
-            <span class="speed-chip-val">${spInt}</span>
-          </button>`;
-      })
-      .join("");
-
-    return `
-        <div class="kpi-cell kpi-cell-speed" id="kpi-speed-cell">
-          <div class="kpi-label">
-            <span class="kpi-label-left"><span>${esc(tr.kpi.speed)}</span><span class="kpi-label-unit">tok/s</span></span>
-            <span class="kpi-scope-tag" title="${esc(tr.kpi.speedScopeTip)}">${esc(tr.kpi.speedScopeTag)}</span>
-          </div>
-          <div class="kpi-speed-chips">${chipsHtml}</div>
-        </div>`;
-  }
-
   function renderOverviewBento(data) {
     return `
       <section class="card overview-bento">
         <div class="kpi-grid">
-          ${renderTokenCacheKpiCell(data)}
+          ${renderCacheSpeedKpiCell(data)}
+          ${renderTokenPieKpiCell(data)}
           ${renderCostKpiCell(data)}
-          ${renderSpeedKpiCell(data)}
         </div>
         ${renderEmbeddedHeatmap(data)}
       </section>`;
@@ -4667,8 +4591,8 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function syncSpeedKpiSelection() {
-    mount.querySelectorAll("[data-speed-model], [data-cache-model]").forEach((btn) => {
-      const m = btn.getAttribute("data-speed-model") || btn.getAttribute("data-cache-model");
+    mount.querySelectorAll("[data-model-item], [data-speed-model], [data-cache-model]").forEach((btn) => {
+      const m = btn.getAttribute("data-model-item") || btn.getAttribute("data-speed-model") || btn.getAttribute("data-cache-model");
       btn.classList.toggle("selected", Boolean(m && state.selectedSeries === m));
     });
   }
@@ -4683,32 +4607,17 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function bindSpeedKpiEvents() {
-    mount.querySelectorAll("[data-speed-model]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const model = btn.getAttribute("data-speed-model");
+    mount.querySelectorAll("[data-model-item]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        const model = btn.getAttribute("data-model-item");
         if (!model) return;
-        if (state.selectedSeries === model && state.metric === "speed") {
+        const jumpEl = ev.target && ev.target.closest ? ev.target.closest("[data-jump-metric]") : null;
+        const targetMetric = jumpEl ? jumpEl.getAttribute("data-jump-metric") : (state.metric === "speed" ? "speed" : "cache_hit");
+        if (state.selectedSeries === model && state.metric === targetMetric) {
           state.selectedSeries = null;
         } else {
           state.selectedSeries = model;
-          state.metric = "speed";
-        }
-        state.page = 1;
-        state.fetchOffset = 0;
-        state.fetchLimit = defaultFetchLimit;
-        syncSpeedKpiSelection();
-        updateAnalyticsOnly();
-      });
-    });
-    mount.querySelectorAll("[data-cache-model]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const model = btn.getAttribute("data-cache-model");
-        if (!model) return;
-        if (state.selectedSeries === model && state.metric === "cache_hit") {
-          state.selectedSeries = null;
-        } else {
-          state.selectedSeries = model;
-          state.metric = "cache_hit";
+          state.metric = targetMetric;
         }
         state.page = 1;
         state.fetchOffset = 0;
@@ -4720,7 +4629,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function bindTokenPieEvents() {
-    const box = mount.querySelector("#kpi-token-cache-cell");
+    const box = mount.querySelector("#kpi-token-cell");
     if (!box) return;
     const slices = [...box.querySelectorAll(".token-pie-slice")];
     const rows = [...box.querySelectorAll(".token-pie-leg-row")];

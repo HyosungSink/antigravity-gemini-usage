@@ -565,41 +565,21 @@ button {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.04fr) minmax(0, 1.18fr) minmax(226px, 0.88fr);
   min-width: 0;
 }
 
 .kpi-cell {
-  padding: 9px 18px;
+  padding: 12px 16px;
   position: relative;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: space-between;
 }
 
-.kpi-cell-token-cache {
-  grid-column: 1;
-  grid-row: 1 / span 2;
-  display: grid;
-  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-  gap: 14px;
-  align-items: stretch;
-  padding: 11px 16px;
-}
-
-.kpi-grid > .kpi-cell:nth-child(2) {
-  grid-column: 2;
-  grid-row: 1;
+.kpi-grid > .kpi-cell + .kpi-cell {
   border-left: 1px solid var(--border-subtle);
-}
-
-.kpi-grid > .kpi-cell:nth-child(3) {
-  grid-column: 2;
-  grid-row: 2;
-  border-left: 1px solid var(--border-subtle);
-  border-top: 1px solid var(--border-subtle);
 }
 
 .kpi-label {
@@ -689,34 +669,40 @@ button {
   font-weight: 600;
 }
 
+/* Column 3: Compact Vertical Cost (Top) + Server Quota Fuel Gauges (Bottom) */
 .kpi-cell-cost {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 12px;
-  align-items: center;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px 14px;
 }
 
-.kpi-cost-left {
+.kpi-cell-cost.is-cost-only {
+  justify-content: center;
+}
+
+.kpi-cost-top {
   display: flex;
   flex-direction: column;
   justify-content: center;
   min-width: 0;
 }
 
-.kpi-cost-left .kpi-label {
+.kpi-cost-top .kpi-label {
   justify-content: space-between;
   gap: 6px;
 }
 
-.kpi-quota-side {
-  border-left: 1px dashed var(--border-subtle);
-  padding-left: 12px;
+.kpi-quota-bottom {
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 8px;
+  margin-top: 8px;
   display: flex;
   align-items: center;
   min-width: 0;
 }
 
-.kpi-quota-side.is-loading {
+.kpi-quota-bottom.is-loading {
   opacity: 0.78;
 }
 
@@ -736,9 +722,17 @@ button {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
-  padding: 0 6px;
+  padding: 0 5px;
+}
+
+.quota-group-col:first-child {
+  padding-left: 0;
+}
+
+.quota-group-col:last-child {
+  padding-right: 0;
 }
 
 .quota-group-col + .quota-group-col {
@@ -758,21 +752,22 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-evenly;
-  gap: 10px;
+  gap: 6px;
   width: 100%;
 }
 
 .quota-fuel-item {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
   cursor: help;
   min-width: 0;
 }
 
 .fuel-svg {
-  width: 34px;
-  height: 34px;
+  width: 31px;
+  height: 31px;
   flex: none;
   display: block;
 }
@@ -786,16 +781,16 @@ button {
 }
 
 .quota-fuel-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 2.5px;
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
 
 .quota-fuel-pct {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: -0.02em;
@@ -920,22 +915,21 @@ button {
   text-overflow: ellipsis;
 }
 
-/* Unified Cache Hit + Token Composition Pie KPI Cell */
-.kpi-tc-left {
+/* Column 1: Cache Hit Rate (Top) + Per-Model Cache Hit & Output Speed (Bottom) */
+.kpi-cell-cache-speed {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  min-width: 0;
 }
 
-.kpi-tc-cache-top {
+.kpi-cs-top {
   display: flex;
   flex-direction: column;
   justify-content: center;
   min-width: 0;
 }
 
-.kpi-tc-cache-models {
+.kpi-cs-models {
   border-top: 1px dashed var(--border-subtle);
   padding-top: 8px;
   margin-top: 8px;
@@ -945,26 +939,174 @@ button {
   min-width: 0;
 }
 
-.kpi-tc-right {
-  border-left: 1px dashed var(--border-subtle);
-  padding-left: 14px;
+.model-metric-list {
   display: flex;
   flex-direction: column;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 5px;
+  gap: 4.5px;
+  width: 100%;
   min-width: 0;
 }
 
-.kpi-tc-right .kpi-label {
+.model-metric-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2.5px 6px;
+  margin: -2.5px -6px;
+  border-radius: 6.5px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.model-metric-row:hover {
+  background: var(--surface-subtle);
+  border-color: var(--border-subtle);
+}
+
+.model-metric-row.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.model-metric-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 5px;
+  min-width: 0;
+}
+
+.model-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  padding: 2px 6.5px 2px 3px;
+  border-radius: 6.5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  cursor: pointer;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.model-metric-chip:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
+.model-metric-chip.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.mmc-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+}
+
+.mmc-lead .elem-tile-xs,
+.mmc-lead .elem-tile-sm {
+  margin: 0;
+  flex: none;
+}
+
+.mmc-hit {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.model-metric-row .mmc-hit {
+  min-width: 42px;
+  text-align: right;
+}
+
+.model-metric-chip .mmc-hit {
+  font-size: 11px;
+}
+
+.mmc-hit.lat-fast { color: var(--green-text); }
+.mmc-hit.lat-med { color: #b45309; }
+.mmc-hit.lat-slow { color: #dc2626; }
+
+[data-theme="dark"] .mmc-hit.lat-med { color: #fbbf24; }
+[data-theme="dark"] .mmc-hit.lat-slow { color: #f87171; }
+
+.mmc-sep {
+  color: var(--text-muted);
+  opacity: 0.55;
+  font-size: 11px;
+  flex: none;
+}
+
+.mmc-speed {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2.5px;
+  white-space: nowrap;
+  line-height: 1.1;
+}
+
+.mmc-speed-num {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.model-metric-chip .mmc-speed-num {
+  font-size: 11px;
+}
+
+.mmc-speed-unit {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.model-metric-chip .mmc-speed-unit {
+  font-size: 9.5px;
+}
+
+.mmc-empty {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+/* Column 2: Enlarged Token Composition Donut Pie Chart + Right-Side Legend */
+.kpi-cell-token {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.kpi-cell-token .kpi-label {
   margin-bottom: 0;
+}
+
+.token-pie-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
 }
 
 .token-pie-wrap {
   position: relative;
-  width: 88px;
-  height: 88px;
-  margin: 0 auto;
+  width: 116px;
+  height: 116px;
   flex: none;
 }
 
@@ -1002,13 +1144,15 @@ button {
   position: absolute;
   inset: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 2px;
   pointer-events: none;
 }
 
 .token-pie-total {
-  font-size: 15.5px;
+  font-size: 18.5px;
   font-weight: 750;
   letter-spacing: -0.025em;
   color: var(--text);
@@ -1017,13 +1161,20 @@ button {
 }
 
 .token-pie-total.is-sm {
-  font-size: 13.5px;
+  font-size: 16px;
+}
+
+.token-pie-sub {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  line-height: 1;
 }
 
 .token-pie-legend {
   display: flex;
   flex-direction: column;
-  gap: 2.5px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
@@ -1032,11 +1183,11 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 1px 4px;
-  margin: 0 -4px;
-  border-radius: 4px;
-  font-size: 10.5px;
+  gap: 8px;
+  padding: 2.5px 6px;
+  margin: 0 -6px;
+  border-radius: 5.5px;
+  font-size: 12px;
   line-height: 1.25;
   cursor: pointer;
   transition: background 0.14s ease;
@@ -1050,7 +1201,7 @@ button {
 .token-pie-leg-name {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   color: var(--text-secondary);
   font-weight: 500;
   white-space: nowrap;
@@ -1058,8 +1209,8 @@ button {
 }
 
 .token-pie-dot {
-  width: 6.5px;
-  height: 6.5px;
+  width: 7.5px;
+  height: 7.5px;
   border-radius: 50%;
   flex: none;
 }
@@ -1067,21 +1218,21 @@ button {
 .token-pie-leg-vals {
   display: inline-flex;
   align-items: baseline;
-  gap: 5px;
+  gap: 7px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex: none;
 }
 
 .token-pie-leg-num {
-  font-weight: 600;
+  font-weight: 650;
   color: var(--text);
 }
 
 .token-pie-leg-pct {
   color: var(--text-muted);
-  font-size: 10px;
-  min-width: 32px;
+  font-size: 11px;
+  min-width: 36px;
   text-align: right;
 }
 
@@ -2761,16 +2912,19 @@ table.req-table tr.detail-row td {
 }
 
 /* Responsive Breakpoints (Side Pane & Mobile) */
-@media (max-width: 820px) {
-  .shell {
-    padding: 14px 14px 22px;
-  }
+@media (max-width: 960px) {
   .overview-bento {
     grid-template-columns: 1fr;
   }
   .kpi-heatmap {
     border-left: 0;
     border-top: 1px solid var(--border-subtle);
+  }
+}
+
+@media (max-width: 820px) {
+  .shell {
+    padding: 14px 14px 22px;
   }
   .analytics-body {
     grid-template-columns: 1fr;
@@ -2788,97 +2942,78 @@ table.req-table tr.detail-row td {
   }
 }
 
-@media (max-width: 1240px) and (min-width: 821px) {
-  .kpi-cell-token-cache {
-    gap: 10px;
-    padding: 10px 13px;
+@media (max-width: 1240px) and (min-width: 961px) {
+  .kpi-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr) minmax(202px, 0.86fr);
   }
-  .kpi-tc-right {
-    padding-left: 10px;
+  .kpi-cell {
+    padding: 10px 12px;
+  }
+  .token-pie-body {
+    gap: 11px;
   }
   .token-pie-wrap {
-    width: 80px;
-    height: 80px;
+    width: 96px;
+    height: 96px;
   }
   .token-pie-total {
-    font-size: 14px;
+    font-size: 16px;
   }
   .token-pie-total.is-sm {
-    font-size: 12.5px;
+    font-size: 14px;
   }
-  .kpi-cell-cost {
-    gap: 10px;
-    padding: 9px 14px;
+  .token-pie-leg-row {
+    font-size: 11px;
+    gap: 5px;
   }
-  .kpi-quota-side {
-    padding-left: 10px;
+  .token-pie-leg-vals {
+    gap: 4px;
+  }
+  .token-pie-leg-pct {
+    font-size: 10px;
+    min-width: 31px;
   }
   .quota-group-col {
-    padding: 0 4px;
+    padding: 0 3px;
     gap: 3px;
   }
   .quota-tanks-row {
-    gap: 6px;
-  }
-  .quota-fuel-item {
-    flex-direction: column;
-    gap: 2px;
-  }
-  .quota-fuel-meta {
-    flex-direction: row;
-    align-items: baseline;
-    gap: 2.5px;
+    gap: 4px;
   }
   .fuel-svg {
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
   }
   .quota-fuel-pct {
-    font-size: 11px;
+    font-size: 10.5px;
   }
   .quota-fuel-win {
-    font-size: 9.5px;
+    font-size: 9px;
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .kpi-grid {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .kpi-cell-token-cache,
-  .kpi-grid > .kpi-cell:nth-child(2),
   .kpi-grid > .kpi-cell:nth-child(3) {
-    grid-column: auto;
-    grid-row: auto;
+    grid-column: 1 / -1;
     border-left: 0;
-  }
-  .kpi-grid > .kpi-cell:nth-child(2),
-  .kpi-grid > .kpi-cell:nth-child(3) {
     border-top: 1px solid var(--border-subtle);
   }
-  .kpi-cell-cost {
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-  .kpi-quota-side {
-    border-left: 0;
-    border-top: 1px dashed var(--border-subtle);
-    padding-left: 0;
-    padding-top: 7px;
-  }
 }
 
-@media (max-width: 480px) {
-  .kpi-cell-token-cache {
+@media (max-width: 580px) {
+  .kpi-grid {
     grid-template-columns: 1fr;
-    gap: 10px;
   }
-  .kpi-tc-right {
+  .kpi-grid > .kpi-cell + .kpi-cell {
     border-left: 0;
-    border-top: 1px dashed var(--border-subtle);
-    padding-left: 0;
-    padding-top: 9px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .token-pie-wrap {
+    width: 100px;
+    height: 100px;
   }
 }
 
