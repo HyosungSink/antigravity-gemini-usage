@@ -533,7 +533,7 @@ const I18N = {
     tipTtft: "TTFT",
     tipDuration: "Duration",
     tipDecode: "Decode",
-    heatmapTitle: "12-Week Activity",
+    heatmapTitle: "12W Activity",
     heatmapSub: (days) => `${days} active days`,
     heatmapHint: "Click day to inspect",
     unpricedTag: "unpriced",
@@ -1966,7 +1966,7 @@ export function createUsageDashboard(mount, adapter) {
     return `
       <div class="kpi-heatmap">
         <div class="kpi-hm-head">
-          <div class="kpi-hm-title">${esc(tr.heatmapTitle)}<span class="kpi-hm-sub">${esc(tr.heatmapSub(activeDays))}</span></div>
+          <div class="kpi-hm-title">${esc(tr.heatmapTitle)}</div>
           <div class="seg compact">${hmTabs}</div>
         </div>
         <div class="kpi-hm-body">
@@ -1977,7 +1977,6 @@ export function createUsageDashboard(mount, adapter) {
           </svg>
         </div>
         <div class="kpi-hm-foot">
-          <span>${esc(tr.heatmapHint)}</span>
           <div class="heatmap-legend">
             <span>${esc(tr.less)}</span>
             <span class="hm-swatch" style="background:var(--hm-0)"></span>
@@ -2405,11 +2404,8 @@ export function createUsageDashboard(mount, adapter) {
         const exactStr = Number(s.value).toLocaleString();
         return `
           <div class="token-pie-leg-row" data-pie-idx="${idx}" data-pie-label="${esc(s.label)}" data-pie-val="${esc(exactStr)}" data-pie-pct="${esc(pct(s.share, 2))}" data-pie-color="${s.color}" data-pie-extra="${esc(s.extra)}">
-            <div class="token-pie-leg-top">
-              <span class="token-pie-leg-name"><span class="token-pie-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
-              <span class="token-pie-leg-pct">${esc(shareStr)}</span>
-            </div>
-            <div class="token-pie-leg-num">${esc(compact(s.value))}</div>
+            <span class="token-pie-leg-name"><span class="token-pie-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
+            <span class="token-pie-leg-vals"><span class="token-pie-leg-num">${esc(compact(s.value))}</span><span class="token-pie-leg-pct">${esc(shareStr)}</span></span>
           </div>`;
       })
       .join("");
