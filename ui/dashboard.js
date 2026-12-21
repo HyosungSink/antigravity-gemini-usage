@@ -1923,7 +1923,10 @@ export function createUsageDashboard(mount, adapter) {
       const colX = leftPad + w * step;
       if ((weeks - 1 - w) % labelStride === 0) {
         const lbl = `${String(colDate.getMonth() + 1).padStart(2, "0")}/${String(colDate.getDate()).padStart(2, "0")}`;
-        colLabelsSvg += `<text class="chart-axis-text" x="${(colX + cell / 2).toFixed(1)}" y="9" text-anchor="middle" style="font-size:9.5px">${esc(lbl)}</text>`;
+        const isLastCol = w === weeks - 1;
+        const tx = isLastCol ? (colX + cell).toFixed(1) : (colX + cell / 2).toFixed(1);
+        const anchor = isLastCol ? "end" : "middle";
+        colLabelsSvg += `<text class="chart-axis-text" x="${tx}" y="9" text-anchor="${anchor}" style="font-size:9.5px">${esc(lbl)}</text>`;
       }
       for (let d = 0; d < 7; d++) {
         const cur = new Date(startMonday.getFullYear(), startMonday.getMonth(), startMonday.getDate() + w * 7 + d);
@@ -2402,8 +2405,11 @@ export function createUsageDashboard(mount, adapter) {
         const exactStr = Number(s.value).toLocaleString();
         return `
           <div class="token-pie-leg-row" data-pie-idx="${idx}" data-pie-label="${esc(s.label)}" data-pie-val="${esc(exactStr)}" data-pie-pct="${esc(pct(s.share, 2))}" data-pie-color="${s.color}" data-pie-extra="${esc(s.extra)}">
-            <span class="token-pie-leg-name"><span class="token-pie-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
-            <span class="token-pie-leg-vals"><span class="token-pie-leg-num">${esc(compact(s.value))}</span><span class="token-pie-leg-pct">${esc(shareStr)}</span></span>
+            <div class="token-pie-leg-top">
+              <span class="token-pie-leg-name"><span class="token-pie-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
+              <span class="token-pie-leg-pct">${esc(shareStr)}</span>
+            </div>
+            <div class="token-pie-leg-num">${esc(compact(s.value))}</div>
           </div>`;
       })
       .join("");
