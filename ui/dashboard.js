@@ -1974,6 +1974,25 @@ export function createUsageDashboard(mount, adapter) {
     return Boolean(q && q.status === "ok" && ((q.groups && q.groups.length > 0) || q.summary_text));
   }
 
+  function renderFuelGaugeSvg(frac) {
+    const clamped = Math.max(0, Math.min(1, Number(frac) || 0));
+    // Pump body inner cavity: x=4.8..16.7 (w=11.9), y=4.3..23.7 (h=19.4)
+    const maxH = 19.4;
+    const fillH = Number((clamped * maxH).toFixed(2));
+    const fillY = Number((23.7 - fillH).toFixed(2));
+    const showSurface = clamped > 0.02 && clamped < 0.985;
+    return `<svg class="fuel-svg" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+      <rect class="fuel-bg" x="4" y="3.5" width="13.5" height="21" rx="2.2"/>
+      ${fillH > 0 ? `<rect class="fuel-liquid" x="4.8" y="${fillY}" width="11.9" height="${fillH}" rx="1.1"/>` : ""}
+      ${showSurface ? `<line class="fuel-surface" x1="4.8" y1="${fillY}" x2="16.7" y2="${fillY}" stroke-width="1.6"/>` : ""}
+      <rect x="4" y="3.5" width="13.5" height="21" rx="2.2" stroke="currentColor" stroke-width="1.65"/>
+      <rect class="fuel-win" x="6.5" y="6.2" width="8.5" height="5.2" rx="1" stroke="currentColor" stroke-width="1.35"/>
+      <line x1="2.3" y1="24.5" x2="19.2" y2="24.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+      <path d="M17.5 12.2h1.6a1.7 1.7 0 0 1 1.7 1.7v6.3a1.9 1.9 0 0 0 3.8 0v-9.6l-3.1-3.1" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M22.2 6.8l2.8 2.8a1 1 0 0 1 .3.7v2.3h-1.8v-1.6l-1.9-1.9z" fill="currentColor"/>
+    </svg>`;
+  }
+
   function renderCostKpiCell(data) {
     const tr = t();
     const tot = data.totals || {};
@@ -2030,20 +2049,17 @@ export function createUsageDashboard(mount, adapter) {
                   ? (state.lang === "zh" ? "周额度" : "Weekly limit")
                   : (b.name || b.window || "");
               const tier = frac >= 0.5 ? "q-ok" : frac >= 0.2 ? "q-warn" : "q-low";
-              const isFull = pctVal >= 99.5;
               const resetFull = frac < 0.999 && b.reset_time
                 ? formatQuotaResetFull(b.reset_time)
                 : (frac >= 0.999 ? tr.kpi.quotaUnused : (b.description || ""));
               const tip = tr.kpi.quotaBucketTip(g.name || g.short_name, winFull, pctPrecise, resetFull);
               return `
-                <div class="quota-tank-item ${tier}${isFull ? " is-full" : ""}" title="${esc(tip)}">
-                  <div class="quota-tank">
-                    <div class="quota-tank-inner">
-                      <span class="quota-tank-fill" style="height:${pctVal.toFixed(1)}%"></span>
-                    </div>
-                    <span class="quota-tank-pct">${pctInt}%</span>
+                <div class="quota-fuel-item ${tier}" title="${esc(tip)}">
+                  ${renderFuelGaugeSvg(frac)}
+                  <div class="quota-fuel-meta">
+                    <span class="quota-fuel-pct">${pctInt}%</span>
+                    <span class="quota-fuel-win">${esc(winLabel)}</span>
                   </div>
-                  <span class="quota-tank-win">${esc(winLabel)}</span>
                 </div>`;
             })
             .join("");
@@ -2054,7 +2070,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>`;
         })
         .join("");
-      quotaContentHtml = `<div class="quota-groups-wrap">${groupsHtml}</div>`;
+      quotaContentHtml = `<div class="quota-groups-wrap${q.groups.length <= 1 ? " single" : ""}">${groupsHtml}</div>`;
     } else if (hasSummary) {
       quotaContentHtml = `<div class="quota-summary-text" title="${esc(q.summary_text)}">${esc(q.summary_text)}</div>`;
     } else if (showQuotaArea && state.quotaLoading) {
@@ -2065,13 +2081,15 @@ export function createUsageDashboard(mount, adapter) {
       return `
           <div class="kpi-cell kpi-cell-cost" id="kpi-cost-cell">
             <div class="kpi-cost-left">
-              <div class="kpi-label">${esc(tr.kpi.cost)}</div>
+              <div class="kpi-label">
+                <span>${esc(tr.kpi.cost)}</span>
+                ${refreshBtnHtml}
+              </div>
               <div class="kpi-value money">${esc(costText)}</div>
               <div class="kpi-sub">${esc(costSub)}</div>
             </div>
             <div class="kpi-quota-side${state.quotaLoading ? " is-loading" : ""}">
               ${quotaContentHtml}
-              ${refreshBtnHtml}
             </div>
           </div>`;
     }
