@@ -286,14 +286,9 @@ const I18N = {
     axisDurRight: "总耗时 (右轴)",
     scaleActive: "压缩空闲",
     scaleLinear: "真实时间",
-    badgeCumulative: (n) => `${n} 个请求点 · 累加累计`,
-    badgePerCall: (n) => `${n} 个请求点 · 逐次用量`,
-    badgeInstant: (n) => `${n} 个计时点 · 逐请求瞬时`,
-    badgeLatencyDual: (n) => `${n} 个计时点 · 首字(左) / 总耗时(右)`,
-    badgeCacheHit: (n) => `${n} 个请求点 · 逐请求命中率`,
-    badgeCacheHitZoom: (n) => `${n} 个请求点 · 90–100% 展开`,
-    badgeReqBar: (n) => `${n} 次请求 · 活跃密度`,
-    idleFolded: (n) => `已折叠 ${n} 段空闲`,
+    badgePoints: (n) => `${n} 个请求点`,
+    badgeTimed: (n) => `${n} 个计时点`,
+    badgeReqs: (n) => `${n} 次请求`,
     avgRef: (v) => `均值 ${v}`,
     avgRefTtft: (v) => `首字均值 ${v}`,
     avgRefDur: (v) => `总耗时均值 ${v}`,
@@ -524,14 +519,9 @@ const I18N = {
     axisDurRight: "Duration (R)",
     scaleActive: "Active time",
     scaleLinear: "Wall clock",
-    badgeCumulative: (n) => `${n} points · Cumulative`,
-    badgePerCall: (n) => `${n} points · Per request`,
-    badgeInstant: (n) => `${n} timed · Instantaneous`,
-    badgeLatencyDual: (n) => `${n} timed · TTFT(L) / Dur(R)`,
-    badgeCacheHit: (n) => `${n} points · Per-request hit rate`,
-    badgeCacheHitZoom: (n) => `${n} points · 90–100% expanded`,
-    badgeReqBar: (n) => `${n} reqs · Density`,
-    idleFolded: (n) => `${n} idle gaps folded`,
+    badgePoints: (n) => `${n} points`,
+    badgeTimed: (n) => `${n} timed`,
+    badgeReqs: (n) => `${n} reqs`,
     avgRef: (v) => `Avg ${v}`,
     avgRefTtft: (v) => `Avg TTFT ${v}`,
     avgRefDur: (v) => `Avg Dur ${v}`,
@@ -2512,14 +2502,9 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
     let badgeText = "";
-    if (metric === "cache_hit") {
-      badgeText = state.cacheYScale === "zoom" ? tr.badgeCacheHitZoom(activePointCount) : tr.badgeCacheHit(activePointCount);
-    } else if (metric === "ttft_ms" && state.latencyMode === "dual") {
-      badgeText = tr.badgeLatencyDual(activePointCount);
-    } else if (isInstant) badgeText = tr.badgeInstant(activePointCount);
-    else if (metric === "requests" && state.chartType === "bar") badgeText = tr.badgeReqBar(activePointCount);
-    else if (state.chartType === "bar" || (supportsPerCallToggle && state.additiveMode === "per_call")) badgeText = tr.badgePerCall(activePointCount);
-    else badgeText = tr.badgeCumulative(activePointCount);
+    if (metric === "speed" || metric === "ttft_ms") badgeText = tr.badgeTimed(activePointCount);
+    else if (metric === "requests") badgeText = tr.badgeReqs(activePointCount);
+    else badgeText = tr.badgePoints(activePointCount);
 
     const breakdownHtml = sortedItems.length
       ? sortedItems
@@ -2775,16 +2760,10 @@ export function createUsageDashboard(mount, adapter) {
     if (pillEl) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
-      if (metric === "cache_hit") {
-        modeLabel = state.cacheYScale === "zoom" ? tr.badgeCacheHitZoom(M) : tr.badgeCacheHit(M);
-      } else if (isDualLatency) {
-        modeLabel = tr.badgeLatencyDual(M);
-      } else if (isInstant) modeLabel = tr.badgeInstant(M);
-      else if (metric === "requests" && state.chartType === "bar") modeLabel = tr.badgeReqBar(M);
-      else if (state.chartType === "bar" || ((metric === "tokens" || metric === "cost") && state.additiveMode === "per_call")) modeLabel = tr.badgePerCall(M);
-      else modeLabel = tr.badgeCumulative(M);
-      const foldSuffix = isActiveScale && breaks.length > 0 ? ` · ${esc(tr.idleFolded(breaks.length))}` : "";
-      pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)}${foldSuffix}`;
+      if (metric === "speed" || metric === "ttft_ms") modeLabel = tr.badgeTimed(M);
+      else if (metric === "requests") modeLabel = tr.badgeReqs(M);
+      else modeLabel = tr.badgePoints(M);
+      pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)}`;
     }
 
     // Build per-model typed series using shared globalPx
