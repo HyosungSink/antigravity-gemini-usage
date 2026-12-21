@@ -757,8 +757,8 @@ button {
 }
 
 .fuel-svg {
-  width: 26px;
-  height: 26px;
+  width: 34px;
+  height: 34px;
   flex: none;
   display: block;
 }
@@ -2643,14 +2643,14 @@ table.req-table tr.detail-row td {
     gap: 2.5px;
   }
   .fuel-svg {
-    width: 24px;
-    height: 24px;
+    width: 32px;
+    height: 32px;
   }
   .quota-fuel-pct {
-    font-size: 10.5px;
+    font-size: 11px;
   }
   .quota-fuel-win {
-    font-size: 9px;
+    font-size: 9.5px;
   }
 }
 
