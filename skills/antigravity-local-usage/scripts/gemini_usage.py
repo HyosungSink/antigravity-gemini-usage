@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
@@ -138,7 +139,7 @@ DRIVE_SYNC_STATE_VERSION = 1
 DRIVE_SYNC_TIMEOUT_SEC = 45
 DRIVE_SYNC_BACKOFF_MIN_SEC = 300
 DRIVE_SYNC_BACKOFF_MAX_SEC = 1800
-DRIVE_SYNC_RETRY_DELAYS: tuple[float, ...] = (1.5, 3.5)
+DRIVE_SYNC_RETRY_DELAYS: tuple[float, ...] = (2.0,)
 DRIVE_SYNC_FOLDER_DEFAULT = "AntigravityGeminiUsage"
 DRIVE_SYNC_SCHEMA_VERSION = 2
 SAFE_SYNC_IDENT_RE = re.compile(r"[^A-Za-z0-9._() /+-]+")
@@ -1689,10 +1690,51 @@ def _records_activity_sig(records: list[dict[str, Any]]) -> str:
     return f"{len(records)}:{round(max_ts, 3)}"
 
 
+@contextmanager
+def _cross_process_lock(name: str, non_blocking: bool = True):
+    """Best-effort POSIX cross-process lock to prevent Antigravity MCP + Magpie duplicate CLI calls."""
+    root = _usage_cache_dir()
+    if root is None:
+        yield True
+        return
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        yield True
+        return
+    lock_path = root / f".{name}.lock"
+    handle = None
+    acquired = False
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+", encoding="utf-8")
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+        try:
+            fcntl.flock(handle.fileno(), flags)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    except OSError:
+        yield True
+    finally:
+        if handle is not None:
+            if acquired:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def _quota_reset_passed(raw: dict[str, Any], now_ts: float) -> bool:
     if raw.get("status") != "ok":
         return False
-    fetched_ts = float(raw.get("fetched_at") or 0)
+    # Use max(fetched_at, last_attempt_at) so a failed attempt after reset_time NEVER bypasses backoff!
+    last_check_ts = max(float(raw.get("fetched_at") or 0), float(raw.get("last_attempt_at") or 0))
     for g in raw.get("groups") or []:
         if not isinstance(g, dict):
             continue
@@ -1708,13 +1750,14 @@ def _quota_reset_passed(raw: dict[str, Any], now_ts: float) -> bool:
             rt = parse_time(reset_str)
             if rt is not None:
                 rt_ts = rt.timestamp()
-                if rt_ts <= now_ts and fetched_ts < rt_ts:
+                if rt_ts <= now_ts and last_check_ts < rt_ts:
                     return True
     return False
 
 
 def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> dict[str, Any]:
-    """Safely query server quota via official `agy usage --json` with multi-device periodic refresh & history ledger."""
+    """Safely query server quota via official `agy usage --json` with multi-device periodic refresh & cross-process lock."""
+    global _QUOTA_MEM_CACHE
     now_ts = time.time()
     cached = _read_raw_quota_cache()
     eff_sig = (activity_sig or "").strip()
@@ -1730,92 +1773,123 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
         if not decorated["needs_refresh"]:
             return decorated
 
-    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
-    agy_bin = _find_agy_binary()
-    if not agy_bin:
-        result: dict[str, Any] = {
-            "version": QUOTA_CACHE_VERSION,
-            "status": "unavailable",
-            "reason": "cli_missing",
-            "source": "agy_cli",
-            "fetched_at": round(now_ts, 3),
-            "fetched_at_iso": now_iso,
-            "last_attempt_at": round(now_ts, 3),
-            "ttl_sec": QUOTA_UNAVAIL_TTL_SEC,
-            "activity_sig": eff_sig,
-            "groups": [],
-        }
-        _write_quota_cache(result)
-        return _decorate_quota_snapshot(result, now_ts)
+    with _cross_process_lock("quota", non_blocking=not force) as locked:
+        if not locked:
+            # Another local process (e.g. Magpie or MCP) is already querying `agy usage` right now.
+            _QUOTA_MEM_CACHE = (None, None)
+            latest = _read_raw_quota_cache()
+            if latest is not None:
+                dec = _decorate_quota_snapshot(latest, time.time())
+                dec["needs_refresh"] = False
+                return dec
+            return {
+                "version": QUOTA_CACHE_VERSION,
+                "status": "ok",
+                "source": "agy_cli",
+                "fetched_at": 0,
+                "last_attempt_at": round(time.time(), 3),
+                "ttl_sec": quota_ttl,
+                "groups": [],
+                "stale": True,
+                "needs_refresh": False,
+                "in_progress": True,
+            }
 
-    t0 = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            [agy_bin, "usage", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=QUOTA_TIMEOUT_SEC,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-        elapsed_ms = round((time.perf_counter() - t0) * 1000)
-        parsed = _parse_agy_usage_output(proc.stdout or "", proc.stderr or "", proc.returncode)
-    except subprocess.TimeoutExpired:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000)
-        parsed = {"status": "error", "reason": "timeout", "message": "agy usage timed out", "groups": []}
-    except OSError as exc:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000)
-        parsed = {"status": "error", "reason": "exec_error", "message": str(exc)[:240], "groups": []}
+        # Re-read disk cache after acquiring lock in case a sibling process just finished!
+        _QUOTA_MEM_CACHE = (None, None)
+        now_ts = time.time()
+        cached = _read_raw_quota_cache()
+        if not force and cached is not None:
+            decorated = _decorate_quota_snapshot(cached, now_ts)
+            if not decorated["needs_refresh"]:
+                return decorated
 
-    done_ts = time.time()
-    done_iso = datetime.now().astimezone().isoformat(timespec="seconds")
-    if parsed.get("status") == "ok":
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        agy_bin = _find_agy_binary()
+        if not agy_bin:
+            result: dict[str, Any] = {
+                "version": QUOTA_CACHE_VERSION,
+                "status": "unavailable",
+                "reason": "cli_missing",
+                "source": "agy_cli",
+                "fetched_at": round(now_ts, 3),
+                "fetched_at_iso": now_iso,
+                "last_attempt_at": round(now_ts, 3),
+                "ttl_sec": QUOTA_UNAVAIL_TTL_SEC,
+                "activity_sig": eff_sig,
+                "groups": [],
+            }
+            _write_quota_cache(result)
+            return _decorate_quota_snapshot(result, now_ts)
+
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                [agy_bin, "usage", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=QUOTA_TIMEOUT_SEC,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000)
+            parsed = _parse_agy_usage_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+        except subprocess.TimeoutExpired:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000)
+            parsed = {"status": "error", "reason": "timeout", "message": "agy usage timed out", "groups": []}
+        except OSError as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000)
+            parsed = {"status": "error", "reason": "exec_error", "message": str(exc)[:240], "groups": []}
+
+        done_ts = time.time()
+        done_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        if parsed.get("status") == "ok":
+            result = {
+                "version": QUOTA_CACHE_VERSION,
+                "status": "ok",
+                "source": "agy_cli",
+                "fetched_at": round(done_ts, 3),
+                "fetched_at_iso": done_iso,
+                "last_attempt_at": round(done_ts, 3),
+                "ttl_sec": quota_ttl,
+                "elapsed_ms": elapsed_ms,
+                "activity_sig": eff_sig,
+                "description": parsed.get("description", ""),
+                "summary_text": parsed.get("summary_text", ""),
+                "groups": parsed.get("groups", []),
+                "stale": False,
+            }
+            _write_quota_cache(result)
+            record_quota_snapshot(result)
+            return _decorate_quota_snapshot(result, done_ts)
+
+        # On transient failure, keep last good cached quota snapshot intact with a stale flag & retry backoff.
+        if parsed.get("status") == "error" and cached and cached.get("status") == "ok" and (cached.get("groups") or cached.get("summary_text")):
+            preserved = dict(cached)
+            preserved["last_attempt_at"] = round(done_ts, 3)
+            preserved["ttl_sec"] = QUOTA_FAIL_TTL_SEC
+            preserved["last_error"] = parsed.get("reason", "error")
+            preserved["stale"] = True
+            _write_quota_cache(preserved)
+            return _decorate_quota_snapshot(preserved, done_ts)
+
+        ttl_sec = QUOTA_UNAVAIL_TTL_SEC if parsed.get("status") == "unavailable" else QUOTA_FAIL_TTL_SEC
         result = {
             "version": QUOTA_CACHE_VERSION,
-            "status": "ok",
+            "status": parsed.get("status", "error"),
+            "reason": parsed.get("reason", "error"),
+            "message": parsed.get("message", ""),
             "source": "agy_cli",
             "fetched_at": round(done_ts, 3),
             "fetched_at_iso": done_iso,
             "last_attempt_at": round(done_ts, 3),
-            "ttl_sec": quota_ttl,
+            "ttl_sec": ttl_sec,
             "elapsed_ms": elapsed_ms,
             "activity_sig": eff_sig,
-            "description": parsed.get("description", ""),
-            "summary_text": parsed.get("summary_text", ""),
-            "groups": parsed.get("groups", []),
-            "stale": False,
+            "groups": [],
         }
         _write_quota_cache(result)
-        record_quota_snapshot(result)
         return _decorate_quota_snapshot(result, done_ts)
-
-    # On transient failure, keep last good cached quota snapshot intact with a stale flag & retry backoff.
-    if parsed.get("status") == "error" and cached and cached.get("status") == "ok" and (cached.get("groups") or cached.get("summary_text")):
-        preserved = dict(cached)
-        preserved["last_attempt_at"] = round(done_ts, 3)
-        preserved["ttl_sec"] = QUOTA_FAIL_TTL_SEC
-        preserved["last_error"] = parsed.get("reason", "error")
-        preserved["stale"] = True
-        _write_quota_cache(preserved)
-        return _decorate_quota_snapshot(preserved, done_ts)
-
-    ttl_sec = QUOTA_UNAVAIL_TTL_SEC if parsed.get("status") == "unavailable" else QUOTA_FAIL_TTL_SEC
-    result = {
-        "version": QUOTA_CACHE_VERSION,
-        "status": parsed.get("status", "error"),
-        "reason": parsed.get("reason", "error"),
-        "message": parsed.get("message", ""),
-        "source": "agy_cli",
-        "fetched_at": round(done_ts, 3),
-        "fetched_at_iso": done_iso,
-        "last_attempt_at": round(done_ts, 3),
-        "ttl_sec": ttl_sec,
-        "elapsed_ms": elapsed_ms,
-        "activity_sig": eff_sig,
-        "groups": [],
-    }
-    _write_quota_cache(result)
-    return _decorate_quota_snapshot(result, done_ts)
 
 
 def _find_gdrive_binary() -> tuple[str | None, str]:
@@ -1894,8 +1968,13 @@ def _classify_gdrive_error(stdout: str, stderr: str, returncode: int) -> tuple[s
     return "error", raw_msg[:260]
 
 
-def _run_gdrive(gdrive_bin: str, args: list[str], timeout: int = DRIVE_SYNC_TIMEOUT_SEC) -> tuple[int, str, str]:
-    delays = () if os.environ.get("ANTIGRAVITY_GDRIVE_NO_RETRY") == "1" else DRIVE_SYNC_RETRY_DELAYS
+def _run_gdrive(
+    gdrive_bin: str,
+    args: list[str],
+    timeout: int = DRIVE_SYNC_TIMEOUT_SEC,
+    allow_retry: bool = False,
+) -> tuple[int, str, str]:
+    delays = () if (not allow_retry or os.environ.get("ANTIGRAVITY_GDRIVE_NO_RETRY") == "1") else DRIVE_SYNC_RETRY_DELAYS
     attempts = 1 + len(delays)
     last_res = (127, "", "")
     for idx in range(attempts):
@@ -2005,6 +2084,7 @@ def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
         "last_sync_at": last_sync_at,
         "last_sync_iso": str(raw.get("last_sync_iso") or ""),
         "last_attempt_at": last_attempt_at,
+        "backoff_until": round(backoff_until, 3) if backoff_until > 0 else 0.0,
         "age_sec": age_sec,
         "backoff_remaining_sec": backoff_remaining,
         "needs_sync": needs_sync,
@@ -2398,21 +2478,23 @@ def _build_local_sync_artifacts(
         artifacts[f"quota_{device_id}.jsonl.gz"] = (q_gz, q_sha, "application/gzip")
 
     plat = _sanitize_sync_ident(f"{platform.system()}-{platform.machine()}".strip("-"), 48, "unknown")
-    stable_manifest_core = {
+    # Hash only structural device identity fields (not volatile record/snapshot counts) so
+    # `device_<id>.json` is uploaded once per device / rename / new month, cutting write calls ~33%.
+    stable_manifest_sig_core = {
         "v": DRIVE_SYNC_SCHEMA_VERSION,
         "device_id": device_id,
         "device_name": device_name,
         "platform": plat,
-        "records_count": len(records),
-        "quota_snapshots": len(quota_history),
         "months": months,
     }
     manifest_sig = hashlib.sha256(
-        json.dumps(stable_manifest_core, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        json.dumps(stable_manifest_sig_core, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
     now_ts = time.time()
     manifest_body = {
-        **stable_manifest_core,
+        **stable_manifest_sig_core,
+        "records_count": len(records),
+        "quota_snapshots": len(quota_history),
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "updated_ts": round(now_ts, 3),
     }
@@ -2422,7 +2504,8 @@ def _build_local_sync_artifacts(
 
 
 def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> dict[str, Any]:
-    """Conflict-free per-device sync over official `gdrive` CLI (upload own shards, mirror peers)."""
+    """Conflict-free per-device sync over official `gdrive` CLI with cross-process lock & backoff."""
+    global _DRIVE_SYNC_STATE_CACHE
     now_ts = time.time()
     cfg = load_ui_settings()
     enabled = bool(cfg.get("drive_sync_enabled", True))
@@ -2467,6 +2550,57 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
     ):
         return read_drive_sync_status(now_ts)
 
+    with _cross_process_lock("drive-sync", non_blocking=not force) as locked:
+        if not locked:
+            _DRIVE_SYNC_STATE_CACHE = (None, None)
+            st = read_drive_sync_status(time.time())
+            st["needs_sync"] = False
+            st["in_progress"] = True
+            return st
+
+        # Re-read disk state after acquiring lock in case a sibling process just synced!
+        _DRIVE_SYNC_STATE_CACHE = (None, None)
+        now_ts = time.time()
+        prev_state = _read_raw_drive_sync_state() or {
+            "version": DRIVE_SYNC_STATE_VERSION,
+            "uploaded_hashes": {},
+            "remote_files": {},
+            "consecutive_failures": 0,
+        }
+        backoff_until = float(prev_state.get("backoff_until") or 0)
+        if not force and backoff_until > now_ts:
+            return read_drive_sync_status(now_ts)
+        last_attempt = float(prev_state.get("last_attempt_at") or 0)
+        if (
+            not force
+            and prev_state.get("status") == "ok"
+            and prev_state.get("folder_name") == folder_name
+            and interval_sec > 0
+            and last_attempt > 0
+            and (now_ts - last_attempt) < interval_sec
+        ):
+            return read_drive_sync_status(now_ts)
+
+        return _sync_google_drive_locked(
+            gdrive_bin=gdrive_bin,
+            bin_mode=bin_mode,
+            cfg=cfg,
+            folder_name=folder_name,
+            prev_state=prev_state,
+            allow_retry=force,
+            store=store,
+        )
+
+
+def _sync_google_drive_locked(
+    gdrive_bin: str,
+    bin_mode: str,
+    cfg: dict[str, Any],
+    folder_name: str,
+    prev_state: dict[str, Any],
+    allow_retry: bool,
+    store: UsageStore | None = None,
+) -> dict[str, Any]:
     def _fail(status_kind: str, reason: str, message: str) -> dict[str, Any]:
         done_ts = time.time()
         fails = int(prev_state.get("consecutive_failures") or 0) + 1
@@ -2496,7 +2630,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
     remote_list: list[dict[str, Any]] | None = None
 
     if folder_id:
-        rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "200", "--json"])
+        rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "200", "--json"], allow_retry=allow_retry)
         if rc == 0:
             parsed = _parse_gdrive_json_output(out)
             if isinstance(parsed, list):
@@ -2514,6 +2648,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
         rc, out, err = _run_gdrive(
             gdrive_bin,
             ["readonly", "search", "--name-exact", folder_name, "--type", "folder", "--json"],
+            allow_retry=allow_retry,
         )
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
@@ -2527,7 +2662,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
                     break
 
     if not folder_id:
-        rc, out, err = _run_gdrive(gdrive_bin, ["mutate", "mkdir", folder_name, "--json"])
+        rc, out, err = _run_gdrive(gdrive_bin, ["mutate", "mkdir", folder_name, "--json"], allow_retry=allow_retry)
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             return _fail(err_kind, err_kind, err_msg)
@@ -2543,7 +2678,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
         remote_list = []
 
     if remote_list is None:
-        rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "200", "--json"])
+        rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "200", "--json"], allow_retry=allow_retry)
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             return _fail(err_kind, err_kind, err_msg)
@@ -2606,7 +2741,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
                 args = ["mutate", "update", str(remote_entry["id"]), str(local_file), "--mime-type", mime_type, "--json"]
             else:
                 args = ["mutate", "upload", str(local_file), "--parent", folder_id, "--mime-type", mime_type, "--json"]
-            rc, out, err = _run_gdrive(gdrive_bin, args)
+            rc, out, err = _run_gdrive(gdrive_bin, args, allow_retry=allow_retry)
             if rc != 0:
                 err_kind, err_msg = _classify_gdrive_error(out, err, rc)
                 # Persist partial progress so completed uploads aren't redone next time
@@ -2649,7 +2784,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
             fd, tmp_dl = tempfile.mkstemp(prefix=".peer-", suffix=".tmp", dir=str(peers_dir))
             os.close(fd)
             try:
-                rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "download", rem_id, "--out", tmp_dl])
+                rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "download", rem_id, "--out", tmp_dl], allow_retry=allow_retry)
                 if rc != 0:
                     try:
                         os.unlink(tmp_dl)

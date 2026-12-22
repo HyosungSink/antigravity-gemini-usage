@@ -1350,10 +1350,45 @@ class UsageTests(unittest.TestCase):
                 self.assertFalse(failed["needs_refresh"])
                 self.assertEqual(int(count_file.read_text()), 3)
 
-                # Non-forced call during backoff does NOT re-invoke agy
+                # Non-forced call during backoff does NOT re-invoke agy — even when reset_time is in the past!
+                qpath = module._quota_cache_file_path()
+                raw_past = json.loads(qpath.read_text(encoding="utf-8"))
+                for g in raw_past["groups"]:
+                    for b in g["buckets"]:
+                        if b.get("reset_time"):
+                            b["reset_time"] = "2020-01-01T00:00:00Z"
+                raw_past["fetched_at"] = 1577800000.0  # older than reset_time, while last_attempt_at is NOW!
+                qpath.write_text(json.dumps(raw_past), encoding="utf-8")
+                module._QUOTA_MEM_CACHE = (None, None)
+
                 backoff = module.fetch_server_quota(force=False, activity_sig="12:1700000700.0")
                 self.assertEqual(int(count_file.read_text()), 3)
                 self.assertTrue(backoff["stale"])
+                self.assertFalse(backoff["needs_refresh"])
+
+                # Cross-process file lock prevents sibling process from double-invoking agy
+                with module._cross_process_lock("quota", non_blocking=True) as got_lock:
+                    self.assertTrue(got_lock)
+                    raw_expired = json.loads(qpath.read_text(encoding="utf-8"))
+                    raw_expired["last_attempt_at"] -= 600
+                    qpath.write_text(json.dumps(raw_expired), encoding="utf-8")
+                    module._QUOTA_MEM_CACHE = (None, None)
+                    # Simulate sibling process attempting non-forced fetch while lock is held
+                    proc_res = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--quota"],
+                        capture_output=True,
+                        text=True,
+                        env={
+                            **os.environ,
+                            "ANTIGRAVITY_USAGE_CACHE_DIR": str(cache_dir),
+                            "ANTIGRAVITY_USAGE_SETTINGS_PATH": str(settings_file),
+                            "ANTIGRAVITY_AGY_BIN": str(fake_agy),
+                        },
+                        check=True,
+                    )
+                    locked_payload = json.loads(proc_res.stdout)
+                    self.assertFalse(locked_payload["needs_refresh"])
+                    self.assertEqual(int(count_file.read_text()), 3)
 
                 # MCP server exposes get_quota (<=60 chars), save_settings supports show_server_quota
                 mode_file.write_text("ok", encoding="utf-8")
@@ -1822,19 +1857,50 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(rep_peer["totals"]["requests"], 1)
                 self.assertEqual(rep_peer["requests"][0]["device_id"], "linux-work")
 
-                # 4. Rate-limit backoff & auth_required preserve cached peers
+                # 4. Adding a new local call updates ONLY the monthly shard, NOT device_<id>.json manifest!
+                with jf.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps({
+                            "step_index": 2,
+                            "source": "MODEL",
+                            "created_at": (t_local + timedelta(minutes=2)).isoformat(),
+                            "model": "gemini-4-neon-high",
+                            "input_tokens": 1000,
+                            "cache_read_tokens": 9000,
+                            "output_tokens": 200,
+                        }) + "\n"
+                    )
+                st_inc = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_inc["status"], "ok")
+                self.assertEqual(st_inc["stats"]["uploaded"], 1)  # Only monthly shard; device manifest skipped!
+                self.assertEqual(st_inc["stats"]["skipped_upload"], 1)
+
+                # 5. Rate-limit on auto sync (force=False) fails fast with 0 internal retries & preserves cached peers
                 drive_mode.write_text("rate_limit", encoding="utf-8")
-                st_rl = module.sync_google_drive(force=True, store=store)
+                os.environ.pop("ANTIGRAVITY_GDRIVE_NO_RETRY", None)
+                before_lines = len(drive_log.read_text(encoding="utf-8").splitlines())
+                # Reset last_attempt_at so non-forced auto sync actually runs
+                sstate_path = module._drive_sync_state_path()
+                raw_ss = json.loads(sstate_path.read_text(encoding="utf-8"))
+                raw_ss["last_attempt_at"] -= 1200
+                sstate_path.write_text(json.dumps(raw_ss), encoding="utf-8")
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+
+                st_rl = module.sync_google_drive(force=False, store=store)
+                after_lines = len(drive_log.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(after_lines - before_lines, 1)  # Strictly 1 gdrive call, 0 retries on auto sync!
                 self.assertEqual(st_rl["status"], "rate_limited")
                 self.assertGreater(st_rl["backoff_remaining_sec"], 0)
-                self.assertEqual(store.query_report("7d", "all", device="all")["totals"]["requests"], 2)
+                self.assertGreater(st_rl["backoff_until"], time.time())
+                self.assertEqual(store.query_report("7d", "all", device="all")["totals"]["requests"], 3)
 
+                os.environ["ANTIGRAVITY_GDRIVE_NO_RETRY"] = "1"
                 drive_mode.write_text("auth_error", encoding="utf-8")
                 st_auth = module.sync_google_drive(force=True, store=store)
                 self.assertEqual(st_auth["status"], "auth_required")
-                self.assertEqual(store.query_report("7d", "all", device="all")["totals"]["requests"], 2)
+                self.assertEqual(store.query_report("7d", "all", device="all")["totals"]["requests"], 3)
 
-                # 5. MCP server exposes sync_drive (<=60 chars) & persists new settings
+                # 6. MCP server exposes sync_drive (<=60 chars) & persists new settings
                 drive_mode.write_text("ok", encoding="utf-8")
                 mcp_env = dict(os.environ)
                 with subprocess.Popen(

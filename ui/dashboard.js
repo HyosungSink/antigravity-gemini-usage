@@ -1271,7 +1271,7 @@ export function createUsageDashboard(mount, adapter) {
     const recon = data.reconciliation || {};
     const reconSig = `${recon.snapshots_total ?? 0}:${recon.unaccounted_total ?? 0}:${(recon.series || []).map((s) => `${s.key}:${s.current_pct}:${s.interval_count}:${s.reconciled_cost}`).join(",")}`;
     const ds = data.drive_sync || {};
-    const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.backoff_remaining_sec || 0}`;
+    const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.backoff_until || 0}`;
     const devSig = `${data.device || "all"}:${(data.devices || []).map((d) => `${d.device_id}:${d.device_name}:${d.records}`).join(",")}`;
     return [
       data.period || "",
@@ -1365,14 +1365,15 @@ export function createUsageDashboard(mount, adapter) {
 
   function hasPassedQuotaReset(quota) {
     if (!quota || quota.status !== "ok" || !Array.isArray(quota.groups)) return false;
-    const fetchedMs = Number(quota.fetched_at || 0) * 1000;
+    // Check max(fetched_at, last_attempt_at) so a failed attempt after reset never bypasses backoff!
+    const checkedMs = Math.max(Number(quota.fetched_at || 0), Number(quota.last_attempt_at || 0)) * 1000;
     const nowMs = Date.now();
     for (const g of quota.groups) {
       for (const b of g.buckets || []) {
         const frac = Number(b.remaining_fraction ?? 1);
         if (frac >= 0.999 || !b.reset_time) continue;
         const resetMs = Date.parse(b.reset_time);
-        if (Number.isFinite(resetMs) && resetMs <= nowMs && fetchedMs < resetMs) {
+        if (Number.isFinite(resetMs) && resetMs <= nowMs && checkedMs < resetMs) {
           return true;
         }
       }
@@ -1531,8 +1532,9 @@ export function createUsageDashboard(mount, adapter) {
     if ((ds.status === "auth_required" || ds.status === "permission_required") && driveSyncAutoAttempted) {
       return false;
     }
-    if ((ds.backoff_remaining_sec || 0) > 0) return false;
     const nowSec = Date.now() / 1000;
+    const backoffUntil = Number(ds.backoff_until || 0);
+    if (backoffUntil > 0 ? backoffUntil > nowSec : (ds.backoff_remaining_sec || 0) > 0) return false;
     const lastAttempt = Number(ds.last_attempt_at || 0);
     if (lastAttempt > 0 && nowSec - lastAttempt < intervalSec) return false;
     return true;
@@ -1599,7 +1601,8 @@ export function createUsageDashboard(mount, adapter) {
     const ds = state.driveSync || state.data?.drive_sync;
     if (state.settings.drive_sync_enabled && adapter.syncDrive && dInt > 0 && ds?.cli_available && ds?.status !== "auth_required") {
       const dAttempt = Number(ds.last_attempt_at || 0);
-      const dRem = Math.max(20, (ds.backoff_remaining_sec || 0), dAttempt > 0 ? dInt - (nowSec - dAttempt) + 2 : 20);
+      const backoffRem = ds.backoff_until ? Math.max(0, Number(ds.backoff_until) - nowSec) : Number(ds.backoff_remaining_sec || 0);
+      const dRem = Math.max(20, backoffRem, dAttempt > 0 ? dInt - (nowSec - dAttempt) + 2 : 20);
       nextDelaySec = Math.min(nextDelaySec, dRem);
     }
     if (!Number.isFinite(nextDelaySec) || nextDelaySec > 3600) return;
