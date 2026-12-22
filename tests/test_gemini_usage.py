@@ -2392,6 +2392,163 @@ class UsageTests(unittest.TestCase):
                     else:
                         os.environ[k] = old
 
+    def test_idle_bracketed_calibration_settle_confirm_and_dual_curve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            old_env = {
+                k: os.environ.get(k)
+                for k in ("ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_USAGE_SETTINGS_PATH", "ANTIGRAVITY_DEVICE_ID")
+            }
+            try:
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-local"
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                # 1. Settings validation for reconcile_settle_sec (default 600s = 10 min)
+                self.assertEqual(module.DEFAULT_UI_SETTINGS["reconcile_settle_sec"], 600)
+                self.assertEqual(module._sanitize_ui_settings({})["reconcile_settle_sec"], 600)
+                self.assertEqual(module._sanitize_ui_settings({"reconcile_settle_sec": 300})["reconcile_settle_sec"], 300)
+                self.assertEqual(module._sanitize_ui_settings({"reconcile_settle_sec": 1800})["reconcile_settle_sec"], 1800)
+                self.assertEqual(module._sanitize_ui_settings({"reconcile_settle_sec": 45})["reconcile_settle_sec"], 600)
+                self.assertEqual(module._sanitize_ui_settings({"reconcile_settle_sec": True})["reconcile_settle_sec"], 600)
+
+                # 2. record_quota_snapshot: first flat confirmation after a real drop is recorded ONCE
+                t0 = 1797950000.0
+                mk_q = lambda ts, g5h: {
+                    "status": "ok",
+                    "fetched_at": ts,
+                    "fetched_at_iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "short_name": "Gemini",
+                        "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": g5h, "reset_time": "2026-12-23T06:00:00Z"}],
+                    }],
+                }
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0, 1.0), "mac-local", "MacBook"))
+                # Unchanged after initial baseline (no drop yet) -> skipped
+                self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 300, 1.0), "mac-local", "MacBook"))
+                # Real drop -> recorded
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 600, 0.96), "mac-local", "MacBook"))
+                # First flat confirmation >= 180s after drop -> recorded ONCE!
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 900, 0.96), "mac-local", "MacBook"))
+                # Subsequent flat poll (< 1800s heartbeat) -> skipped (no log bloat)
+                self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 1200, 0.96), "mac-local", "MacBook"))
+
+                # 3. Idle-bracketed calibration absorbs mid-burst billing lag into one clean episode
+                mk_snap = lambda ts, r: {
+                    "v": 1,
+                    "ts": ts,
+                    "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": "mac-local",
+                    "device_name": "MacBook",
+                    "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": r, "rt": "2026-12-23T06:00:00Z"}},
+                }
+                mk_rec = lambda ts, dur_ms, model, cost, rid: {
+                    "time": datetime.fromtimestamp(ts, timezone.utc),
+                    "ts": ts,
+                    "day": datetime.fromtimestamp(ts, timezone.utc).date().isoformat(),
+                    "agent": "Antigravity",
+                    "kind": "app",
+                    "conversation": f"c-{rid}",
+                    "step": 1,
+                    "model": model,
+                    "raw_model": f"{model}-high",
+                    "effort": "high",
+                    "input": 100_000,
+                    "output": 10_000,
+                    "cache_read": 500_000,
+                    "cache_write": 0,
+                    "cost": cost,
+                    "ttft_ms": 1000,
+                    "duration_ms": dur_ms,
+                    "speed": 100.0,
+                    "response": rid,
+                    "device_id": "mac-local",
+                    "device_name": "MacBook",
+                }
+                # Timeline:
+                # - t0       : 100.0% (clean start, no prior calls -> quiet)
+                # - t0+60    : call $25 (ends t0+65)
+                # - t0+295   : call $15 (ends t0+298, just 2s before snapshot t0+300 -> billing lags!)
+                # - t0+300   : 98.0%  (mid-burst, only $25 reflected so far -> raw $/1% = $20!)
+                # - t0+600   : 96.0%  (idle_before=302s < 600s -> still unsettled under 10m settle_sec!)
+                # - t0+920   : 96.0%  (idle_before=622s >= 600s AND flat 320s after t0+600 -> confirmed!)
+                # - t0+1500  : 96.0%  (end of quiet gap -> slides next start snug to t0+1500!)
+                # - t0+1560  : call $20 (ends t0+1565)
+                # - t0+1580  : 94.0%  (idle_before=15s < 600s -> active ongoing episode!)
+                snaps = [
+                    mk_snap(t0, 1.00),
+                    mk_snap(t0 + 300, 0.98),
+                    mk_snap(t0 + 600, 0.96),
+                    mk_snap(t0 + 920, 0.96),
+                    mk_snap(t0 + 1500, 0.96),
+                    mk_snap(t0 + 1580, 0.94),
+                ]
+                recs = [
+                    mk_rec(t0 + 60, 5000, "gemini-4-neon", 25.0, "r1"),
+                    mk_rec(t0 + 295, 3000, "gemini-4-hydrogen", 15.0, "r2"),
+                    mk_rec(t0 + 1560, 5000, "gemini-4-neon", 20.0, "r3"),
+                ]
+                recon = module.build_reconciliation(
+                    recs,
+                    snaps,
+                    [],
+                    None,
+                    "mac-local",
+                    "MacBook",
+                    device_names={"mac-local": "MacBook", "win-peer": "WindowsPC"},
+                    settle_sec=600,
+                    peer_watermarks={"win-peer": t0 + 500},
+                )
+                self.assertEqual(recon["settle_sec"], 600)
+                s = recon["series"][0]
+                cal = s["calibration_summary"]
+                # Episode 1 (100% -> 96%, $40, -4.0% = $10/1%) absorbed the noisy mid-burst lag cleanly!
+                # Episode 2 (96% -> 94%, $20, -2.0%) is still active/unsettled!
+                self.assertEqual(cal["mode"], "calibrated")
+                self.assertEqual(cal["calibrated_count"], 1)
+                self.assertEqual(cal["active_count"], 1)
+                self.assertAlmostEqual(cal["calibrated_drop_pct"], 4.0, places=2)
+                self.assertAlmostEqual(cal["calibrated_cost"], 40.0, places=3)
+                self.assertAlmostEqual(cal["calibrated_avg_cost_per_pct"], 10.0, places=3)
+                self.assertAlmostEqual(cal["calibrated_est_full_window_cost"], 1000.0, places=2)
+
+                # Episodes are newest-first: [active (96->94), calibrated (100->96)]
+                self.assertEqual(len(s["episodes"]), 2)
+                ep_active, ep_cal = s["episodes"][0], s["episodes"][1]
+                self.assertEqual(ep_active["calibration"], "active")
+                self.assertEqual(ep_active["start_ts"], round(t0 + 1500, 3))  # slid snug past flat quiet plateau!
+                self.assertEqual(ep_cal["calibration"], "calibrated")
+                self.assertEqual(ep_cal["right_anchor"], "confirmed")
+                self.assertEqual(ep_cal["sub_count"], 2)  # folded both raw drops (100->98 & 98->96)!
+                self.assertEqual(ep_cal["pending_peers"], ["WindowsPC"])
+                self.assertEqual(len(ep_cal["models"]), 2)
+                # Dual curve & quiet spans populated
+                self.assertGreaterEqual(len(s["cost_curve"]), 4)
+                self.assertAlmostEqual(s["cost_curve"][-1][1], 60.0, places=2)
+                self.assertGreaterEqual(len(s["quiet_spans"]), 1)
+                # Points carry anchor_kind & window cumulative cost (backwards-compatible indices 0..2)
+                self.assertEqual(len(s["points"][0]), 5)
+                self.assertEqual(s["points"][3][3], "confirmed")
+
+                # With settle_sec=180, t0+600 (idle_before=302s >= 180s) already closes the first episode
+                recon_fast = module.build_reconciliation(recs, snaps, [], None, "mac-local", "MacBook", settle_sec=180)
+                ep_cal_fast = recon_fast["series"][0]["episodes"][1]
+                self.assertEqual(ep_cal_fast["end_ts"], round(t0 + 600, 3))
+                self.assertEqual(ep_cal_fast["right_anchor"], "confirmed")  # peeked ahead to t0+920 flat confirmation!
+            finally:
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ only to enrich model and timing fields.
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -138,6 +138,9 @@ QUOTA_UNAVAIL_TTL_SEC = 600
 QUOTA_TIMEOUT_SEC = 25
 QUOTA_HISTORY_VERSION = 1
 QUOTA_HEARTBEAT_SEC = 1800
+QUOTA_SETTLE_CONFIRM_SEC = 180
+RECONCILE_SETTLE_DEFAULT_SEC = 600
+RECONCILE_SETTLE_ALLOWED = (180, 300, 600, 900, 1800)
 DRIVE_SYNC_STATE_VERSION = 1
 DRIVE_SYNC_TIMEOUT_SEC = 45
 DRIVE_SYNC_BACKOFF_MIN_SEC = 300
@@ -164,6 +167,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "semantic_colors": True,
     "show_server_quota": True,
     "quota_refresh_sec": 300,
+    "reconcile_settle_sec": RECONCILE_SETTLE_DEFAULT_SEC,
     "device_id": "",
     "device_name": "",
     "drive_sync_enabled": True,
@@ -1260,6 +1264,9 @@ def _sanitize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[
     qr = raw.get("quota_refresh_sec")
     if isinstance(qr, int) and not isinstance(qr, bool) and qr in QUOTA_REFRESH_ALLOWED:
         out["quota_refresh_sec"] = qr
+    rs = raw.get("reconcile_settle_sec")
+    if isinstance(rs, int) and not isinstance(rs, bool) and rs in RECONCILE_SETTLE_ALLOWED:
+        out["reconcile_settle_sec"] = rs
     if isinstance(raw.get("device_id"), str):
         did = raw["device_id"].strip().lower()
         if did == "" or DEVICE_ID_RE.match(did):
@@ -1709,12 +1716,26 @@ def _reset_time_shifted(rt_a: str, rt_b: str) -> bool:
     return abs((db - da).total_seconds()) > 300
 
 
+def _quota_buckets_differ(buckets_a: dict[str, Any], buckets_b: dict[str, Any]) -> bool:
+    if set(buckets_a.keys()) != set(buckets_b.keys()):
+        return True
+    for bk, bv in buckets_b.items():
+        prev_b = buckets_a.get(bk)
+        if prev_b is None:
+            return True
+        if abs(float(bv["r"]) - float(prev_b["r"])) >= 0.0005:
+            return True
+        if _reset_time_shifted(str(prev_b.get("rt") or ""), str(bv.get("rt") or "")):
+            return True
+    return False
+
+
 def record_quota_snapshot(
     quota_result: dict[str, Any],
     device_id: str | None = None,
     device_name: str | None = None,
 ) -> bool:
-    """Append a compact quota snapshot to quota-history.jsonl on change, reset, init, or heartbeat."""
+    """Append a compact quota snapshot to quota-history.jsonl on change, settle-confirm, reset, init, or heartbeat."""
     global _QUOTA_HISTORY_MEM_CACHE
     if not isinstance(quota_result, dict) or quota_result.get("status") != "ok":
         return False
@@ -1752,22 +1773,18 @@ def record_quota_snapshot(
             if ts < float(last["ts"]) - 1.0:
                 return False
             last_buckets = last.get("buckets") or {}
-            if set(last_buckets.keys()) != set(buckets.keys()):
+            if (ts - float(last["ts"])) >= QUOTA_HEARTBEAT_SEC:
                 should_append = True
-            elif (ts - float(last["ts"])) >= QUOTA_HEARTBEAT_SEC:
+            elif _quota_buckets_differ(last_buckets, buckets):
                 should_append = True
-            else:
-                for bk, bv in buckets.items():
-                    prev_b = last_buckets.get(bk)
-                    if prev_b is None:
-                        should_append = True
-                        break
-                    if abs(float(bv["r"]) - float(prev_b["r"])) >= 0.0005:
-                        should_append = True
-                        break
-                    if _reset_time_shifted(str(prev_b.get("rt") or ""), str(bv.get("rt") or "")):
-                        should_append = True
-                        break
+            elif (
+                len(existing) >= 2
+                and (ts - float(last["ts"])) >= QUOTA_SETTLE_CONFIRM_SEC
+                and _quota_buckets_differ(existing[-2].get("buckets") or {}, last_buckets)
+            ):
+                # Record a single flat confirmation point after a drop/reset so idle-bracketed
+                # calibration can verify that delayed server quota accounting has settled.
+                should_append = True
         if not should_append:
             return False
         try:
@@ -3244,6 +3261,38 @@ def _record_effective_ts(r: dict[str, Any]) -> float:
     return ts + (dur_ms / 1000.0) if dur_ms > 0 else ts
 
 
+def _downsample_cost_curve(curve: list[list[Any]], max_points: int = 260) -> list[list[Any]]:
+    if len(curve) <= max_points:
+        return curve
+    # Always preserve segment boundaries (reset starts/ends) and endpoints
+    keep_idx: set[int] = {0, len(curve) - 1}
+    for i in range(1, len(curve)):
+        if curve[i][2] != curve[i - 1][2]:
+            keep_idx.add(i - 1)
+            keep_idx.add(i)
+    budget = max(2, max_points - len(keep_idx))
+    step = max(1, len(curve) // budget)
+    for i in range(0, len(curve), step):
+        keep_idx.add(i)
+    ordered = sorted(keep_idx)
+    if len(ordered) > max_points:
+        # Thin interior points while preserving segment edges
+        essential = {0, len(curve) - 1}
+        for i in range(1, len(curve)):
+            if curve[i][2] != curve[i - 1][2]:
+                essential.add(i - 1)
+                essential.add(i)
+        non_ess = [i for i in ordered if i not in essential]
+        rem = max(0, max_points - len(essential))
+        if rem > 0 and non_ess:
+            stride = max(1, (len(non_ess) + rem - 1) // rem)
+            picked = non_ess[::stride][:rem]
+        else:
+            picked = []
+        ordered = sorted(essential.union(picked))
+    return [curve[i] for i in ordered]
+
+
 def build_reconciliation(
     all_merged_sorted: list[dict[str, Any]],
     local_quota_history: list[dict[str, Any]],
@@ -3252,10 +3301,30 @@ def build_reconciliation(
     local_device_id: str,
     local_device_name: str,
     device_names: dict[str, str] | None = None,
+    settle_sec: int = RECONCILE_SETTLE_DEFAULT_SEC,
+    peer_watermarks: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Align merged multi-device usage records against multi-device quota drop/reset intervals."""
+    """Align merged multi-device usage records against multi-device quota drops and idle-bracketed calibration episodes."""
+    try:
+        eff_settle_sec = int(settle_sec)
+    except (TypeError, ValueError):
+        eff_settle_sec = RECONCILE_SETTLE_DEFAULT_SEC
+    if eff_settle_sec < 60:
+        eff_settle_sec = RECONCILE_SETTLE_DEFAULT_SEC
+
     dev_name_map = dict(device_names or {})
     dev_name_map[local_device_id] = local_device_name
+
+    # Merge peer sync watermarks with any peer quota snapshots
+    eff_peer_watermarks: dict[str, float] = {}
+    for pid, wts in (peer_watermarks or {}).items():
+        if pid and pid != local_device_id and float(wts or 0) > 0:
+            eff_peer_watermarks[pid] = float(wts)
+    for snap in peer_quota_history:
+        pid = str(snap.get("device_id") or "")
+        sts = float(snap.get("ts") or 0)
+        if pid and pid != local_device_id and sts > eff_peer_watermarks.get(pid, 0.0):
+            eff_peer_watermarks[pid] = sts
 
     raw_snaps: list[dict[str, Any]] = []
     raw_snaps.extend(local_quota_history)
@@ -3320,28 +3389,69 @@ def build_reconciliation(
                 }
             )
 
-    # Pre-index merged records per group_key sorted by effective completion timestamp for O(log N) range queries
-    family_recs_cache: dict[str, tuple[list[dict[str, Any]], list[float]]] = {}
+    # Pre-index merged records per group_key sorted by effective completion timestamp for O(log N) range & quiet queries
+    family_recs_cache: dict[str, tuple[list[dict[str, Any]], list[float], list[float]]] = {}
 
-    def _get_family_records(group_key: str) -> tuple[list[dict[str, Any]], list[float]]:
+    def _get_family_index(group_key: str) -> tuple[list[dict[str, Any]], list[float], list[float]]:
         cached = family_recs_cache.get(group_key)
         if cached is not None:
             return cached
         filtered = [r for r in all_merged_sorted if _model_matches_quota_group(str(r.get("model") or ""), group_key)]
         filtered.sort(key=_record_effective_ts)
         ts_arr = [_record_effective_ts(r) for r in filtered]
-        family_recs_cache[group_key] = (filtered, ts_arr)
-        return filtered, ts_arr
+        n = len(filtered)
+        suffix_min_start = [0.0] * n
+        running_min = float("inf")
+        for idx_r in range(n - 1, -1, -1):
+            st_r = float(filtered[idx_r].get("ts") or 0)
+            if st_r < running_min:
+                running_min = st_r
+            suffix_min_start[idx_r] = running_min
+        family_recs_cache[group_key] = (filtered, ts_arr, suffix_min_start)
+        return filtered, ts_arr, suffix_min_start
 
     def _slice_records(group_key: str, start_ts_excl: float, end_ts_incl: float) -> list[dict[str, Any]]:
         if end_ts_incl <= start_ts_excl:
             return []
-        recs, ts_arr = _get_family_records(group_key)
+        recs, ts_arr, _ = _get_family_index(group_key)
         if not recs:
             return []
         lo = bisect_left(ts_arr, start_ts_excl + 1e-6)
         hi = bisect_left(ts_arr, end_ts_incl + 1e-6)
         return recs[lo:hi]
+
+    def _has_records(group_key: str, start_ts_excl: float, end_ts_incl: float) -> bool:
+        if end_ts_incl <= start_ts_excl:
+            return False
+        recs, ts_arr, _ = _get_family_index(group_key)
+        if not recs:
+            return False
+        lo = bisect_left(ts_arr, start_ts_excl + 1e-6)
+        hi = bisect_left(ts_arr, end_ts_incl + 1e-6)
+        return hi > lo
+
+    def _inspect_quiet_at(group_key: str, ts: float) -> tuple[bool, bool, float | None, float | None]:
+        """Return (is_quiet, in_flight, idle_before_sec, idle_after_sec) at timestamp ts."""
+        recs, ts_arr, suffix_min_start = _get_family_index(group_key)
+        if not recs:
+            return True, False, None, None
+        next_idx = bisect_right(ts_arr, ts)
+        prev_idx = next_idx - 1
+        idle_before = max(0.0, ts - ts_arr[prev_idx]) if prev_idx >= 0 else None
+        next_start = suffix_min_start[next_idx] if next_idx < len(recs) else None
+        in_flight = bool(next_start is not None and next_start <= ts)
+        idle_after = (0.0 if in_flight else (next_start - ts)) if next_start is not None else None
+        is_quiet = (not in_flight) and (idle_before is None or idle_before >= eff_settle_sec)
+        return is_quiet, in_flight, idle_before, idle_after
+
+    def _pending_peers_at(ts: float) -> list[str]:
+        if not eff_peer_watermarks:
+            return []
+        out_peers: list[str] = []
+        for pid, wts in eff_peer_watermarks.items():
+            if wts < ts - 60.0:
+                out_peers.append(dev_name_map.get(pid) or pid)
+        return out_peers
 
     series_out: list[dict[str, Any]] = []
     total_unaccounted = 0
@@ -3351,7 +3461,9 @@ def build_reconciliation(
         meta = series_meta[bk]
         g_key = meta["group_key"]
 
+        # Pass 1: Build raw snapshot-to-snapshot intervals & partition timeline into reset-delimited windows
         intervals: list[dict[str, Any]] = []
+        windows: list[dict[str, Any]] = [{"pts": [pts[0]], "reset_after": None, "reset_ts_after": None}]
         plateau_anchor = pts[0]
         plateau_points = [pts[0]]
 
@@ -3378,33 +3490,43 @@ def build_reconciliation(
 
             is_reset = diff >= 0.005 or rt_jumped or rt_passed
             if is_reset:
-                # If a reset happened strictly between prev and curr and curr is already <100%,
-                # split into a reset marker at prev_rt and a post-reset drop [prev_rt, curr]!
-                if (
+                has_mid_rt = bool(
                     prev_rt_dt is not None
                     and prev["ts"] < prev_rt_dt.timestamp() < curr["ts"]
-                    and curr["r"] < 0.9995
-                ):
+                )
+                if has_mid_rt and curr["r"] < 0.9995:
+                    assert prev_rt_dt is not None
                     rt_ts = prev_rt_dt.timestamp()
                     rt_iso = prev_rt_dt.astimezone().isoformat(timespec="seconds")
-                    intervals.append(
-                        {
-                            "kind": "reset",
-                            "start_ts": round(prev["ts"], 3),
-                            "end_ts": round(rt_ts, 3),
-                            "start_iso": prev["iso"],
-                            "end_iso": rt_iso,
-                            "from_pct": round(prev["r"] * 100, 1),
-                            "to_pct": 100.0,
-                            "drop_pct": 0.0,
-                            "status": "reset",
-                            "requests": 0,
-                            "tokens": 0,
-                            "cost": 0.0,
-                            "devices": [],
-                            "models": [],
-                        }
-                    )
+                    reset_ev = {
+                        "kind": "reset",
+                        "start_ts": round(prev["ts"], 3),
+                        "end_ts": round(rt_ts, 3),
+                        "start_iso": prev["iso"],
+                        "end_iso": rt_iso,
+                        "from_pct": round(prev["r"] * 100, 1),
+                        "to_pct": 100.0,
+                        "drop_pct": 0.0,
+                        "status": "reset",
+                        "requests": 0,
+                        "tokens": 0,
+                        "cost": 0.0,
+                        "devices": [],
+                        "models": [],
+                    }
+                    intervals.append(reset_ev)
+                    windows[-1]["reset_after"] = reset_ev
+                    windows[-1]["reset_ts_after"] = rt_ts
+                    reset_origin = {
+                        "ts": rt_ts,
+                        "iso": rt_iso,
+                        "r": 1.0,
+                        "rt": curr["rt"],
+                        "device_id": curr["device_id"],
+                        "device_name": curr["device_name"],
+                        "is_reset_origin": True,
+                    }
+                    windows.append({"pts": [reset_origin, curr], "reset_after": None, "reset_ts_after": None})
                     post_drop = round((1.0 - curr["r"]) * 100, 2)
                     if post_drop >= 0.05:
                         matched_recs = _slice_records(g_key, rt_ts, curr["ts"])
@@ -3418,34 +3540,54 @@ def build_reconciliation(
                                 "end_iso": curr["iso"],
                                 "from_pct": 100.0,
                                 "to_pct": round(curr["r"] * 100, 1),
+                                "from_pct_exact": 100.0,
+                                "to_pct_exact": round(curr["r"] * 100, 2),
                                 "drop_pct": post_drop,
                                 "sampled_by": curr["device_name"],
                                 **summary,
                             }
                         )
                 else:
-                    intervals.append(
-                        {
-                            "kind": "reset",
-                            "start_ts": round(prev["ts"], 3),
-                            "end_ts": round(curr["ts"], 3),
-                            "start_iso": prev["iso"],
-                            "end_iso": curr["iso"],
-                            "from_pct": round(prev["r"] * 100, 1),
-                            "to_pct": round(curr["r"] * 100, 1),
-                            "drop_pct": 0.0,
-                            "status": "reset",
-                            "requests": 0,
-                            "tokens": 0,
-                            "cost": 0.0,
-                            "devices": [],
-                            "models": [],
+                    reset_ev = {
+                        "kind": "reset",
+                        "start_ts": round(prev["ts"], 3),
+                        "end_ts": round(curr["ts"], 3),
+                        "start_iso": prev["iso"],
+                        "end_iso": curr["iso"],
+                        "from_pct": round(prev["r"] * 100, 1),
+                        "to_pct": round(curr["r"] * 100, 1),
+                        "drop_pct": 0.0,
+                        "status": "reset",
+                        "requests": 0,
+                        "tokens": 0,
+                        "cost": 0.0,
+                        "devices": [],
+                        "models": [],
+                    }
+                    intervals.append(reset_ev)
+                    windows[-1]["reset_after"] = reset_ev
+                    if has_mid_rt and prev_rt_dt is not None and _has_records(g_key, prev_rt_dt.timestamp(), curr["ts"]):
+                        rt_ts = prev_rt_dt.timestamp()
+                        rt_iso = prev_rt_dt.astimezone().isoformat(timespec="seconds")
+                        windows[-1]["reset_ts_after"] = rt_ts
+                        reset_origin = {
+                            "ts": rt_ts,
+                            "iso": rt_iso,
+                            "r": 1.0,
+                            "rt": curr["rt"],
+                            "device_id": curr["device_id"],
+                            "device_name": curr["device_name"],
+                            "is_reset_origin": True,
                         }
-                    )
+                        windows.append({"pts": [reset_origin, curr], "reset_after": None, "reset_ts_after": None})
+                    else:
+                        windows[-1]["reset_ts_after"] = curr["ts"]
+                        windows.append({"pts": [curr], "reset_after": None, "reset_ts_after": None})
                 plateau_anchor = curr
                 plateau_points = [curr]
                 continue
 
+            windows[-1]["pts"].append(curr)
             drop_frac = plateau_anchor["r"] - curr["r"]
             if drop_frac >= 0.0005:
                 drop_pct = round(drop_frac * 100, 2)
@@ -3471,6 +3613,8 @@ def build_reconciliation(
                         "end_iso": curr["iso"],
                         "from_pct": round(plateau_anchor["r"] * 100, 1),
                         "to_pct": round(curr["r"] * 100, 1),
+                        "from_pct_exact": round(plateau_anchor["r"] * 100, 2),
+                        "to_pct_exact": round(curr["r"] * 100, 2),
                         "drop_pct": drop_pct,
                         "sampled_by": curr["device_name"],
                         **summary,
@@ -3480,6 +3624,302 @@ def build_reconciliation(
                 plateau_points = [curr]
             else:
                 plateau_points.append(curr)
+
+        # Pass 2: Annotate anchor states per snapshot & build idle-bracketed calibration episodes
+        raw_drops_all = [iv for iv in intervals if iv["kind"] == "drop"]
+        episodes: list[dict[str, Any]] = []
+        pt_anchor_by_id: dict[int, str] = {}
+        pt_win_cost_by_id: dict[int, float] = {}
+        cost_curve_raw: list[list[Any]] = []
+
+        for w_idx, win in enumerate(windows):
+            w_pts = win["pts"]
+            has_following_reset = win["reset_after"] is not None
+            ann: list[dict[str, Any]] = []
+
+            for i_pt, wp in enumerate(w_pts):
+                if wp.get("is_reset_origin"):
+                    a_entry = {
+                        "pt": wp,
+                        "anchor": "reset",
+                        "is_clean": True,
+                        "in_flight": False,
+                        "idle_before": None,
+                        "idle_after": None,
+                    }
+                else:
+                    is_q, in_fl, idle_b, idle_a = _inspect_quiet_at(g_key, wp["ts"])
+                    if i_pt == 0 and w_idx > 0 and wp["r"] >= 0.9995 and not in_fl:
+                        anchor_kind = "reset"
+                        is_clean = True
+                    elif is_q:
+                        # Check for double-confirmed flat plateau inside this window with zero calls
+                        confirmed = False
+                        for k_prev in range(len(ann) - 1, -1, -1):
+                            prev_a = ann[k_prev]
+                            prev_p = prev_a["pt"]
+                            if abs(prev_p["r"] - wp["r"]) >= 0.0005:
+                                break
+                            if prev_a["in_flight"] or _has_records(g_key, prev_p["ts"], wp["ts"]):
+                                break
+                            if (wp["ts"] - prev_p["ts"]) >= QUOTA_SETTLE_CONFIRM_SEC:
+                                confirmed = True
+                                break
+                        anchor_kind = "confirmed" if confirmed else "quiet"
+                        is_clean = True
+                    else:
+                        anchor_kind = "active"
+                        is_clean = False
+                    a_entry = {
+                        "pt": wp,
+                        "anchor": anchor_kind,
+                        "is_clean": is_clean,
+                        "in_flight": in_fl,
+                        "idle_before": round(idle_b) if idle_b is not None else None,
+                        "idle_after": round(idle_a) if idle_a is not None else None,
+                    }
+                ann.append(a_entry)
+                if not wp.get("is_reset_origin"):
+                    pt_anchor_by_id[id(wp)] = a_entry["anchor"]
+
+            # Build window-local cumulative equivalent cost curve (resets to $0 at each quota window!)
+            seg_start_ts = w_pts[0]["ts"]
+            seg_end_ts = win["reset_ts_after"] if (has_following_reset and win["reset_ts_after"] is not None) else w_pts[-1]["ts"]
+            seg_end_ts = max(seg_end_ts, w_pts[-1]["ts"])
+            seg_recs = _slice_records(g_key, seg_start_ts, seg_end_ts)
+            seg_cum = 0.0
+            seg_last_t = seg_start_ts
+            cost_curve_raw.append([round(seg_start_ts * 1000), 0.0, w_idx])
+            seg_rec_eff: list[float] = []
+            seg_rec_cum: list[float] = []
+            for r in seg_recs:
+                c_start = max(seg_start_ts, float(r.get("ts") or 0))
+                c_end = _record_effective_ts(r)
+                if c_start - seg_last_t >= 120.0:
+                    cost_curve_raw.append([round(c_start * 1000), round(seg_cum, 4), w_idx])
+                c_val = float(r["cost"]) if r.get("cost") is not None else 0.0
+                seg_cum += c_val
+                cost_curve_raw.append([round(c_end * 1000), round(seg_cum, 4), w_idx])
+                seg_rec_eff.append(c_end)
+                seg_rec_cum.append(seg_cum)
+                seg_last_t = c_end
+            if seg_end_ts > seg_last_t + 1.0:
+                cost_curve_raw.append([round(seg_end_ts * 1000), round(seg_cum, 4), w_idx])
+
+            for wp in w_pts:
+                if wp.get("is_reset_origin"):
+                    continue
+                pos = bisect_right(seg_rec_eff, wp["ts"]) - 1
+                pt_win_cost_by_id[id(wp)] = round(seg_rec_cum[pos], 4) if pos >= 0 else 0.0
+
+            def _emit_episode(
+                start_a: dict[str, Any],
+                end_a: dict[str, Any],
+                right_anchor_eff: str,
+                right_clean_eff: bool,
+                is_open_tail: bool,
+                confirm_span_sec: int | None = None,
+            ) -> None:
+                sp = start_a["pt"]
+                ep = end_a["pt"]
+                drop_frac_ep = sp["r"] - ep["r"]
+                if drop_frac_ep < 0.0005:
+                    return
+                drop_pct_ep = round(drop_frac_ep * 100, 2)
+                ep_recs = _slice_records(g_key, sp["ts"], ep["ts"])
+                ep_summary = _summarize_interval_records(ep_recs, local_device_id, drop_pct_ep)
+                subs = [
+                    {
+                        "start_ts": iv["start_ts"],
+                        "end_ts": iv["end_ts"],
+                        "start_iso": iv["start_iso"],
+                        "end_iso": iv["end_iso"],
+                        "from_pct": iv["from_pct"],
+                        "to_pct": iv["to_pct"],
+                        "from_pct_exact": iv.get("from_pct_exact", iv["from_pct"]),
+                        "to_pct_exact": iv.get("to_pct_exact", iv["to_pct"]),
+                        "drop_pct": iv["drop_pct"],
+                        "requests": iv["requests"],
+                        "tokens": iv["tokens"],
+                        "cost": iv["cost"],
+                        "cost_per_pct": iv["cost_per_pct"],
+                        "status": iv["status"],
+                        "sampled_by": iv.get("sampled_by", ""),
+                    }
+                    for iv in raw_drops_all
+                    if iv["end_ts"] > sp["ts"] + 1e-3 and iv["end_ts"] <= ep["ts"] + 1e-3
+                ]
+                left_clean = bool(start_a["is_clean"])
+                if ep_summary["requests"] == 0:
+                    if left_clean and right_clean_eff:
+                        cal_grade = "unaccounted"
+                        ep_summary["status"] = "unaccounted"
+                    elif is_open_tail and not has_following_reset:
+                        cal_grade = "active"
+                    elif not left_clean and not right_clean_eff:
+                        cal_grade = "partial"
+                    else:
+                        cal_grade = "unaccounted"
+                        ep_summary["status"] = "unaccounted"
+                elif is_open_tail:
+                    cal_grade = "partial" if has_following_reset else "active"
+                elif left_clean and right_clean_eff:
+                    if right_anchor_eff == "confirmed" and start_a["anchor"] in ("confirmed", "reset"):
+                        cal_grade = "confirmed"
+                    else:
+                        cal_grade = "calibrated"
+                else:
+                    cal_grade = "partial"
+
+                episodes.append(
+                    {
+                        "kind": "drop",
+                        "start_ts": round(sp["ts"], 3),
+                        "end_ts": round(ep["ts"], 3),
+                        "start_iso": sp["iso"],
+                        "end_iso": ep["iso"],
+                        "from_pct": round(sp["r"] * 100, 1),
+                        "to_pct": round(ep["r"] * 100, 1),
+                        "from_pct_exact": round(sp["r"] * 100, 2),
+                        "to_pct_exact": round(ep["r"] * 100, 2),
+                        "drop_pct": drop_pct_ep,
+                        "calibration": cal_grade,
+                        "left_anchor": start_a["anchor"],
+                        "right_anchor": right_anchor_eff,
+                        "left_idle_sec": start_a["idle_before"],
+                        "right_idle_sec": end_a["idle_before"],
+                        "confirm_span_sec": confirm_span_sec,
+                        "small_drop": drop_pct_ep < 0.5,
+                        "sub_count": len(subs),
+                        "sub_intervals": subs,
+                        "pending_peers": _pending_peers_at(ep["ts"]),
+                        "sampled_by": ep["device_name"],
+                        **ep_summary,
+                    }
+                )
+
+            # Group snapshots inside window W into bracketed episodes
+            ep_start_idx = 0
+            i_cur = 1
+            while i_cur < len(ann):
+                start_a = ann[ep_start_idx]
+                cur_a = ann[i_cur]
+                drop_frac_w = start_a["pt"]["r"] - cur_a["pt"]["r"]
+                if drop_frac_w < 0.0005:
+                    if cur_a["is_clean"] and not _has_records(g_key, start_a["pt"]["ts"], cur_a["pt"]["ts"]):
+                        ep_start_idx = i_cur
+                    i_cur += 1
+                    continue
+
+                if cur_a["is_clean"]:
+                    # Peek ahead across zero-call flat plateau to upgrade to confirmed & tighten next start
+                    right_anchor_eff = cur_a["anchor"]
+                    confirm_span: int | None = None
+                    plateau_last = i_cur
+                    j_peek = i_cur + 1
+                    while j_peek < len(ann):
+                        pk = ann[j_peek]
+                        if abs(pk["pt"]["r"] - cur_a["pt"]["r"]) >= 0.0005:
+                            break
+                        if pk["in_flight"] or _has_records(g_key, cur_a["pt"]["ts"], pk["pt"]["ts"]):
+                            break
+                        if pk["anchor"] == "confirmed":
+                            right_anchor_eff = "confirmed"
+                            if confirm_span is None:
+                                confirm_span = round(pk["pt"]["ts"] - cur_a["pt"]["ts"])
+                        if pk["is_clean"]:
+                            plateau_last = j_peek
+                        j_peek += 1
+                    _emit_episode(
+                        start_a,
+                        cur_a,
+                        right_anchor_eff=right_anchor_eff,
+                        right_clean_eff=True,
+                        is_open_tail=False,
+                        confirm_span_sec=confirm_span,
+                    )
+                    ep_start_idx = plateau_last
+                    i_cur = plateau_last + 1
+                else:
+                    i_cur += 1
+
+            # Flush any trailing unsettled/open drop in this window
+            if ep_start_idx < len(ann) - 1:
+                start_a = ann[ep_start_idx]
+                last_a = ann[-1]
+                if start_a["pt"]["r"] - last_a["pt"]["r"] >= 0.0005:
+                    _emit_episode(
+                        start_a,
+                        last_a,
+                        right_anchor_eff=last_a["anchor"],
+                        right_clean_eff=bool(last_a["is_clean"]),
+                        is_open_tail=not bool(last_a["is_clean"]),
+                    )
+
+            if win["reset_after"] is not None:
+                episodes.append(dict(win["reset_after"]))
+
+        # Compute global quiet spans (>= settle_sec without any family call) inside [pts[0].ts, pts[-1].ts]
+        quiet_spans: list[list[int]] = []
+        t_min_s = pts[0]["ts"]
+        t_max_s = pts[-1]["ts"]
+        if t_max_s > t_min_s:
+            f_recs, f_eff, _ = _get_family_index(g_key)
+            # Find busy intervals overlapping [t_min_s - eff_settle_sec, t_max_s]
+            busy: list[tuple[float, float]] = []
+            lo_q = bisect_left(f_eff, t_min_s - eff_settle_sec)
+            for idx_q in range(lo_q, len(f_recs)):
+                r_q = f_recs[idx_q]
+                st_q = float(r_q.get("ts") or 0)
+                en_q = f_eff[idx_q]
+                if st_q > t_max_s:
+                    # Keep checking only if earlier start could exist? f_eff is sorted by end, so st_q might dip slightly; check bound
+                    if en_q > t_max_s + 3600:
+                        break
+                    continue
+                if en_q < t_min_s - eff_settle_sec:
+                    continue
+                busy.append((st_q, en_q))
+            busy.sort(key=lambda x: x[0])
+            merged_busy: list[list[float]] = []
+            for bs, be in busy:
+                if merged_busy and bs <= merged_busy[-1][1]:
+                    if be > merged_busy[-1][1]:
+                        merged_busy[-1][1] = be
+                else:
+                    merged_busy.append([bs, be])
+            if not merged_busy:
+                if (t_max_s - t_min_s) >= eff_settle_sec:
+                    quiet_spans.append([round(t_min_s * 1000), round(t_max_s * 1000)])
+            else:
+                # Leading quiet before first busy call
+                first_bs = merged_busy[0][0]
+                if first_bs > t_min_s:
+                    # Check true idle duration before first_bs using preceding call
+                    prev_idx_0 = bisect_left(f_eff, t_min_s - eff_settle_sec) - 1
+                    true_gap_start = f_eff[prev_idx_0] if prev_idx_0 >= 0 else (t_min_s - eff_settle_sec)
+                    if (first_bs - true_gap_start) >= eff_settle_sec:
+                        qs = max(t_min_s, true_gap_start)
+                        qe = min(t_max_s, first_bs)
+                        if qe > qs:
+                            quiet_spans.append([round(qs * 1000), round(qe * 1000)])
+                # Interior gaps between busy intervals
+                for bi in range(1, len(merged_busy)):
+                    gap_s = merged_busy[bi - 1][1]
+                    gap_e = merged_busy[bi][0]
+                    if (gap_e - gap_s) >= eff_settle_sec:
+                        qs = max(t_min_s, gap_s)
+                        qe = min(t_max_s, gap_e)
+                        if qe > qs:
+                            quiet_spans.append([round(qs * 1000), round(qe * 1000)])
+                # Trailing quiet after last busy call
+                last_be = merged_busy[-1][1]
+                if (t_max_s - last_be) >= eff_settle_sec:
+                    qs = max(t_min_s, last_be)
+                    if t_max_s > qs:
+                        quiet_spans.append([round(qs * 1000), round(t_max_s * 1000)])
+            if len(quiet_spans) > 80:
+                quiet_spans = quiet_spans[-80:]
 
         # Open tail since last quota snapshot (calls not yet reflected in a new drop)
         last_pt = pts[-1]
@@ -3510,16 +3950,41 @@ def build_reconciliation(
         avg_tokens_per_pct = round(rec_tokens / matched_drop_pct) if (matched_drop_pct > 0 and rec_tokens > 0) else None
         avg_output_per_pct = round(rec_output / matched_drop_pct) if (matched_drop_pct > 0 and rec_output > 0) else None
 
-        # Compact timeline points (max 300 points; keep start, end, and all change points first)
+        # Calibration summary across idle-bracketed episodes
+        ep_drops = [ep for ep in episodes if ep["kind"] == "drop"]
+        cal_eps = [ep for ep in ep_drops if ep["calibration"] in ("confirmed", "calibrated")]
+        cal_confirmed = [ep for ep in cal_eps if ep["calibration"] == "confirmed"]
+        cal_partial = [ep for ep in ep_drops if ep["calibration"] == "partial"]
+        cal_active = [ep for ep in ep_drops if ep["calibration"] == "active"]
+        cal_unacc = [ep for ep in ep_drops if ep["calibration"] == "unaccounted"]
+        cal_priced = [ep for ep in cal_eps if ep.get("cost_known", 0) > 0]
+        cal_drop_pct = round(sum(ep["drop_pct"] for ep in cal_eps), 2)
+        cal_priced_drop_pct = round(sum(ep["drop_pct"] for ep in cal_priced), 2)
+        cal_cost = round(sum(ep["cost"] for ep in cal_priced), 4)
+        cal_reqs = sum(ep["requests"] for ep in cal_eps)
+        cal_tokens = sum(ep["tokens"] for ep in cal_eps)
+        cal_avg_cpp = round(cal_cost / cal_priced_drop_pct, 4) if (cal_priced_drop_pct > 0 and cal_cost > 0) else None
+        cal_avg_tpp = round(cal_tokens / cal_drop_pct) if (cal_drop_pct > 0 and cal_tokens > 0) else None
+        range_vals = [
+            float(ep["cost_per_pct"])
+            for ep in cal_priced
+            if ep["drop_pct"] >= 0.5 and ep.get("cost_per_pct") is not None
+        ]
+        cal_mode = "calibrated" if cal_avg_cpp is not None else ("provisional" if avg_cost_per_pct is not None else "empty")
+
+        # Compact timeline points (max 300 points; keep start, end, anchors, and all change points first)
         if len(pts) > 300:
             step = max(1, len(pts) // 260)
             sampled_pts: list[dict[str, Any]] = []
             for i, p in enumerate(pts):
-                if i == 0 or i == len(pts) - 1 or abs(p["r"] - pts[i - 1]["r"]) >= 0.0005 or i % step == 0:
+                anc = pt_anchor_by_id.get(id(p), "active")
+                if i == 0 or i == len(pts) - 1 or abs(p["r"] - pts[i - 1]["r"]) >= 0.0005 or anc in ("confirmed", "quiet", "reset") or i % step == 0:
                     sampled_pts.append(p)
             chart_pts = sampled_pts[-300:]
         else:
             chart_pts = pts
+
+        cost_curve = _downsample_cost_curve(cost_curve_raw, max_points=260)
 
         series_out.append(
             {
@@ -3527,6 +3992,7 @@ def build_reconciliation(
                 "group_key": g_key,
                 "group_name": meta["group_name"],
                 "window": meta["window"],
+                "settle_sec": eff_settle_sec,
                 "snapshot_count": len(pts),
                 "current_pct": round(last_pt["r"] * 100, 1),
                 "current_reset_time": last_pt["rt"],
@@ -3548,6 +4014,27 @@ def build_reconciliation(
                 "avg_tokens_per_pct": avg_tokens_per_pct,
                 "est_full_window_tokens": round(avg_tokens_per_pct * 100) if avg_tokens_per_pct is not None else None,
                 "avg_output_per_pct": avg_output_per_pct,
+                "calibration_summary": {
+                    "settle_sec": eff_settle_sec,
+                    "mode": cal_mode,
+                    "episode_count": len(ep_drops),
+                    "calibrated_count": len(cal_eps),
+                    "confirmed_count": len(cal_confirmed),
+                    "partial_count": len(cal_partial),
+                    "active_count": len(cal_active),
+                    "unaccounted_count": len(cal_unacc),
+                    "calibrated_drop_pct": cal_drop_pct,
+                    "calibrated_priced_drop_pct": cal_priced_drop_pct,
+                    "calibrated_cost": cal_cost,
+                    "calibrated_requests": cal_reqs,
+                    "calibrated_tokens": cal_tokens,
+                    "calibrated_avg_cost_per_pct": cal_avg_cpp,
+                    "calibrated_est_full_window_cost": round(cal_avg_cpp * 100, 2) if cal_avg_cpp is not None else None,
+                    "calibrated_avg_tokens_per_pct": cal_avg_tpp,
+                    "cost_per_pct_min": round(min(range_vals), 4) if len(range_vals) >= 2 else None,
+                    "cost_per_pct_max": round(max(range_vals), 4) if len(range_vals) >= 2 else None,
+                    "range_sample_count": len(range_vals),
+                },
                 "since_last_change": {
                     "since_ts": round(plateau_anchor["ts"], 3),
                     "since_iso": plateau_anchor["iso"],
@@ -3556,12 +4043,25 @@ def build_reconciliation(
                     "cost": tail_summary["cost"],
                     "devices": tail_summary["devices"],
                 },
-                "points": [[round(p["ts"] * 1000), round(p["r"] * 100, 1), p["device_name"]] for p in chart_pts],
+                "points": [
+                    [
+                        round(p["ts"] * 1000),
+                        round(p["r"] * 100, 2),
+                        p["device_name"],
+                        pt_anchor_by_id.get(id(p), "active"),
+                        pt_win_cost_by_id.get(id(p), 0.0),
+                    ]
+                    for p in chart_pts
+                ],
+                "cost_curve": cost_curve,
+                "quiet_spans": quiet_spans,
+                "episodes": list(reversed(episodes[-120:])),
                 "intervals": list(reversed(intervals[-120:])),
             }
         )
 
     return {
+        "settle_sec": eff_settle_sec,
         "snapshots_total": len(merged_snaps),
         "local_snapshots": len(local_quota_history),
         "peer_snapshots": len(peer_quota_history),
@@ -4114,6 +4614,12 @@ class UsageStore:
             local_dev_id,
             local_dev_name,
             device_names={d["device_id"]: d["device_name"] for d in self._devices_summary},
+            settle_sec=int(ui_settings.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC),
+            peer_watermarks={
+                d["device_id"]: float(d.get("last_ts") or 0.0)
+                for d in self._devices_summary
+                if not d.get("is_local")
+            },
         )
         return serialize_report(
             data,

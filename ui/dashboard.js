@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   semantic_colors: true,
   show_server_quota: true,
   quota_refresh_sec: 300,
+  reconcile_settle_sec: 600,
   device_id: "",
   device_name: "",
   drive_sync_enabled: true,
@@ -105,6 +106,12 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     const qr = Number(raw.quota_refresh_sec);
     if (qr === 300 || qr === 600 || qr === 900) {
       out.quota_refresh_sec = qr;
+    }
+  }
+  if (raw.reconcile_settle_sec !== undefined && raw.reconcile_settle_sec !== null && typeof raw.reconcile_settle_sec !== "boolean") {
+    const rs = Number(raw.reconcile_settle_sec);
+    if (rs === 180 || rs === 300 || rs === 600 || rs === 900 || rs === 1800) {
+      out.reconcile_settle_sec = rs;
     }
   }
   if (typeof raw.device_id === "string") {
@@ -466,6 +473,8 @@ const I18N = {
       quotaRefreshLabel: "额度自动检查周期",
       quotaRefreshDesc: "仅在插件页面打开时定时检查服务端额度变化（无后台常驻任务），用于及时捕获其他设备引起的额度下降",
       quotaMin: (m) => `${m} 分钟`,
+      reconcileSettleLabel: "空白沉降静默阈值",
+      reconcileSettleDesc: "所有已同步设备连续无调用达到该时长后，才将此时额度快照视为已沉降的空白边界，用于夹逼校准并吸收官方计费延时（默认 10 分钟）",
       driveSyncLabel: "Google Drive 多设备云同步",
       driveSyncDesc: "通过官方 gdrive 插件 CLI 仅同步计量元数据（时间戳、模型、Token、估算费用、额度快照），绝不上传任何对话正文或提示词；按设备与月份分片写入，零冲突合并",
       driveFolderLabel: "云盘同步目录",
@@ -520,40 +529,73 @@ const I18N = {
       kpiCurrent: "当前剩余额度",
       kpiCurrentSub: (n) => `已记录 ${n} 个额度快照`,
       kpiTrackedDrop: "已追踪扣减",
-      kpiTrackedSub: (matched, unacc) => unacc > 0 ? `已对账 ${matched}% · 未匹配 ${unacc}%` : `全部 ${matched}% 已对齐调用记录`,
+      kpiTrackedSub: (matched, unacc, calDrop = 0, calCount = 0) => {
+        if (unacc > 0) return `已对账 ${matched}% · 未匹配 ${unacc}%`;
+        if (calCount > 0) return `已空白校准 ${calDrop}%（${calCount} 段）· 共对齐 ${matched}%`;
+        return `全部 ${matched}% 已对齐调用记录（待沉降闭合）`;
+      },
       kpiReconciled: "对账区间消耗",
       kpiReconciledSub: (reqs, tok) => `${reqs} 次请求 · ${tok} Token`,
-      kpiPerPct: "每 1% 额度折算",
-      kpiPerPctSub: (fullCost, tokPerPct) => `满窗估算 ≈ ${fullCost}${tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
+      kpiPerPct: "每 1% 参考折算",
+      kpiPerPctSub: (fullCost, tokPerPct, rangeStr = "") => `满窗估算 ≈ ${fullCost}${rangeStr ? ` · 区间 ${rangeStr}` : tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
+      kpiPerPctCaveatCal: (n) => `基于 ${n} 段空白夹逼校准 · 非线性/非精准值`,
+      kpiPerPctCaveatProv: (m) => `暂按未沉降段估算 · 非精准值（静默满 ${m}m 自动校准）`,
+      kpiPerPctTip: "不同模型、缓存命中率与服务端计费规则下，每 1% 额度未必等价于固定 API 美元费用；此处仅作参考量级，不代表精准折算。",
       kpiPerPctEmpty: "待采集下次下降",
       kpiPerPctEmptySub: "至少观察到 1 次额度下降后自动校准",
       tailNote: (reqs, tok, cost) => `距上次额度变化后，已累计 ${reqs} 次请求（${tok} Token · ${cost}），尚未触发下一次百分比变动`,
-      chartTitle: "额度变化与区间消耗曲线",
+      chartTitle: "额度变化与等价消耗曲线",
       chartLegendQuota: "剩余额度 %（左轴）",
-      chartLegendCost: "区间估算费用（右轴）",
+      chartLegendCost: "累计等价消耗（右轴）",
+      chartLegendQuiet: "空白沉降期",
       chartLegendUnacc: "未匹配扣减",
-      tableTitle: "额度变化对账明细",
+      tableTitle: "空白夹逼校准段",
+      tableMeta: (snaps, settleMin) => `${snaps} 个快照 · 静默阈值 ${settleMin} 分钟 · 点击展开过程快照与明细`,
       colWindow: "时间区间",
       colChange: "额度变化",
       colDevices: "涉及设备",
       colModels: "主要模型",
       colUsage: "请求 / Token",
-      colCost: "估算费用",
-      colPerPct: "每 1% 折算",
-      colStatus: "状态",
+      colCost: "等价消耗",
+      colPerPct: "每 1% 参考",
+      colStatus: "校准状态",
+      statusConfirmed: "双重沉降校准",
+      statusCalibrated: "空白夹逼校准",
+      statusPartial: "边界半校准",
+      statusActive: "进行中 · 未沉降",
       statusMatched: "已对账",
       statusUnaccounted: "疑似未同步设备",
       statusReset: "额度重置",
+      statusTipConfirmed: "起止两端均处于全设备静默空白期，且右端经后续持平快照二次确认已完全沉降，最大限度消除了官方计费延时错位",
+      statusTipCalibrated: "起止两端均处于全设备静默空白期，夹逼吸收了中途服务端计费延时与快照抖动",
+      statusTipPartial: "仅一端处于静默空白期（如开始采样时正在对话或中途遇到窗口重置），可能残留少量边界延时",
+      statusTipActive: (m) => `当前活跃对话段尚未进入静默空白期；全设备暂停满 ${m} 分钟后将自动闭合为校准段`,
+      smallDropTip: "本段扣减幅度 < 0.5%，受百分比小数四舍五入影响，每 1% 参考折算波动较大",
+      nonExactNote: "仅供参考 · 非精准等价",
+      anchorLabel: (a) => (a === "confirmed" ? "双重沉降锚点" : a === "quiet" ? "空白沉降锚点" : a === "reset" ? "窗口重置起点" : "活跃过程点"),
+      boundaryLeft: "左端边界",
+      boundaryRight: "右端边界",
+      idleDuration: (s) => (s == null ? "无前置调用" : s < 60 ? `静默 ${Math.round(s)}s` : s < 3600 ? `静默 ${Math.round(s / 60)}m` : `静默 ${(s / 3600).toFixed(1).replace(/\.0$/, "")}h`),
+      pendingPeersWarn: (peers) => `注意：同伴设备 ${peers.join("、")} 最近同步早于本段结束时间，若该期间其在离线使用，请在同步后复核`,
+      subIntervalsTitle: (n) => `段内折叠的原始过程快照（${n} 段）`,
+      subColTime: "快照时段",
+      subColDelta: "扣减",
+      subColUsage: "请求 / Token",
+      subColCost: "费用",
+      subColPerPct: "过程比值",
+      subColSampler: "采样设备",
+      tipCumCost: "窗口累计等价消耗",
+      tipAnchor: "快照类型",
       unaccountedTip: "该区间内服务端额度发生下降，但所有已同步设备均无对应模型调用记录，通常意味着另一台尚未安装或尚未同步的设备在此期间产生了消耗",
       resetDesc: (fromP, toP) => `窗口额度从 ${fromP}% 恢复至 ${toP}%`,
       emptyNoSnapTitle: "尚无额度快照记录",
       emptyNoSnapDesc: "点击右上角「采样额度」记录首个基准点。页面保持打开时，插件会按设定间隔（默认 5 分钟）自动采样并追踪额度变化。",
       emptyBaselineTitle: "已记录基准额度，等待下一次变化",
-      emptyBaselineDesc: "当本机或其他设备消耗额度使百分比下降（或窗口重置）时，这里会自动生成逐区间多设备对账明细与每 1% 额度折算值。",
+      emptyBaselineDesc: "当本机或其他设备消耗额度使百分比下降（或窗口重置）时，这里会自动按空白期夹逼合并校准段并绘制双曲线。",
       winLabel: (w) => (w === "5h" ? "5h 窗口" : w === "weekly" ? "周窗口" : w),
       detailDevices: "按设备拆分",
       detailModels: "按模型拆分",
-      detailMeta: (by, outTok) => `采样设备：${by} · 输出 Token：${outTok}`,
+      detailMeta: (by, outTok, subs) => `采样设备：${by} · 输出 Token：${outTok}${subs > 1 ? ` · 合并 ${subs} 条过程快照` : ""} · 折算值仅供参考，不代表每 1% 恒定等价`,
     },
   },
   en: {
@@ -783,6 +825,8 @@ const I18N = {
       quotaRefreshLabel: "Quota check interval",
       quotaRefreshDesc: "Periodic server quota polling while the dashboard is open (no OS daemon), catching consumption from other devices",
       quotaMin: (m) => `${m}m`,
+      reconcileSettleLabel: "Idle calibration window",
+      reconcileSettleDesc: "Minimum all-device quiet period before treating a quota snapshot as a settled boundary to absorb server billing lag (default 10m)",
       driveSyncLabel: "Google Drive multi-device sync",
       driveSyncDesc: "Uses the official gdrive CLI to sync strictly metering metadata (timestamps, models, tokens, cost, quota snapshots — zero prompt/response text) in conflict-free per-device monthly shards",
       driveFolderLabel: "Drive folder name",
@@ -837,40 +881,73 @@ const I18N = {
       kpiCurrent: "Current Remaining",
       kpiCurrentSub: (n) => `${n} quota snapshots recorded`,
       kpiTrackedDrop: "Tracked Consumption",
-      kpiTrackedSub: (matched, unacc) => unacc > 0 ? `${matched}% matched · ${unacc}% unaccounted` : `All ${matched}% reconciled`,
+      kpiTrackedSub: (matched, unacc, calDrop = 0, calCount = 0) => {
+        if (unacc > 0) return `${matched}% matched · ${unacc}% unaccounted`;
+        if (calCount > 0) return `${calDrop}% idle-calibrated (${calCount}) · ${matched}% matched`;
+        return `All ${matched}% aligned (awaiting quiet settle)`;
+      },
       kpiReconciled: "Reconciled Usage",
       kpiReconciledSub: (reqs, tok) => `${reqs} reqs · ${tok} tokens`,
-      kpiPerPct: "Implied Cost / 1%",
-      kpiPerPctSub: (fullCost, tokPerPct) => `Full window ≈ ${fullCost}${tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
+      kpiPerPct: "Ref. Cost / 1%",
+      kpiPerPctSub: (fullCost, tokPerPct, rangeStr = "") => `Full window ≈ ${fullCost}${rangeStr ? ` · range ${rangeStr}` : tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
+      kpiPerPctCaveatCal: (n) => `${n} idle-bracketed segment${n > 1 ? "s" : ""} · non-linear / approximate`,
+      kpiPerPctCaveatProv: (m) => `Provisional (unsettled) · approximate (calibrates after ${m}m idle)`,
+      kpiPerPctTip: "Each 1% of quota is not guaranteed to map linearly to a fixed API dollar amount across models, cache ratios, or server metering rules; treat this as an approximate reference only.",
       kpiPerPctEmpty: "Awaiting next drop",
       kpiPerPctEmptySub: "Calibrates automatically after the first tracked drop",
       tailNote: (reqs, tok, cost) => `Since last quota change: ${reqs} requests (${tok} tokens · ${cost}) not yet reflected in a % drop`,
-      chartTitle: "Quota Trajectory & Interval Consumption",
+      chartTitle: "Quota Trajectory & Equivalent Cost Curve",
       chartLegendQuota: "Remaining % (L)",
-      chartLegendCost: "Interval Est. Cost (R)",
-      chartLegendUnacc: "Unaccounted Drop",
-      tableTitle: "Quota Change Ledger",
+      chartLegendCost: "Cumulative Est. Cost (R)",
+      chartLegendQuiet: "Quiet gap",
+      chartLegendUnacc: "Unaccounted",
+      tableTitle: "Idle-Bracketed Calibration Segments",
+      tableMeta: (snaps, settleMin) => `${snaps} snapshots · ${settleMin}m settle window · Click row for raw snapshots & breakdown`,
       colWindow: "Time Window",
       colChange: "Quota Delta",
       colDevices: "Devices",
       colModels: "Top Models",
       colUsage: "Reqs / Tokens",
-      colCost: "Est. Cost",
-      colPerPct: "Per 1%",
-      colStatus: "Status",
+      colCost: "Equiv. Cost",
+      colPerPct: "Ref. / 1%",
+      colStatus: "Calibration",
+      statusConfirmed: "Double-Settled",
+      statusCalibrated: "Idle-Calibrated",
+      statusPartial: "Partial Boundary",
+      statusActive: "Active · Unsettled",
       statusMatched: "Matched",
       statusUnaccounted: "Unsynced Device?",
       statusReset: "Quota Reset",
+      statusTipConfirmed: "Both boundaries sit in all-device quiet gaps and the trailing edge was confirmed flat by a subsequent snapshot, absorbing billing lag",
+      statusTipCalibrated: "Both boundaries sit inside all-device quiet periods, absorbing mid-burst server billing delay",
+      statusTipPartial: "Only one boundary was quiet (e.g. tracking started mid-burst or hit a window reset); slight boundary lag may remain",
+      statusTipActive: (m) => `Ongoing active session not yet settled; closes into a calibrated segment after ${m}m of all-device idle time`,
+      smallDropTip: "Delta < 0.5% — rounding quantization makes per-1% ratios noisy",
+      nonExactNote: "Approx. · non-linear",
+      anchorLabel: (a) => (a === "confirmed" ? "Double-settled anchor" : a === "quiet" ? "Quiet anchor" : a === "reset" ? "Window reset" : "Active sample"),
+      boundaryLeft: "Start boundary",
+      boundaryRight: "End boundary",
+      idleDuration: (s) => (s == null ? "No prior calls" : s < 60 ? `${Math.round(s)}s idle` : s < 3600 ? `${Math.round(s / 60)}m idle` : `${(s / 3600).toFixed(1).replace(/\.0$/, "")}h idle`),
+      pendingPeersWarn: (peers) => `Note: peer device(s) ${peers.join(", ")} last synced before this segment ended; sync them to confirm global idle gaps`,
+      subIntervalsTitle: (n) => `Folded raw snapshots inside this segment (${n})`,
+      subColTime: "Snapshot span",
+      subColDelta: "Delta",
+      subColUsage: "Reqs / Tokens",
+      subColCost: "Cost",
+      subColPerPct: "Raw / 1%",
+      subColSampler: "Sampled by",
+      tipCumCost: "Window cum. equiv. cost",
+      tipAnchor: "Sample type",
       unaccountedTip: "Server quota dropped during this interval with 0 matching calls from any synced device — another device not yet synced likely consumed quota here",
       resetDesc: (fromP, toP) => `Quota window reset from ${fromP}% to ${toP}%`,
       emptyNoSnapTitle: "No quota snapshots yet",
       emptyNoSnapDesc: "Click Sample Quota above to capture your first baseline. While open, the dashboard periodically checks and logs quota changes across devices.",
       emptyBaselineTitle: "Baseline captured — waiting for next quota change",
-      emptyBaselineDesc: "As soon as quota drops (from this or another device) or resets, reconciled multi-device intervals and $/1% calibration will appear here.",
+      emptyBaselineDesc: "As soon as quota drops (from this or another device) or resets, idle-bracketed calibration segments and dual curves will appear here.",
       winLabel: (w) => (w === "5h" ? "5h Window" : w === "weekly" ? "Weekly Window" : w),
       detailDevices: "By Device",
       detailModels: "By Model",
-      detailMeta: (by, outTok) => `Sampled by: ${by} · Output tokens: ${outTok}`,
+      detailMeta: (by, outTok, subs) => `Sampled by: ${by} · Output tokens: ${outTok}${subs > 1 ? ` · Folded ${subs} raw snapshots` : ""} · Approximate reference only (1% is non-linear)`,
     },
   },
 };
@@ -1666,7 +1743,8 @@ export function createUsageDashboard(mount, adapter) {
       optimistic.device_name !== prev.device_name ||
       optimistic.drive_sync_folder !== prev.drive_sync_folder ||
       optimistic.show_server_quota !== prev.show_server_quota ||
-      optimistic.drive_sync_enabled !== prev.drive_sync_enabled
+      optimistic.drive_sync_enabled !== prev.drive_sync_enabled ||
+      optimistic.reconcile_settle_sec !== prev.reconcile_settle_sec
     );
     applySettingsToRuntime(optimistic, { isHydration: false });
     if (rowsChanged) {
@@ -4566,28 +4644,71 @@ export function createUsageDashboard(mount, adapter) {
         : rc.kpiCurrentSub(active.snapshot_count || 0);
       const curTier = active.current_pct >= 50 ? "lat-fast" : active.current_pct >= 20 ? "lat-med" : "lat-slow";
 
-      const perPctVal = active.avg_cost_per_pct != null ? `${money(active.avg_cost_per_pct)} / 1%` : rc.kpiPerPctEmpty;
-      const perPctSub = active.avg_cost_per_pct != null
-        ? rc.kpiPerPctSub(money(active.est_full_window_cost || 0), active.avg_tokens_per_pct ? compact(active.avg_tokens_per_pct) : "")
+      const cal = active.calibration_summary || {};
+      const settleSec = Number(active.settle_sec || cal.settle_sec || state.settings.reconcile_settle_sec || 600);
+      const settleMin = Math.max(1, Math.round(settleSec / 60));
+      const calMode = cal.mode || (active.avg_cost_per_pct != null ? "provisional" : "empty");
+      const effCpp = calMode === "calibrated" ? cal.calibrated_avg_cost_per_pct : active.avg_cost_per_pct;
+      const effFullCost = calMode === "calibrated" ? cal.calibrated_est_full_window_cost : active.est_full_window_cost;
+      const effTpp = calMode === "calibrated" ? cal.calibrated_avg_tokens_per_pct : active.avg_tokens_per_pct;
+      const rangeStr = cal.cost_per_pct_min != null && cal.cost_per_pct_max != null
+        ? `${money(cal.cost_per_pct_min, true)}–${money(cal.cost_per_pct_max, true)}`
+        : "";
+      const perPctVal = effCpp != null ? `~${money(effCpp)} / 1%` : rc.kpiPerPctEmpty;
+      const perPctSub = effCpp != null
+        ? rc.kpiPerPctSub(money(effFullCost || 0), effTpp ? compact(effTpp) : "", rangeStr)
         : rc.kpiPerPctEmptySub;
+      const perPctCaveatHtml = calMode === "calibrated"
+        ? `<div class="recon-kpi-caveat is-cal" title="${esc(rc.kpiPerPctTip)}">${esc(rc.kpiPerPctCaveatCal(cal.calibrated_count || 1))}</div>`
+        : calMode === "provisional"
+          ? `<div class="recon-kpi-caveat is-prov" title="${esc(rc.kpiPerPctTip)}">${esc(rc.kpiPerPctCaveatProv(settleMin))}</div>`
+          : "";
 
       const tail = active.since_last_change;
       const tailBannerHtml = tail && tail.requests > 0
         ? `<div class="recon-tail-note">${esc(rc.tailNote(tail.requests, compact(tail.tokens || 0), money(tail.cost || 0)))}</div>`
         : "";
 
-      const intervals = active.intervals || [];
+      const formatPctPair = (iv) => {
+        const useExact = Number(iv.drop_pct || 0) < 2.0 || iv.from_pct === iv.to_pct;
+        const f = useExact && iv.from_pct_exact != null ? iv.from_pct_exact : iv.from_pct;
+        const tVal = useExact && iv.to_pct_exact != null ? iv.to_pct_exact : iv.to_pct;
+        const fmt = (v) => (useExact ? Number(v).toFixed(2).replace(/\.00$/, "") : Number(v).toFixed(1));
+        return `${fmt(f)}% → ${fmt(tVal)}%`;
+      };
+
+      const renderCalStatusPill = (ep) => {
+        const grade = ep.calibration || (ep.status === "unaccounted" ? "unaccounted" : "matched");
+        if (grade === "confirmed") {
+          return `<span class="recon-status-pill confirmed" title="${esc(rc.statusTipConfirmed)}">${esc(rc.statusConfirmed)}</span>`;
+        }
+        if (grade === "calibrated") {
+          return `<span class="recon-status-pill ok" title="${esc(rc.statusTipCalibrated)}">${esc(rc.statusCalibrated)}</span>`;
+        }
+        if (grade === "partial") {
+          return `<span class="recon-status-pill partial" title="${esc(rc.statusTipPartial)}">${esc(rc.statusPartial)}</span>`;
+        }
+        if (grade === "active") {
+          return `<span class="recon-status-pill active" title="${esc(rc.statusTipActive(settleMin))}">${esc(rc.statusActive)}</span>`;
+        }
+        if (grade === "unaccounted") {
+          return `<span class="recon-status-pill unacc" title="${esc(rc.unaccountedTip)}">${esc(rc.statusUnaccounted)}</span>`;
+        }
+        return `<span class="recon-status-pill ok">${esc(rc.statusMatched)}</span>`;
+      };
+
+      const episodes = Array.isArray(active.episodes) && active.episodes.length ? active.episodes : (active.intervals || []);
       let tableHtml = "";
-      if (!intervals.length) {
+      if (!episodes.length) {
         tableHtml = `
           <div class="recon-empty-inline">
             <div class="recon-empty-title">${esc(rc.emptyBaselineTitle)}</div>
             <div class="recon-empty-desc">${esc(rc.emptyBaselineDesc)}</div>
           </div>`;
       } else {
-        const rowsHtml = intervals
+        const rowsHtml = episodes
           .map((iv) => {
-            const ivKey = `${active.key}:${iv.kind}:${iv.start_ts}:${iv.end_ts}`;
+            const ivKey = `${active.key}:ep:${iv.kind}:${iv.start_ts}:${iv.end_ts}`;
             const timeTxt = formatReconSpan(iv.start_iso, iv.end_iso);
             if (iv.kind === "reset") {
               return `
@@ -4599,7 +4720,8 @@ export function createUsageDashboard(mount, adapter) {
                 </tr>`;
             }
             const isExp = state.expandedIntervalKey === ivKey;
-            const isUnacc = iv.status === "unaccounted";
+            const isUnacc = iv.status === "unaccounted" || iv.calibration === "unaccounted";
+            const isActiveEp = iv.calibration === "active";
             const devsSummary = (iv.devices || []).length
               ? (iv.devices || [])
                   .slice(0, 2)
@@ -4611,30 +4733,84 @@ export function createUsageDashboard(mount, adapter) {
                   .slice(0, 3)
                   .map((m) => {
                     const el = parseModelElement(m.model);
-                    return el ? renderElementTile(el, { size: "xs", title: `${m.model} (${m.requests})` }) : `<span class="recon-mini-model">${esc(shortModelLabel(m.model))}</span>`;
+                    return el ? renderElementTile(el, { size: "xs", title: `${m.model} (${m.requests} · ${money(m.cost)})` }) : `<span class="recon-mini-model">${esc(shortModelLabel(m.model))}</span>`;
                   })
                   .join("")
               : `<span class="muted-cell">—</span>`;
-            const perPctCell = iv.cost_per_pct != null ? money(iv.cost_per_pct) : "—";
-            const statusPill = isUnacc
-              ? `<span class="recon-status-pill unacc" title="${esc(rc.unaccountedTip)}">${esc(rc.statusUnaccounted)}</span>`
-              : `<span class="recon-status-pill ok">${esc(rc.statusMatched)}</span>`;
+            const perPctHtml = iv.cost_per_pct != null
+              ? `<span class="recon-per-pct${iv.small_drop ? " is-noisy" : ""}" title="${esc(iv.small_drop ? `${rc.smallDropTip} · ${rc.kpiPerPctTip}` : rc.kpiPerPctTip)}">~${esc(money(iv.cost_per_pct))}</span>`
+              : `<span class="muted-cell">—</span>`;
+            const statusPill = renderCalStatusPill(iv);
+            const subBadge = iv.sub_count > 1 ? `<span class="recon-sub-count" title="${esc(rc.subIntervalsTitle(iv.sub_count))}">×${iv.sub_count}</span>` : "";
 
             let detailRow = "";
             if (isExp) {
+              const epCostTotal = Number(iv.cost || 0);
               const devBreakdown = (iv.devices || []).length
                 ? (iv.devices || [])
-                    .map((d) => `<div class="recon-detail-line"><span>${esc(d.device_name)}${d.is_local ? ` (${esc(rc.localTag)})` : ""}</span><span class="num">${d.requests} req · ${esc(compact(d.tokens))} · ${esc(money(d.cost))}</span></div>`)
+                    .map((d) => {
+                      const share = epCostTotal > 0 ? ` · ${Math.round((Number(d.cost || 0) / epCostTotal) * 100)}%` : "";
+                      return `<div class="recon-detail-line"><span>${esc(d.device_name)}${d.is_local ? ` (${esc(rc.localTag)})` : ""}</span><span class="num">${d.requests} req · ${esc(compact(d.tokens))} · ${esc(money(d.cost))}${share}</span></div>`;
+                    })
                     .join("")
                 : `<div class="muted-cell">${esc(rc.unaccountedTip)}</div>`;
               const modelBreakdown = (iv.models || []).length
                 ? (iv.models || [])
-                    .map((m) => `<div class="recon-detail-line"><span>${esc(m.model)}</span><span class="num">${m.requests} req · ${esc(compact(m.tokens))} · ${esc(money(m.cost))}</span></div>`)
+                    .map((m) => {
+                      const share = epCostTotal > 0 ? ` · ${Math.round((Number(m.cost || 0) / epCostTotal) * 100)}%` : "";
+                      return `<div class="recon-detail-line"><span>${esc(m.model)}</span><span class="num">${m.requests} req · ${esc(compact(m.tokens))} · ${esc(money(m.cost))}${share}</span></div>`;
+                    })
                     .join("")
                 : `<div class="muted-cell">—</div>`;
+
+              const boundaryHtml = iv.left_anchor
+                ? `<div class="recon-boundary-strip">
+                     <span class="recon-boundary-chip"><strong>${esc(rc.boundaryLeft)}</strong>：${esc(rc.anchorLabel(iv.left_anchor))}（${esc(rc.idleDuration(iv.left_idle_sec))}）</span>
+                     <span class="recon-boundary-arrow">→</span>
+                     <span class="recon-boundary-chip"><strong>${esc(rc.boundaryRight)}</strong>：${esc(rc.anchorLabel(iv.right_anchor))}（${esc(rc.idleDuration(iv.right_idle_sec))}）</span>
+                   </div>`
+                : "";
+              const peerWarnHtml = (iv.pending_peers || []).length
+                ? `<div class="recon-peer-warn">${esc(rc.pendingPeersWarn(iv.pending_peers))}</div>`
+                : "";
+
+              const subs = iv.sub_intervals || [];
+              const subTableHtml = subs.length > 0
+                ? `<div class="recon-sub-wrap">
+                     <div class="detail-item-label">${esc(rc.subIntervalsTitle(subs.length))}</div>
+                     <table class="recon-sub-table">
+                       <thead>
+                         <tr>
+                           <th class="left">${esc(rc.subColTime)}</th>
+                           <th class="left">${esc(rc.subColDelta)}</th>
+                           <th>${esc(rc.subColUsage)}</th>
+                           <th>${esc(rc.subColCost)}</th>
+                           <th>${esc(rc.subColPerPct)}</th>
+                           <th class="right">${esc(rc.subColSampler)}</th>
+                         </tr>
+                       </thead>
+                       <tbody>
+                         ${subs
+                           .map((sv) => `
+                             <tr${sv.status === "unaccounted" ? ' class="is-unacc"' : ""}>
+                               <td class="left num">${esc(formatReconSpan(sv.start_iso, sv.end_iso))}</td>
+                               <td class="left num">${esc(formatPctPair(sv))} <strong>(-${sv.drop_pct}%)</strong></td>
+                               <td class="num">${sv.requests > 0 ? `${sv.requests} · ${esc(compact(sv.tokens))}` : "0"}</td>
+                               <td class="num">${sv.cost > 0 ? esc(money(sv.cost)) : "—"}</td>
+                               <td class="num muted-cell">${sv.cost_per_pct != null ? `~${esc(money(sv.cost_per_pct))}` : "—"}</td>
+                               <td class="right muted-cell">${esc(sv.sampled_by || "—")}</td>
+                             </tr>`)
+                           .join("")}
+                       </tbody>
+                     </table>
+                   </div>`
+                : "";
+
               detailRow = `
                 <tr class="detail-row">
                   <td colspan="8">
+                    ${boundaryHtml}
+                    ${peerWarnHtml}
                     <div class="recon-detail-grid">
                       <div>
                         <div class="detail-item-label">${esc(rc.detailDevices)}</div>
@@ -4645,20 +4821,21 @@ export function createUsageDashboard(mount, adapter) {
                         <div class="recon-detail-list">${modelBreakdown}</div>
                       </div>
                     </div>
-                    <div class="recon-detail-meta">${esc(rc.detailMeta(iv.sampled_by || "—", compact(iv.output || 0)))}</div>
+                    ${subTableHtml}
+                    <div class="recon-detail-meta">${esc(rc.detailMeta(iv.sampled_by || "—", compact(iv.output || 0), iv.sub_count || 0))}</div>
                   </td>
                 </tr>`;
             }
 
             return `
-              <tr class="recon-row${isUnacc ? " is-unacc" : ""}${isExp ? " expanded" : ""}" data-recon-iv="${esc(ivKey)}">
-                <td class="left num">${esc(timeTxt)}</td>
-                <td class="left num"><span class="recon-delta-drop">${iv.from_pct}% → ${iv.to_pct}% <strong>(-${iv.drop_pct}%)</strong></span></td>
+              <tr class="recon-row${isUnacc ? " is-unacc" : ""}${isActiveEp ? " is-active-ep" : ""}${isExp ? " expanded" : ""}" data-recon-iv="${esc(ivKey)}">
+                <td class="left num">${esc(timeTxt)}${subBadge}</td>
+                <td class="left num"><span class="recon-delta-drop">${esc(formatPctPair(iv))} <strong>(-${iv.drop_pct}%)</strong></span></td>
                 <td class="left"><div class="recon-cell-chips">${devsSummary}</div></td>
                 <td class="left"><div class="recon-cell-chips">${modelsSummary}</div></td>
                 <td class="num">${iv.requests > 0 ? `${iv.requests} · ${esc(compact(iv.tokens))}` : "0"}</td>
                 <td class="num cost-cell">${iv.cost > 0 ? esc(money(iv.cost)) : "—"}</td>
-                <td class="num">${esc(perPctCell)}</td>
+                <td class="num">${perPctHtml}</td>
                 <td class="right">${statusPill}</td>
               </tr>${detailRow}`;
           })
@@ -4675,7 +4852,7 @@ export function createUsageDashboard(mount, adapter) {
                   <th class="left">${esc(rc.colModels)}</th>
                   <th>${esc(rc.colUsage)}</th>
                   <th>${esc(rc.colCost)}</th>
-                  <th>${esc(rc.colPerPct)}</th>
+                  <th title="${esc(rc.kpiPerPctTip)}">${esc(rc.colPerPct)}</th>
                   <th class="right">${esc(rc.colStatus)}</th>
                 </tr>
               </thead>
@@ -4683,6 +4860,9 @@ export function createUsageDashboard(mount, adapter) {
             </table>
           </div>`;
       }
+
+      const hasQuietSpans = Array.isArray(active.quiet_spans) && active.quiet_spans.length > 0;
+      const hasUnaccEp = (cal.unaccounted_count || 0) > 0 || active.unaccounted_count > 0;
 
       bodyHtml = `
         <div class="recon-series-bar">
@@ -4698,17 +4878,18 @@ export function createUsageDashboard(mount, adapter) {
           <div class="card recon-kpi-card">
             <div class="kpi-label">${esc(rc.kpiTrackedDrop)}</div>
             <div class="kpi-value">-${active.total_drop_pct}%</div>
-            <div class="kpi-sub${active.unaccounted_drop_pct > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(active.matched_drop_pct, active.unaccounted_drop_pct))}</div>
+            <div class="kpi-sub${active.unaccounted_drop_pct > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(active.matched_drop_pct, active.unaccounted_drop_pct, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</div>
           </div>
           <div class="card recon-kpi-card">
             <div class="kpi-label">${esc(rc.kpiReconciled)}</div>
             <div class="kpi-value money">${esc(money(active.reconciled_cost || 0))}</div>
             <div class="kpi-sub">${esc(rc.kpiReconciledSub(active.reconciled_requests || 0, compact(active.reconciled_tokens || 0)))}</div>
           </div>
-          <div class="card recon-kpi-card">
+          <div class="card recon-kpi-card" title="${esc(rc.kpiPerPctTip)}">
             <div class="kpi-label">${esc(rc.kpiPerPct)}</div>
             <div class="kpi-value">${esc(perPctVal)}</div>
             <div class="kpi-sub">${esc(perPctSub)}</div>
+            ${perPctCaveatHtml}
           </div>
         </div>
         <div class="card recon-chart-card">
@@ -4716,8 +4897,9 @@ export function createUsageDashboard(mount, adapter) {
             <span class="recon-card-title">${esc(rc.chartTitle)}</span>
             <div class="recon-chart-legend">
               <span class="recon-leg-item"><span class="recon-leg-line"></span>${esc(rc.chartLegendQuota)}</span>
-              <span class="recon-leg-item"><span class="recon-leg-bar ok"></span>${esc(rc.chartLegendCost)}</span>
-              ${active.unaccounted_count > 0 ? `<span class="recon-leg-item"><span class="recon-leg-bar unacc"></span>${esc(rc.chartLegendUnacc)}</span>` : ""}
+              <span class="recon-leg-item"><span class="recon-leg-line cost"></span>${esc(rc.chartLegendCost)}</span>
+              ${hasQuietSpans ? `<span class="recon-leg-item"><span class="recon-leg-band quiet"></span>${esc(rc.chartLegendQuiet)}</span>` : ""}
+              ${hasUnaccEp ? `<span class="recon-leg-item"><span class="recon-leg-bar unacc"></span>${esc(rc.chartLegendUnacc)}</span>` : ""}
             </div>
           </div>
           <div class="recon-chart-stage" id="reconcile-chart-stage"></div>
@@ -4725,7 +4907,7 @@ export function createUsageDashboard(mount, adapter) {
         <div class="card table-card">
           <div class="recon-card-head">
             <span class="recon-card-title">${esc(rc.tableTitle)}</span>
-            <span class="recon-card-meta num">${esc(rc.kpiCurrentSub(active.snapshot_count || 0))}</span>
+            <span class="recon-card-meta num">${esc(rc.tableMeta(active.snapshot_count || 0, settleMin))}</span>
           </div>
           ${tableHtml}
         </div>`;
@@ -4753,6 +4935,36 @@ export function createUsageDashboard(mount, adapter) {
       </section>`;
   }
 
+  function computeQuotaYAxis(pts) {
+    let minP = Infinity;
+    let maxP = -Infinity;
+    for (const p of pts) {
+      const v = Number(p[1]);
+      if (v < minP) minP = v;
+      if (v > maxP) maxP = v;
+    }
+    if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP - minP < 0.05) {
+      return { yMin: 0, yMax: 100, step: 25 };
+    }
+    const span = maxP - minP;
+    const pad = Math.max(0.25, span * 0.16);
+    const loRaw = Math.max(0, minP - pad);
+    const hiRaw = Math.min(100, maxP + pad);
+    const steps = [0.5, 1, 2, 2.5, 5, 10, 15, 20, 25];
+    for (const step of steps) {
+      let yMax = Math.min(100, Math.ceil(hiRaw / step) * step);
+      let yMin = Number((yMax - 4 * step).toFixed(4));
+      if (yMin < 0) {
+        yMin = 0;
+        yMax = Math.min(100, Number((4 * step).toFixed(4)));
+      }
+      if (yMin <= loRaw + 1e-6 && yMax >= hiRaw - 1e-6) {
+        return { yMin, yMax, step };
+      }
+    }
+    return { yMin: 0, yMax: 100, step: 25 };
+  }
+
   function renderReconcileChartCanvas() {
     const stage = mount.querySelector("#reconcile-chart-stage");
     if (!stage || !state.data) return;
@@ -4765,16 +4977,31 @@ export function createUsageDashboard(mount, adapter) {
 
     const rect = stage.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 640));
-    const H = Math.max(196, Math.round(rect.height || 226));
+    const H = Math.max(204, Math.round(rect.height || 232));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-    const drops = (active.intervals || []).filter((iv) => iv.kind === "drop");
-    const resets = (active.intervals || []).filter((iv) => iv.kind === "reset");
-    const maxCost = drops.reduce((m, iv) => Math.max(m, Number(iv.cost || 0)), 0);
-    const costAxis = maxCost > 0 ? computeNiceYAxis(maxCost, { fixedTicks: 4 }) : null;
+    const episodesAll = Array.isArray(active.episodes) && active.episodes.length ? active.episodes : (active.intervals || []);
+    const epDrops = episodesAll.filter((iv) => iv.kind === "drop");
+    const resets = episodesAll.filter((iv) => iv.kind === "reset");
+    const costCurveRaw = Array.isArray(active.cost_curve) ? active.cost_curve : [];
+    const quietSpans = Array.isArray(active.quiet_spans) ? active.quiet_spans : [];
 
-    const padL = 44;
-    const padR = costAxis ? 52 : 18;
+    let maxCurveCost = 0;
+    for (const cp of costCurveRaw) {
+      const cv = Number(cp[1] || 0);
+      if (cv > maxCurveCost) maxCurveCost = cv;
+    }
+    if (maxCurveCost <= 0) {
+      for (const iv of epDrops) {
+        const cv = Number(iv.cost || 0);
+        if (cv > maxCurveCost) maxCurveCost = cv;
+      }
+    }
+    const costAxis = maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null;
+    const quotaAxis = computeQuotaYAxis(pts);
+
+    const padL = 48;
+    const padR = costAxis ? 56 : 18;
     const padT = 18;
     const padB = 28;
     const plotW = W - padL - padR;
@@ -4789,7 +5016,8 @@ export function createUsageDashboard(mount, adapter) {
     const spanMs = Math.max(1, domainEnd - domainStart);
 
     const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
-    const yPct = (p) => baseY - (Math.max(0, Math.min(100, p)) / 100) * plotH;
+    const pctSpan = Math.max(0.01, quotaAxis.yMax - quotaAxis.yMin);
+    const yPct = (p) => baseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * plotH;
     const yCost = (c) => (costAxis ? baseY - (Math.max(0, c) / costAxis.yMax) * plotH : baseY);
 
     stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
@@ -4806,80 +5034,80 @@ export function createUsageDashboard(mount, adapter) {
     const gridColor = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.14)";
     const axisColor = dark ? "#8c96ab" : "#747e94";
     const lineColor = dark ? "#818cf8" : "#4f46e5";
-    const costBarFill = dark ? "rgba(52,211,153,0.28)" : "rgba(16,185,129,0.22)";
-    const costBarStroke = dark ? "#34d399" : "#059669";
-    const unaccBarFill = dark ? "rgba(251,191,36,0.25)" : "rgba(245,158,11,0.22)";
+    const costLineColor = dark ? "#34d399" : "#059669";
+    const quietFill = dark ? "rgba(45, 212, 191, 0.085)" : "rgba(13, 148, 136, 0.065)";
+    const quietBorder = dark ? "rgba(45, 212, 191, 0.28)" : "rgba(13, 148, 136, 0.24)";
+    const unaccBarFill = dark ? "rgba(251,191,36,0.18)" : "rgba(245,158,11,0.15)";
     const unaccBarStroke = dark ? "#fbbf24" : "#d97706";
 
-    // Horizontal grid & Y ticks (0%, 25%, 50%, 75%, 100%)
+    // 1. Quiet-gap vertical bands (visualizing idle periods that bracket active consumption)
+    for (const qs of quietSpans) {
+      const sMs = Number(qs[0]);
+      const eMs = Number(qs[1]);
+      if (eMs < domainStart || sMs > domainEnd) continue;
+      const x1 = Math.max(padL, Math.min(W - padR, xOf(sMs)));
+      const x2 = Math.max(padL, Math.min(W - padR, xOf(eMs)));
+      const qw = Math.max(2, x2 - x1);
+      ctx.fillStyle = quietFill;
+      ctx.fillRect(x1, padT, qw, plotH);
+      ctx.fillStyle = quietBorder;
+      ctx.fillRect(x1, padT, qw, 2);
+    }
+
+    // 2. Episode hit-boxes & unaccounted vertical highlight bands
+    const epBoxes = [];
+    for (const iv of epDrops) {
+      const startMs = Number(iv.start_ts) * 1000;
+      const endMs = Number(iv.end_ts) * 1000;
+      if (endMs < domainStart || startMs > domainEnd) continue;
+      const x1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
+      const x2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
+      const bw = Math.max(6, x2 - x1);
+      if (iv.status === "unaccounted" || iv.calibration === "unaccounted") {
+        ctx.fillStyle = unaccBarFill;
+        ctx.fillRect(x1, padT, bw, plotH);
+        ctx.fillStyle = unaccBarStroke;
+        ctx.fillRect(x1, padT, bw, 2.5);
+      }
+      epBoxes.push({ x0: x1, x1: x1 + bw, iv });
+    }
+
+    // 3. Horizontal grid & Left (Quota %) + Right (Cumulative Equiv. Cost $) Y ticks
     ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
+    const fmtQuotaTick = (v) => {
+      if (quotaAxis.step < 1) return `${Number(v.toFixed(1))}%`;
+      return `${Math.round(v * 10) / 10}%`;
+    };
     for (let i = 0; i <= 4; i++) {
-      const pVal = i * 25;
+      const pVal = quotaAxis.yMin + quotaAxis.step * i;
       const y = Math.round(yPct(pVal)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(padL, y);
       ctx.lineTo(W - padR, y);
       ctx.stroke();
 
-      ctx.fillStyle = axisColor;
+      ctx.fillStyle = lineColor;
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
-      ctx.fillText(`${pVal}%`, padL - 7, y);
+      ctx.fillText(fmtQuotaTick(pVal), padL - 7, y);
 
       if (costAxis) {
         const cVal = (costAxis.yMax / 4) * i;
-        ctx.fillStyle = costBarStroke;
+        ctx.fillStyle = costLineColor;
         ctx.textAlign = "left";
         ctx.fillText(i === 0 ? "$0" : money(cVal, true), W - padR + 7, y);
       }
     }
 
-    // Draw consumption bars per drop interval (right axis)
-    const barBoxes = [];
-    const maxBarW = plotW * 0.45;
-    for (const iv of drops) {
-      const startMs = Number(iv.start_ts) * 1000;
-      const endMs = Number(iv.end_ts) * 1000;
-      if (endMs < domainStart || startMs > domainEnd) continue;
-      const x1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
-      const x2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
-      const rawW = Math.max(0, x2 - x1);
-      const bw = Math.max(8, Math.min(maxBarW, rawW));
-      let bx;
-      if (rawW < 8) {
-        bx = Math.max(padL, Math.min(W - padR - bw, (x1 + x2) / 2 - bw / 2));
-      } else if (rawW > maxBarW) {
-        // Anchor wide drop bar to x2 where the quota drop was actually observed
-        bx = Math.max(padL, Math.min(W - padR - bw, x2 - bw));
-      } else {
-        bx = Math.max(padL, Math.min(W - padR - bw, x1));
-      }
-      const isUnacc = iv.status === "unaccounted";
-      let bh = 0;
-      if (isUnacc) {
-        bh = Math.max(14, (Math.min(100, iv.drop_pct) / 100) * plotH * 0.75);
-      } else if (costAxis && iv.cost > 0) {
-        bh = Math.max(4, baseY - yCost(iv.cost));
-      } else {
-        bh = 6;
-      }
-      const by = baseY - bh;
-      ctx.fillStyle = isUnacc ? unaccBarFill : costBarFill;
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.fillStyle = isUnacc ? unaccBarStroke : costBarStroke;
-      ctx.fillRect(bx, by, bw, 2);
-      barBoxes.push({ x0: bx, x1: bx + bw, iv });
-    }
-
-    // Draw reset vertical markers
+    // 4. Reset vertical markers
     for (const rv of resets) {
       const rx = xOf(Number(rv.end_ts) * 1000);
       if (rx < padL || rx > W - padR) continue;
       ctx.save();
       ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = costBarStroke;
+      ctx.strokeStyle = costLineColor;
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.moveTo(rx, padT);
@@ -4888,20 +5116,60 @@ export function createUsageDashboard(mount, adapter) {
       ctx.restore();
     }
 
-    // Draw quota remaining % step/line + area gradient
-    const pxPts = pts.map((p) => ({ x: xOf(Number(p[0])), y: yPct(Number(p[1])), ts: Number(p[0]), pct: Number(p[1]), dev: p[2] || "" }));
-    if (pxPts.length >= 2) {
-      const grad = ctx.createLinearGradient(0, padT, 0, baseY);
-      grad.addColorStop(0, hexToRgba(lineColor, dark ? 0.24 : 0.16));
-      grad.addColorStop(1, hexToRgba(lineColor, 0.01));
-      ctx.beginPath();
-      ctx.moveTo(pxPts[0].x, baseY);
-      for (const p of pxPts) ctx.lineTo(p.x, p.y);
-      ctx.lineTo(pxPts[pxPts.length - 1].x, baseY);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
+    // 5. Draw Cumulative Equivalent Cost Curve per quota window (Right Y-axis, emerald)
+    const costSegments = [];
+    if (costAxis && costCurveRaw.length >= 2) {
+      let curSegId = null;
+      let curArr = [];
+      for (const cp of costCurveRaw) {
+        const tsMs = Number(cp[0]);
+        const cVal = Number(cp[1] || 0);
+        const segId = cp[2] ?? 0;
+        const ptObj = { x: xOf(tsMs), y: yCost(cVal), ts: tsMs, cost: cVal, segId };
+        if (curSegId !== null && segId !== curSegId) {
+          if (curArr.length) costSegments.push(curArr);
+          curArr = [];
+        }
+        curSegId = segId;
+        curArr.push(ptObj);
+      }
+      if (curArr.length) costSegments.push(curArr);
 
+      for (const segPts of costSegments) {
+        if (segPts.length < 2) continue;
+        const cGrad = ctx.createLinearGradient(0, padT, 0, baseY);
+        cGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.20 : 0.14));
+        cGrad.addColorStop(1, hexToRgba(costLineColor, 0.01));
+        ctx.beginPath();
+        ctx.moveTo(segPts[0].x, baseY);
+        for (const sp of segPts) ctx.lineTo(sp.x, sp.y);
+        ctx.lineTo(segPts[segPts.length - 1].x, baseY);
+        ctx.closePath();
+        ctx.fillStyle = cGrad;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(segPts[0].x, segPts[0].y);
+        for (let i = 1; i < segPts.length; i++) ctx.lineTo(segPts[i].x, segPts[i].y);
+        ctx.strokeStyle = costLineColor;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.stroke();
+      }
+    }
+
+    // 6. Draw Quota Remaining % Curve (Left Y-axis, indigo) + Quiet Anchor rings
+    const pxPts = pts.map((p) => ({
+      x: xOf(Number(p[0])),
+      y: yPct(Number(p[1])),
+      ts: Number(p[0]),
+      pct: Number(p[1]),
+      dev: p[2] || "",
+      anchor: p[3] || "active",
+      winCost: p[4] != null ? Number(p[4]) : null,
+    }));
+    if (pxPts.length >= 2) {
       ctx.beginPath();
       ctx.moveTo(pxPts[0].x, pxPts[0].y);
       for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i].x, pxPts[i].y);
@@ -4912,14 +5180,20 @@ export function createUsageDashboard(mount, adapter) {
       ctx.stroke();
     }
     for (const p of pxPts) {
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, pxPts.length <= 40 ? 3.2 : 2.1, 0, Math.PI * 2);
-      ctx.fillStyle = lineColor;
-      ctx.fill();
-      if (pxPts.length <= 40) {
-        ctx.strokeStyle = dark ? "#151822" : "#ffffff";
-        ctx.lineWidth = 1.2;
+      const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
+      if (isCleanAnchor) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 4.1, 0, Math.PI * 2);
+        ctx.fillStyle = dark ? "#151822" : "#ffffff";
+        ctx.fill();
+        ctx.strokeStyle = p.anchor === "confirmed" ? costLineColor : lineColor;
+        ctx.lineWidth = 2.1;
         ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, pxPts.length <= 40 ? 2.8 : 1.9, 0, Math.PI * 2);
+        ctx.fillStyle = lineColor;
+        ctx.fill();
       }
     }
 
@@ -4934,6 +5208,32 @@ export function createUsageDashboard(mount, adapter) {
       ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center";
       ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 7);
     }
+
+    // Helper: evaluate cumulative equivalent cost at timestamp tsMs
+    const evalCostAt = (tsMs) => {
+      if (!costAxis || !costSegments.length) return null;
+      for (const seg of costSegments) {
+        const s0 = seg[0].ts;
+        const s1 = seg[seg.length - 1].ts;
+        if (tsMs < s0 - 1 || tsMs > s1 + 1) continue;
+        // Binary search in seg
+        let lo = 0;
+        let hi = seg.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (seg[mid].ts < tsMs) lo = mid + 1;
+          else hi = mid;
+        }
+        const p1 = seg[lo];
+        if (lo === 0 || Math.abs(p1.ts - tsMs) < 1) return p1.cost;
+        const p0 = seg[lo - 1];
+        const dt = p1.ts - p0.ts;
+        if (dt <= 0) return p1.cost;
+        const f = Math.max(0, Math.min(1, (tsMs - p0.ts) / dt));
+        return p0.cost + (p1.cost - p0.cost) * f;
+      }
+      return null;
+    };
 
     // Interactive hover tooltip (RAF-throttled)
     const drawReconHover = (clientX, clientY) => {
@@ -4954,14 +5254,34 @@ export function createUsageDashboard(mount, adapter) {
           nearest = p;
         }
       }
-      const hoveredBar = barBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
+      const hoveredEp = epBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
+      const cumCostVal = nearest.winCost != null ? nearest.winCost : evalCostAt(nearest.ts);
+
       octx.clearRect(0, 0, W, H);
-      octx.strokeStyle = dark ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.35)";
+      if (hoveredEp) {
+        octx.fillStyle = dark ? "rgba(129,140,248,0.08)" : "rgba(79,70,229,0.055)";
+        octx.fillRect(hoveredEp.x0, padT, Math.max(2, hoveredEp.x1 - hoveredEp.x0), plotH);
+      }
+      octx.strokeStyle = dark ? "rgba(148,163,184,0.38)" : "rgba(100,116,139,0.38)";
       octx.lineWidth = 1;
       octx.beginPath();
       octx.moveTo(nearest.x, padT);
       octx.lineTo(nearest.x, baseY);
       octx.stroke();
+
+      // Highlight equivalent cost dot at nearest.x
+      if (costAxis && cumCostVal != null) {
+        const cy = yCost(cumCostVal);
+        octx.beginPath();
+        octx.arc(nearest.x, cy, 4.5, 0, Math.PI * 2);
+        octx.fillStyle = costLineColor;
+        octx.fill();
+        octx.strokeStyle = dark ? "#151822" : "#ffffff";
+        octx.lineWidth = 1.8;
+        octx.stroke();
+      }
+
+      // Highlight quota dot
       octx.beginPath();
       octx.arc(nearest.x, nearest.y, 5, 0, Math.PI * 2);
       octx.fillStyle = lineColor;
@@ -4972,18 +5292,28 @@ export function createUsageDashboard(mount, adapter) {
 
       const rc = t().reconcile;
       let html = `<div class="tip-title"><span>${esc(formatFullTipTime(nearest.ts))}</span><span class="tip-val">${nearest.pct}%</span></div>`;
+      html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipAnchor)}</span><span class="tip-val">${esc(rc.anchorLabel(nearest.anchor))}</span></div>`;
+      if (cumCostVal != null) {
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipCumCost)}</span><span class="tip-val">${esc(money(cumCostVal))}</span></div>`;
+      }
       if (nearest.dev) {
         html += `<div class="tip-row"><span class="tip-name">${esc(t().detail.device)}</span><span class="tip-val">${esc(nearest.dev)}</span></div>`;
       }
-      if (hoveredBar) {
-        const iv = hoveredBar.iv;
+      if (hoveredEp) {
+        const iv = hoveredEp.iv;
+        const grade = iv.calibration || iv.status;
+        const gradeLabel = grade === "confirmed" ? rc.statusConfirmed
+          : grade === "calibrated" ? rc.statusCalibrated
+            : grade === "partial" ? rc.statusPartial
+              : grade === "active" ? rc.statusActive
+                : grade === "unaccounted" ? rc.statusUnaccounted
+                  : rc.statusMatched;
         html += `<div class="tip-sep"></div>`;
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.colStatus)}</span><span class="tip-val">${esc(gradeLabel)}</span></div>`;
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.colChange)}</span><span class="tip-val">-${iv.drop_pct}% (${iv.from_pct}% → ${iv.to_pct}%)</span></div>`;
-        if (iv.status === "unaccounted") {
-          html += `<div class="tip-row"><span class="tip-name">${esc(rc.colStatus)}</span><span class="tip-val">${esc(rc.statusUnaccounted)}</span></div>`;
-        } else {
+        if (grade !== "unaccounted") {
           html += `<div class="tip-row"><span class="tip-name">${esc(rc.colUsage)}</span><span class="tip-val">${iv.requests} · ${esc(compact(iv.tokens))}</span></div>`;
-          html += `<div class="tip-row"><span class="tip-name">${esc(rc.colCost)}</span><span class="tip-val">${esc(money(iv.cost))}${iv.cost_per_pct != null ? ` (${esc(money(iv.cost_per_pct))}/1%)` : ""}</span></div>`;
+          html += `<div class="tip-row"><span class="tip-name">${esc(rc.colCost)}</span><span class="tip-val">${esc(money(iv.cost))}${iv.cost_per_pct != null ? ` (~${esc(money(iv.cost_per_pct))}/1%)` : ""}</span></div>`;
         }
       }
       showTooltip(html, clientX, clientY);
@@ -5179,6 +5509,18 @@ export function createUsageDashboard(mount, adapter) {
             <div class="seg" role="radiogroup" aria-label="${esc(st.quotaRefreshLabel)}">
               ${[300, 600, 900]
                 .map((s) => `<button class="seg-btn${(cfg.quota_refresh_sec || 300) === s ? " active" : ""}" data-setting="quota_refresh_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
+                .join("")}
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.reconcileSettleLabel)}</div>
+              <div class="settings-row-desc">${esc(st.reconcileSettleDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.reconcileSettleLabel)}">
+              ${[180, 300, 600, 900, 1800]
+                .map((s) => `<button class="seg-btn${(cfg.reconcile_settle_sec || 600) === s ? " active" : ""}" data-setting="reconcile_settle_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
                 .join("")}
             </div>
           </div>
@@ -6067,7 +6409,7 @@ export function createUsageDashboard(mount, adapter) {
         const key = btn.getAttribute("data-setting");
         const rawVal = btn.getAttribute("data-value");
         if (!key) return;
-        const val = (key === "rows_per_page" || key === "auto_refresh_sec" || key === "quota_refresh_sec" || key === "drive_sync_interval_sec")
+        const val = (key === "rows_per_page" || key === "auto_refresh_sec" || key === "quota_refresh_sec" || key === "reconcile_settle_sec" || key === "drive_sync_interval_sec")
           ? Number(rawVal)
           : rawVal;
         if (state.settings[key] === val) return;

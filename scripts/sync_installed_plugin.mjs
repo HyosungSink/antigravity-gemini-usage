@@ -37,3 +37,28 @@ for (const rel of FILES_TO_SYNC) {
 }
 
 console.log(`Synced ${FILES_TO_SYNC.length} plugin files to ${targetDir}`);
+
+// Best-effort hot reload of Antigravity MCP server when running inside Antigravity environment
+const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+if (csrfToken) {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || "localhost:5387";
+  const url = `http://${lsAddr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`;
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-codeium-csrf-token": csrfToken,
+      },
+      body: JSON.stringify({ serverName: "antigravity-gemini-usage_gemini-usage" }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (resp.ok) {
+      console.log(`Hot-reloaded Antigravity MCP server via ${lsAddr} (HTTP ${resp.status})`);
+    } else {
+      console.warn(`MCP hot-reload returned HTTP ${resp.status}`);
+    }
+  } catch (err) {
+    console.warn(`MCP hot-reload skipped (${err?.message || err})`);
+  }
+}
