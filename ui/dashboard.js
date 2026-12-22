@@ -5905,31 +5905,48 @@ export function createUsageDashboard(mount, adapter) {
           ? renderRequestsSection(data)
           : `${renderOverviewBento(data)}${renderAnalyticsCard(data)}`;
 
-    const deviceSelectHtml = hasMultiDevices
-      ? `<select class="device-select" id="usage-device-select" aria-label="${esc(tr.detail.device)}">
-           <option value="all"${state.device === "all" ? " selected" : ""}>${esc(tr.allDevices(devices.length))}</option>
-           <option value="local"${state.device === "local" ? " selected" : ""}>${esc(tr.localDeviceOnly(data.local_device_name || "local"))}</option>
-           ${devices.filter((d) => !d.is_local).map((d) => `<option value="${esc(d.device_id)}"${state.device === d.device_id ? " selected" : ""}>${esc(d.device_name || d.device_id)} (${d.records || 0})</option>`).join("")}
-         </select>`
+    const showDevicePicker = hasMultiDevices && (state.activeTab === "overview" || state.activeTab === "requests");
+    let activeDeviceLabel = tr.allDevices(devices.length);
+    if (state.device === "local") {
+      activeDeviceLabel = data.local_device_name || tr.reconcile.localTag;
+    } else if (state.device && state.device !== "all") {
+      const matchedDev = devices.find((d) => d.device_id === state.device);
+      activeDeviceLabel = matchedDev ? (matchedDev.device_name || matchedDev.device_id) : state.device;
+    }
+    const devicePillHtml = showDevicePicker
+      ? `<span class="device-pill-wrap${state.device === "local" ? " is-local" : " is-multi"}" title="${esc(`${tr.detail.device}: ${activeDeviceLabel}`)}">
+           <span class="local-dot"></span>
+           <span class="device-pill-label">${esc(activeDeviceLabel)}</span>
+           <svg class="device-pill-caret" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5l3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+           <select class="device-pill-native" id="usage-device-select" aria-label="${esc(tr.detail.device)}">
+             <option value="all"${state.device === "all" ? " selected" : ""}>${esc(tr.allDevices(devices.length))}</option>
+             <option value="local"${state.device === "local" ? " selected" : ""}>${esc(tr.localDeviceOnly(data.local_device_name || "local"))}</option>
+             ${devices.filter((d) => !d.is_local).map((d) => `<option value="${esc(d.device_id)}"${state.device === d.device_id ? " selected" : ""}>${esc(d.device_name || d.device_id)} (${d.records || 0})</option>`).join("")}
+           </select>
+         </span>`
       : "";
+
+    const updatedText = tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs);
+    const refreshTip = `${tr.refresh} · ${updatedText}`;
 
     const topControlsHtml = state.activeTab === "settings"
       ? `${themeBtn}`
       : state.activeTab === "reconcile"
         ? `${themeBtn}
-           <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
+           <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(refreshTip)}">
              ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
            </button>`
-        : `${deviceSelectHtml}
-           <div class="seg" role="tablist">${periodTabs}</div>
+        : `<div class="seg" role="tablist">${periodTabs}</div>
            ${themeBtn}
-           <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
+           <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(refreshTip)}">
              ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
            </button>`;
 
-    const statusBadgeHtml = hasMultiDevices
-      ? `<button class="local-badge is-multi" type="button" data-tab="reconcile" title="${esc(tr.reconcile.title)}"><span class="local-dot"></span>${esc(tr.multiDeviceBadge(devices.length))}</button>`
-      : `<span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>`;
+    const statusBadgeHtml = showDevicePicker
+      ? devicePillHtml
+      : hasMultiDevices
+        ? `<button class="local-badge is-multi" type="button" data-tab="reconcile" title="${esc(tr.reconcile.title)}"><span class="local-dot"></span>${esc(tr.multiDeviceBadge(devices.length))}</button>`
+        : `<span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>`;
 
     const reconWarnHtml = unaccTotal > 0 ? `<span class="tab-count warn">${unaccTotal}</span>` : "";
 
@@ -5953,7 +5970,7 @@ export function createUsageDashboard(mount, adapter) {
             </nav>
             <div class="brand-inline">
               ${statusBadgeHtml}
-              <span class="brand-sub" title="${esc(tr.autoRefreshTip(state.settings.auto_refresh_sec || 0))}">${esc(tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs))}</span>
+              <span class="brand-sub" title="${esc(tr.autoRefreshTip(state.settings.auto_refresh_sec || 0))}">${esc(updatedText)}</span>
             </div>
           </div>
           <div class="topbar-controls">
