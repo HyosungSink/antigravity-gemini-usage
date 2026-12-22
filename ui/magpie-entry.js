@@ -64,11 +64,11 @@ const dashboard = createUsageDashboard(mount, {
     return res.json();
   },
   fetchQuota: async ({ force = false, activitySig = "" } = {}) => {
-    const qs = new URLSearchParams();
-    if (force) qs.set("force", "1");
-    if (activitySig) qs.set("activity_sig", activitySig);
-    const suffix = qs.toString();
-    const res = await fetch(suffix ? `/api/quota?${suffix}` : "/api/quota", { cache: "no-store" });
+    const res = await fetch("/api/quota", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: Boolean(force), activity_sig: activitySig || "" }),
+    });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {

@@ -1251,6 +1251,7 @@ export function createUsageDashboard(mount, adapter) {
   let chartRenderTimer = null;
   let searchTimer = null;
   let hoverRafId = 0;
+  let reconHoverRafId = 0;
   let isPointerDown = false;
   let pendingBlurCommit = null;
 
@@ -1319,11 +1320,11 @@ export function createUsageDashboard(mount, adapter) {
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
-  function canRunSilentRefresh() {
+  function canRunSilentRefresh({ forceReload = false } = {}) {
     if (!state.data) return false;
-    if ((state.settings.auto_refresh_sec || 0) <= 0) return false;
-    if (typeof document !== "undefined" && document.hidden) return false;
-    if (state.activeTab === "settings") return false;
+    if (!forceReload && (state.settings.auto_refresh_sec || 0) <= 0) return false;
+    if (!forceReload && typeof document !== "undefined" && document.hidden) return false;
+    if (!forceReload && state.activeTab === "settings") return false;
     if (state.loading || silentRefreshInFlight || searchTimer || pageFetchTimer) return false;
     if (state.settingsSaveState === "saving" || isPointerDown || isEditableFocused()) return false;
     return true;
@@ -1509,7 +1510,7 @@ export function createUsageDashboard(mount, adapter) {
         updateQuotaViewsInPlace();
         scheduleMultiDeviceTimer();
         if (shouldReloadReport && state.data) {
-          void refresh({ keepScroll: true, silent: !force });
+          void refresh({ keepScroll: true, silent: !force, forceReload: true });
         }
       }
     }
@@ -1547,6 +1548,7 @@ export function createUsageDashboard(mount, adapter) {
     driveSyncAutoAttempted = true;
     state.driveSyncLoading = true;
     updateQuotaViewsInPlace();
+    const prevPeerCount = Math.max(0, (state.data?.devices?.length || 1) - 1);
     let shouldReload = false;
     try {
       const res = await adapter.syncDrive({ force });
@@ -1554,7 +1556,8 @@ export function createUsageDashboard(mount, adapter) {
       if (res && typeof res === "object") {
         state.driveSync = res;
         if (state.data) state.data.drive_sync = res;
-        if (res.status === "ok" && (force || (res.stats && (res.stats.downloaded > 0 || res.stats.peers > 0)))) {
+        const nextPeerCount = Number(res.stats?.peers ?? prevPeerCount);
+        if (res.status === "ok" && (force || (res.stats && res.stats.downloaded > 0) || nextPeerCount !== prevPeerCount)) {
           shouldReload = true;
         }
       }
@@ -1573,7 +1576,7 @@ export function createUsageDashboard(mount, adapter) {
         updateQuotaViewsInPlace();
         scheduleMultiDeviceTimer();
         if (shouldReload && state.data) {
-          void refresh({ keepScroll: true, silent: !force });
+          void refresh({ keepScroll: true, silent: !force, forceReload: true });
         }
       }
     }
@@ -1599,7 +1602,14 @@ export function createUsageDashboard(mount, adapter) {
     }
     const dInt = Number(state.settings.drive_sync_interval_sec ?? 600);
     const ds = state.driveSync || state.data?.drive_sync;
-    if (state.settings.drive_sync_enabled && adapter.syncDrive && dInt > 0 && ds?.cli_available && ds?.status !== "auth_required") {
+    if (
+      state.settings.drive_sync_enabled &&
+      adapter.syncDrive &&
+      dInt > 0 &&
+      ds?.cli_available &&
+      ds?.status !== "auth_required" &&
+      ds?.status !== "permission_required"
+    ) {
       const dAttempt = Number(ds.last_attempt_at || 0);
       const backoffRem = ds.backoff_until ? Math.max(0, Number(ds.backoff_until) - nowSec) : Number(ds.backoff_remaining_sec || 0);
       const dRem = Math.max(20, backoffRem, dAttempt > 0 ? dInt - (nowSec - dAttempt) + 2 : 20);
@@ -1651,6 +1661,13 @@ export function createUsageDashboard(mount, adapter) {
     const prev = state.settings;
     const optimistic = reset ? { ...DEFAULT_SETTINGS } : sanitizeSettings(patch, prev);
     const rowsChanged = optimistic.rows_per_page !== prev.rows_per_page;
+    const needsDataReload = Boolean(
+      reset ||
+      optimistic.device_name !== prev.device_name ||
+      optimistic.drive_sync_folder !== prev.drive_sync_folder ||
+      optimistic.show_server_quota !== prev.show_server_quota ||
+      optimistic.drive_sync_enabled !== prev.drive_sync_enabled
+    );
     applySettingsToRuntime(optimistic, { isHydration: false });
     if (rowsChanged) {
       state.page = 1;
@@ -1695,6 +1712,9 @@ export function createUsageDashboard(mount, adapter) {
       state.settingsSaveState = "saved";
       if (state.activeTab === "settings" || changedFromOptimistic) {
         render();
+      }
+      if (needsDataReload && state.data) {
+        void refresh({ keepScroll: true, silent: true, forceReload: true });
       }
       savedBadgeTimer = setTimeout(() => {
         if (seq === saveSeq && state.settingsSaveState === "saved") {
@@ -1907,7 +1927,7 @@ export function createUsageDashboard(mount, adapter) {
         if (state.selectedDay && r.day !== state.selectedDay) return false;
         if (state.selectedSeries && r.model !== state.selectedSeries) return false;
         if (q) {
-          const hay = `${r.model} ${r.raw_model || ""} ${r.agent || ""} ${r.effort || ""} ${r.conversation || ""}`.toLowerCase();
+          const hay = `${r.model} ${r.raw_model || ""} ${r.agent || ""} ${r.effort || ""} ${r.conversation || ""} ${r.device_name || ""}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -1996,10 +2016,10 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  async function refresh({ keepScroll = true, silent = false } = {}) {
+  async function refresh({ keepScroll = true, silent = false, forceReload = false } = {}) {
     if (silent) {
-      if (!canRunSilentRefresh()) {
-        scheduleAutoRefresh();
+      if (!canRunSilentRefresh({ forceReload })) {
+        if (!forceReload) scheduleAutoRefresh();
         return;
       }
       silentRefreshInFlight = true;
@@ -4566,8 +4586,8 @@ export function createUsageDashboard(mount, adapter) {
           </div>`;
       } else {
         const rowsHtml = intervals
-          .map((iv, idx) => {
-            const ivKey = `${active.key}:${iv.kind}:${iv.start_ts}:${iv.end_ts}:${idx}`;
+          .map((iv) => {
+            const ivKey = `${active.key}:${iv.kind}:${iv.start_ts}:${iv.end_ts}`;
             const timeTxt = formatReconSpan(iv.start_iso, iv.end_iso);
             if (iv.kind === "reset") {
               return `
@@ -4819,12 +4839,24 @@ export function createUsageDashboard(mount, adapter) {
 
     // Draw consumption bars per drop interval (right axis)
     const barBoxes = [];
+    const maxBarW = plotW * 0.45;
     for (const iv of drops) {
-      const x1 = xOf(Number(iv.start_ts) * 1000);
-      const x2 = xOf(Number(iv.end_ts) * 1000);
-      const rawW = x2 - x1;
-      const bw = Math.max(8, Math.min(plotW * 0.45, rawW));
-      const bx = rawW < 8 ? Math.max(padL, Math.min(W - padR - bw, (x1 + x2) / 2 - bw / 2)) : Math.max(padL, x1);
+      const startMs = Number(iv.start_ts) * 1000;
+      const endMs = Number(iv.end_ts) * 1000;
+      if (endMs < domainStart || startMs > domainEnd) continue;
+      const x1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
+      const x2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
+      const rawW = Math.max(0, x2 - x1);
+      const bw = Math.max(8, Math.min(maxBarW, rawW));
+      let bx;
+      if (rawW < 8) {
+        bx = Math.max(padL, Math.min(W - padR - bw, (x1 + x2) / 2 - bw / 2));
+      } else if (rawW > maxBarW) {
+        // Anchor wide drop bar to x2 where the quota drop was actually observed
+        bx = Math.max(padL, Math.min(W - padR - bw, x2 - bw));
+      } else {
+        bx = Math.max(padL, Math.min(W - padR - bw, x1));
+      }
       const isUnacc = iv.status === "unaccounted";
       let bh = 0;
       if (isUnacc) {
@@ -4904,11 +4936,11 @@ export function createUsageDashboard(mount, adapter) {
       ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 7);
     }
 
-    // Interactive hover tooltip
-    overlay.onmousemove = (ev) => {
+    // Interactive hover tooltip (RAF-throttled)
+    const drawReconHover = (clientX, clientY) => {
       const box = overlay.getBoundingClientRect();
-      const mx = ev.clientX - box.left;
-      const my = ev.clientY - box.top;
+      const mx = clientX - box.left;
+      const my = clientY - box.top;
       if (mx < padL || mx > W - padR || my < padT || my > baseY) {
         octx.clearRect(0, 0, W, H);
         hideTooltip();
@@ -4955,9 +4987,22 @@ export function createUsageDashboard(mount, adapter) {
           html += `<div class="tip-row"><span class="tip-name">${esc(rc.colCost)}</span><span class="tip-val">${esc(money(iv.cost))}${iv.cost_per_pct != null ? ` (${esc(money(iv.cost_per_pct))}/1%)` : ""}</span></div>`;
         }
       }
-      showTooltip(html, ev.clientX, ev.clientY);
+      showTooltip(html, clientX, clientY);
+    };
+    overlay.onmousemove = (ev) => {
+      const cx = ev.clientX;
+      const cy = ev.clientY;
+      if (reconHoverRafId) return;
+      reconHoverRafId = requestAnimationFrame(() => {
+        reconHoverRafId = 0;
+        drawReconHover(cx, cy);
+      });
     };
     overlay.onmouseleave = () => {
+      if (reconHoverRafId) {
+        cancelAnimationFrame(reconHoverRafId);
+        reconHoverRafId = 0;
+      }
       octx.clearRect(0, 0, W, H);
       hideTooltip();
     };
@@ -6211,6 +6256,7 @@ export function createUsageDashboard(mount, adapter) {
     clearTimeout(chartRenderTimer);
     clearTimeout(searchTimer);
     if (hoverRafId) cancelAnimationFrame(hoverRafId);
+    if (reconHoverRafId) cancelAnimationFrame(reconHoverRafId);
     if (resizeObserver) resizeObserver.disconnect();
     mount.removeEventListener("pointerdown", onMountPointerDown, true);
     if (typeof document !== "undefined") {
@@ -6228,11 +6274,17 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  function redrawActiveChart() {
+    if (!state.data) return;
+    if (state.activeTab === "reconcile") renderReconcileChartCanvas();
+    else if (state.activeTab === "overview") renderChartCanvas();
+  }
+
   return {
     refresh,
     setData,
     setLang,
-    redrawChart: renderChartCanvas,
+    redrawChart: redrawActiveChart,
     renderSkeleton,
     destroy,
     getState: () => state,

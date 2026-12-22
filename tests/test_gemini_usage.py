@@ -1974,6 +1974,382 @@ class UsageTests(unittest.TestCase):
                     else:
                         os.environ[k] = old
 
+    def test_round4_audit_reconciliation_resets_device_id_folder_switch_cli_and_cleanup(self) -> None:
+        import signal as _signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "cfg" / "settings.json"
+            fake_home = root / "home"
+            drive_store = root / "fake_drive"
+            drive_store.mkdir()
+            drive_mode = root / "drive_mode.txt"
+            drive_mode.write_text("ok", encoding="utf-8")
+            drive_log = root / "drive_calls.log"
+
+            env_keys = (
+                "HOME",
+                "ANTIGRAVITY_USAGE_CACHE_DIR",
+                "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                "ANTIGRAVITY_GDRIVE_BIN",
+                "ANTIGRAVITY_GDRIVE_NO_RETRY",
+                "ANTIGRAVITY_AGY_BIN",
+                "ANTIGRAVITY_DEVICE_ID",
+                "ANTIGRAVITY_DEVICE_NAME",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ.pop("ANTIGRAVITY_DEVICE_ID", None)
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Host-Alpha"
+                module._DEVICE_ID_MEM_CACHE = None
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+
+                # 1. P1-2: Persistent device_id survives hostname drift AND settings reset
+                dev_id_1, _ = module.get_device_identity()
+                self.assertTrue((settings_file.parent / "device-id").is_file())
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Host-Beta-VPN-2"
+                module._DEVICE_ID_MEM_CACHE = None
+                dev_id_2, _ = module.get_device_identity()
+                self.assertEqual(dev_id_1, dev_id_2)
+                module.save_ui_settings({"device_name": "Custom-Mac"})
+                module.save_ui_settings({}, reset=True)
+                dev_id_3, _ = module.get_device_identity()
+                self.assertEqual(dev_id_1, dev_id_3)
+
+                # 2. P1-1 & P2-4 & P3-6: Reconciliation reset across larger post-reset drop,
+                #    tiny 99.7% -> 100% reset, completion-time alignment, priced-only $/1%, and unified device_name
+                t0 = 1766300000.0
+                rt1_ts = t0 + 3600.0
+                rt1_iso = datetime.fromtimestamp(rt1_ts, timezone.utc).isoformat(timespec="seconds")
+                rt2_iso = datetime.fromtimestamp(t0 + 25200.0, timezone.utc).isoformat(timespec="seconds")
+                rt3_iso = datetime.fromtimestamp(t0 + 46800.0, timezone.utc).isoformat(timespec="seconds")
+                mk_snap = lambda ts, r, rt, dname="Old-Name": {
+                    "v": 1,
+                    "ts": ts,
+                    "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": "mac-local",
+                    "device_name": dname,
+                    "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": r, "rt": rt}},
+                }
+                snaps = [
+                    mk_snap(t0, 0.85, rt1_iso, "Old-Mac"),
+                    # After reset at t0+3600, user burned 20% down to 80% (< 85%!) with new rt2!
+                    mk_snap(t0 + 5400.0, 0.80, rt2_iso, "Old-Mac"),
+                    # Next drop 80% -> 75% (-5%) caused by a 45s call that STARTED before t0+5400 and FINISHED after!
+                    mk_snap(t0 + 6000.0, 0.75, rt2_iso, "Old-Mac"),
+                    # Tiny drop 75% -> 74% with an UNPRICED model (should not dilute priced avg_cost_per_pct!)
+                    mk_snap(t0 + 6600.0, 0.74, rt2_iso, "Old-Mac"),
+                    # Reset to 100% then tiny usage 99.7%, then reset across rt3 back to 100% (diff=+0.3% < 0.5%, rt="")
+                    mk_snap(t0 + 25800.0, 0.997, rt3_iso, "Old-Mac"),
+                    mk_snap(t0 + 47400.0, 1.0, "", "Old-Mac"),
+                    mk_snap(t0 + 48000.0, 0.99, "", "Old-Mac"),
+                ]
+                mk_rec = lambda ts, dur_ms, model, cost, rid: {
+                    "time": datetime.fromtimestamp(ts, timezone.utc),
+                    "ts": ts,
+                    "day": datetime.fromtimestamp(ts, timezone.utc).date().isoformat(),
+                    "agent": "Antigravity",
+                    "kind": "app",
+                    "conversation": f"c-{rid}",
+                    "step": 1,
+                    "model": model,
+                    "raw_model": model,
+                    "effort": "",
+                    "input": 100_000,
+                    "output": 5_000,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "cost": cost,
+                    "ttft_ms": 1000,
+                    "duration_ms": dur_ms,
+                    "speed": 100.0,
+                    "response": rid,
+                    "device_id": "mac-local",
+                    "device_name": "New-Mac",
+                }
+                recs = [
+                    # Pre-reset call (should NOT leak into post-reset 100% -> 80% drop!)
+                    mk_rec(t0 + 1800.0, 3000, "gemini-4-neon", 10.0, "pre-reset"),
+                    # Post-reset call in (t0+3600, t0+5400] -> $40 / 20% = $2.00/1%
+                    mk_rec(t0 + 4200.0, 3000, "gemini-4-neon", 40.0, "post-reset"),
+                    # Long 45s call starting at t0+5385 (15s BEFORE t0+5400 snapshot!) and finishing at t0+5430 (AFTER!)
+                    # -> Completion time aligns it cleanly to the 80% -> 75% (-5%) interval ($10 / 5% = $2.00/1%)!
+                    mk_rec(t0 + 5385.0, 45_000, "gemini-4-neon", 10.0, "straddle-call"),
+                    # Unpriced model call in 75% -> 74% (-1%) interval (cost=None -> must NOT dilute $/1%!)
+                    mk_rec(t0 + 6300.0, 2000, "gemini-4-unpriced-mock", None, "unpriced-call"),
+                    # Small post-reset call in (t0+25200, t0+25800] causing 100% -> 99.7% (-0.3%) -> $0.60 / 0.3% = $2.00/1%
+                    mk_rec(t0 + 25500.0, 2000, "gemini-4-neon", 0.6, "tiny-drop-call"),
+                    # Post tiny-reset drop 100% -> 99% (-1%) with $2.00 -> confirms plateau_anchor reset to 100.0%!
+                    mk_rec(t0 + 47700.0, 2000, "gemini-4-neon", 2.0, "after-tiny-reset"),
+                ]
+                recon = module.build_reconciliation(
+                    recs,
+                    snaps,
+                    [],
+                    None,
+                    "mac-local",
+                    "New-Mac",
+                    device_names={"mac-local": "New-Mac"},
+                )
+                s = recon["series"][0]
+                self.assertEqual(s["reset_count"], 3)  # rt1 reset, 74->99.7 reset, tiny 99.7->100 reset
+                self.assertEqual(s["unaccounted_count"], 0)
+                # Verify unified device_name on points (P3-6)
+                self.assertTrue(all(p[2] == "New-Mac" for p in s["points"]))
+                # Verify priced-only $/1%: ($40 + $10 + $2) / (20% + 5% + 1%) = $52 / 26% = $2.00/1% (NOT $52/27%!)
+                self.assertAlmostEqual(s["avg_cost_per_pct"], 2.0, places=3)
+                # Verify newest interval (after tiny 99.7->100 reset) is exact 100.0% -> 99.0% (-1.0%)
+                newest_iv = s["intervals"][0]
+                self.assertEqual(newest_iv["kind"], "drop")
+                self.assertAlmostEqual(newest_iv["from_pct"], 100.0, places=1)
+                self.assertAlmostEqual(newest_iv["drop_pct"], 1.0, places=2)
+                # Verify straddling 45s call matched the 80% -> 75% drop!
+                drop_80_75 = next(iv for iv in s["intervals"] if iv["kind"] == "drop" and iv["from_pct"] == 80.0)
+                self.assertEqual(drop_80_75["status"], "matched")
+                self.assertEqual(drop_80_75["requests"], 1)
+                self.assertAlmostEqual(drop_80_75["cost"], 10.0, places=2)
+
+                # 3. P2-6: Stale orphan .cache-*.tmp cleanup (old removed, fresh kept)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                old_tmp = cache_dir / ".cache-orphan1.tmp"
+                fresh_tmp = cache_dir / ".cache-active1.tmp"
+                old_tmp.write_text("stale", encoding="utf-8")
+                fresh_tmp.write_text("fresh", encoding="utf-8")
+                stale_ts = time.time() - 1200
+                os.utime(old_tmp, (stale_ts, stale_ts))
+                store_clean = module.UsageStore(async_save=False)
+                store_clean._load_disk_cache()
+                self.assertFalse(old_tmp.exists())
+                self.assertTrue(fresh_tmp.exists())
+
+                # 4. P1-3 & P2-3 & P2-5: Folder switch failure does NOT reuse old folder_id,
+                #    gdrive ls uses --max 0, and non-JSON CLI honors --device & peer records
+                conv_dir = fake_home / ".gemini" / "antigravity" / "brain" / "c1" / ".system_generated" / "logs"
+                conv_dir.mkdir(parents=True)
+                t_now = datetime.now().astimezone() - timedelta(minutes=5)
+                (conv_dir / "transcript_full.jsonl").write_text(
+                    json.dumps({
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "created_at": t_now.isoformat(),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 4000,
+                        "output_tokens": 200,
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                fake_gdrive = root / "fake_gdrive.py"
+                fake_gdrive.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, shutil, sys\n"
+                    "from pathlib import Path\n"
+                    f"store = Path({str(drive_store)!r})\n"
+                    f"mode_f = Path({str(drive_mode)!r})\n"
+                    f"log_f = Path({str(drive_log)!r})\n"
+                    "meta_f = store / 'meta.json'\n"
+                    "blobs = store / 'blobs'; blobs.mkdir(exist_ok=True)\n"
+                    "args = sys.argv[1:]\n"
+                    "with log_f.open('a', encoding='utf-8') as lf: lf.write(' '.join(args) + '\\n')\n"
+                    "if mode_f.read_text(encoding='utf-8').strip() == 'rate_limit':\n"
+                    "    sys.stderr.write('Error 403: RATE_LIMIT_EXCEEDED\\n'); sys.exit(1)\n"
+                    "meta = json.loads(meta_f.read_text(encoding='utf-8')) if meta_f.exists() else {'seq': 0, 'items': {}}\n"
+                    "def save(): meta_f.write_text(json.dumps(meta), encoding='utf-8')\n"
+                    "def nid(): meta['seq'] += 1; return f'fid_{meta[\"seq\"]}'\n"
+                    "if args[:2] == ['readonly', 'search']:\n"
+                    "    name = args[args.index('--name-exact') + 1]\n"
+                    "    print(json.dumps([v for v in meta['items'].values() if v['name'] == name and v['mimeType'] == 'application/vnd.google-apps.folder'])); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'mkdir']:\n"
+                    "    fid = nid(); it = {'id': fid, 'name': args[2], 'mimeType': 'application/vnd.google-apps.folder', 'parent': '', 'modifiedTime': '2026-12-22T12:00:00Z'}\n"
+                    "    meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'ls']:\n"
+                    "    parent = args[2]; print(json.dumps([v for v in meta['items'].values() if v.get('parent') == parent])); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'upload']:\n"
+                    "    src = Path(args[2]); parent = args[args.index('--parent') + 1]; fid = nid()\n"
+                    "    shutil.copyfile(src, blobs / fid)\n"
+                    "    it = {'id': fid, 'name': src.name, 'mimeType': 'application/octet-stream', 'parent': parent, 'modifiedTime': '2026-12-22T12:00:01Z'}\n"
+                    "    meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'update']:\n"
+                    "    fid = args[2]; shutil.copyfile(Path(args[3]), blobs / fid); print(json.dumps(meta['items'][fid])); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'download']:\n"
+                    "    shutil.copyfile(blobs / args[2], Path(args[args.index('--out') + 1])); sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                fake_gdrive.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gdrive)
+                os.environ["ANTIGRAVITY_GDRIVE_NO_RETRY"] = "1"
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-a"
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Mac-A"
+                module.save_ui_settings({"drive_sync_folder": "FolderA"})
+                s_a = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(s_a["status"], "ok")
+                fid_a = s_a["folder_id"]
+                self.assertTrue(fid_a)
+
+                # Verify --max 0 was passed on second ls
+                module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertIn(f"readonly ls {fid_a} --max 0 --json", drive_log.read_text(encoding="utf-8"))
+
+                # Switch folder to FolderB while Drive fails -> must NOT carry over fid_a!
+                module.save_ui_settings({"drive_sync_folder": "FolderB"})
+                drive_mode.write_text("rate_limit", encoding="utf-8")
+                s_fail = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(s_fail["status"], "rate_limited")
+                self.assertEqual(s_fail["folder_name"], "FolderB")
+                self.assertEqual(s_fail["folder_id"], "")
+
+                # When Drive recovers, FolderB gets its OWN new folder_id & uploads cleanly!
+                drive_mode.write_text("ok", encoding="utf-8")
+                s_b = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(s_b["status"], "ok")
+                self.assertEqual(s_b["folder_name"], "FolderB")
+                self.assertNotEqual(s_b["folder_id"], fid_a)
+                self.assertEqual(s_b["stats"]["uploaded"], 2)
+
+                # Seed a peer file directly in sync-peers and verify non-JSON CLI honors --device!
+                peers_dir = cache_dir / "sync-peers"
+                peers_dir.mkdir(parents=True, exist_ok=True)
+                p_month = t_now.astimezone(timezone.utc).strftime("%Y-%m")
+                peer_shard = module._gzip_deterministic(
+                    module._encode_usage_shard_v2(
+                        [{
+                            "ts": (t_now + timedelta(seconds=30)).timestamp(),
+                            "agent": "Antigravity",
+                            "kind": "app",
+                            "conversation": "peer-only-conv",
+                            "step": 1,
+                            "model": "gemini-4-hydrogen",
+                            "raw_model": "gemini-4-hydrogen-medium",
+                            "input": 3000,
+                            "output": 400,
+                            "thinking_tokens": 0,
+                            "answer_tokens": 0,
+                            "cache_read": 9000,
+                            "cache_write": 0,
+                            "ttft_ms": 0,
+                            "duration_ms": 0,
+                            "speed_kind": "",
+                        }],
+                        "peer-box",
+                        "Peer-Box",
+                    )
+                )
+                (peers_dir / f"usage_peer-box_{p_month}.jsonl.gz").write_bytes(peer_shard)
+                (peers_dir / "device_peer-box.json").write_text(
+                    json.dumps({"v": 2, "device_id": "peer-box", "device_name": "Peer-Box", "platform": "Linux", "months": [p_month]}),
+                    encoding="utf-8",
+                )
+                cli_peer = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--period", "7d", "--device", "peer-box"],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ),
+                    check=True,
+                )
+                self.assertIn("Peer-Box", cli_peer.stdout)
+                self.assertIn("gemini-4-hydrogen", cli_peer.stdout)
+                self.assertNotIn("gemini-4-neon", cli_peer.stdout)
+
+                cli_all = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--period", "7d"],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ),
+                    check=True,
+                )
+                self.assertIn("多设备用量", cli_all.stdout)
+                self.assertIn("gemini-4-neon", cli_all.stdout)
+                self.assertIn("gemini-4-hydrogen", cli_all.stdout)
+
+                # 5. P1-4: SIGTERM to --quota wrapper terminates child agy process (zero orphan!)
+                child_pid_file = root / "agy_child.pid"
+                slow_agy = root / "slow_agy.py"
+                slow_agy.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, time\n"
+                    "from pathlib import Path\n"
+                    f"Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                slow_agy.chmod(0o755)
+                q_env = {**os.environ, "ANTIGRAVITY_AGY_BIN": str(slow_agy)}
+                with subprocess.Popen(
+                    [sys.executable, str(SCRIPT), "--quota", "--force"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=q_env,
+                ) as wrapper:
+                    try:
+                        deadline = time.time() + 5.0
+                        while not child_pid_file.is_file() and time.time() < deadline:
+                            time.sleep(0.05)
+                        self.assertTrue(child_pid_file.is_file())
+                        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                        wrapper.send_signal(_signal.SIGTERM)
+                        wrapper.wait(timeout=5)
+                        # Wait briefly for OS to reap the terminated child
+                        alive = True
+                        for _ in range(30):
+                            try:
+                                os.kill(child_pid, 0)
+                                time.sleep(0.05)
+                            except ProcessLookupError:
+                                alive = False
+                                break
+                        self.assertFalse(alive, f"Orphan agy child process {child_pid} survived SIGTERM!")
+                    finally:
+                        if wrapper.poll() is None:
+                            wrapper.kill()
+                            wrapper.wait(timeout=5)
+
+                # 6. P2-2: Magpie /api/quota & /api/sync CSRF and HTTP method hardening
+                magpie_check = subprocess.run(
+                    [
+                        "node",
+                        "-e",
+                        (
+                            "import { startServer } from './magpie/service.mjs';"
+                            "const srv = await startServer({ port: 0 });"
+                            "try {"
+                            "  const rGet = await fetch(`${srv.url}api/quota?force=1`);"
+                            "  if (rGet.status !== 405) throw new Error(`GET quota expected 405, got ${rGet.status}`);"
+                            "  const rHead = await fetch(`${srv.url}api/quota?force=1`, { method: 'HEAD' });"
+                            "  if (rHead.status !== 405) throw new Error(`HEAD quota expected 405, got ${rHead.status}`);"
+                            "  const rCsrf = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' }, body: '{}' });"
+                            "  if (rCsrf.status !== 403) throw new Error(`CSRF quota expected 403, got ${rCsrf.status}`);"
+                            "  const rCt = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });"
+                            "  if (rCt.status !== 415) throw new Error(`non-JSON quota expected 415, got ${rCt.status}`);"
+                            "  const rSyncCt = await fetch(`${srv.url}api/sync`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });"
+                            "  if (rSyncCt.status !== 415) throw new Error(`non-JSON sync expected 415, got ${rSyncCt.status}`);"
+                            "  const rOk = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: false }) });"
+                            "  if (rOk.status !== 200) throw new Error(`POST quota expected 200, got ${rOk.status}`);"
+                            "} finally { await srv.stop(); }"
+                        ),
+                    ],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "ANTIGRAVITY_AGY_BIN": "none"},
+                    check=True,
+                )
+                self.assertEqual(magpie_check.returncode, 0)
+            finally:
+                module._DEVICE_ID_MEM_CACHE = None
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
+
 
 if __name__ == "__main__":
     unittest.main()

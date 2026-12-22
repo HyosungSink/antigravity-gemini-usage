@@ -3,7 +3,7 @@
   "name": "antigravity-gemini-usage",
   "displayName": "Gemini 用量",
   "version": "1.1.0",
-  "description": "统计本机 Antigravity 的 Gemini 请求、Token 和缓存命中率。数据只来自本地会话文件，无需登录或联网。",
+  "description": "只读统计本机及多设备 Antigravity 的 Gemini 请求、Token、缓存命中率、测速、估算费用与多设备服务端额度对账。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Gemini 用量侧栏",

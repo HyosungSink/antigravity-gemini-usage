@@ -237,11 +237,20 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
   return run;
 }
 
+function killProcTree(proc) {
+  if (!proc || proc.killed) return;
+  if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, "SIGTERM");
+      return;
+    } catch {}
+  }
+  try { proc.kill("SIGTERM"); } catch {}
+}
+
 function stopQuotaProc(targetProc = quotaProc) {
   if (!targetProc) return;
-  if (!targetProc.killed) {
-    try { targetProc.kill(); } catch {}
-  }
+  killProcTree(targetProc);
   if (quotaProc === targetProc) {
     quotaProc = null;
   }
@@ -261,7 +270,11 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
     if (activitySig) args.push("--activity-sig", String(activitySig));
     let proc;
     try {
-      proc = spawn("python3", args, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+      proc = spawn("python3", args, {
+        cwd: ROOT,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
     } catch (err) {
       reject(err);
       return;
@@ -309,9 +322,7 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
 
 function stopSyncProc(targetProc = syncProc) {
   if (!targetProc) return;
-  if (!targetProc.killed) {
-    try { targetProc.kill(); } catch {}
-  }
+  killProcTree(targetProc);
   if (syncProc === targetProc) {
     syncProc = null;
   }
@@ -330,7 +341,11 @@ function runDriveSync({ force = false } = {}) {
     if (forced) args.push("--force");
     let proc;
     try {
-      proc = spawn("python3", args, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+      proc = spawn("python3", args, {
+        cwd: ROOT,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
     } catch (err) {
       reject(err);
       return;
@@ -418,10 +433,21 @@ function reportMarkdown(data) {
   const periodLabel = data.period === "custom" && data.start_date
     ? `${data.start_date} ~ ${data.end_date || data.start_date}`
     : data.period;
+  const devices = Array.isArray(data.devices) ? data.devices : [];
+  const devFilter = data.device || "all";
+  const isMulti = devices.length > 1 && devFilter === "all";
+  const title = isMulti ? "## Antigravity Gemini 多设备用量" : "## Antigravity Gemini 本地用量";
+  let devPart = "";
+  if (isMulti) {
+    devPart = ` · 设备：\`全部 ${devices.length} 台\``;
+  } else if (devFilter && devFilter !== "all") {
+    const matched = devices.find((d) => d.device_id === devFilter || (devFilter === "local" && d.is_local));
+    devPart = ` · 设备：\`${matched ? matched.device_name : devFilter}\``;
+  }
   const lines = [
-    "## Antigravity Gemini 本地用量",
+    title,
     "",
-    `范围：\`${periodLabel}\` · 更新时间：\`${data.generated_at}\` · 输出速度：\`${speedText}\` · 首字平均：\`${ttftText}\``,
+    `范围：\`${periodLabel}\`${devPart} · 更新时间：\`${data.generated_at}\` · 输出速度：\`${speedText}\` · 首字平均：\`${ttftText}\``,
     "",
     "| 请求 | 总 Token | 输入 | 输出 | 缓存命中率 | 估算费用 |",
     "| ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -438,7 +464,16 @@ function reportMarkdown(data) {
       : "—";
     lines.push(`| ${item.model} | ${item.requests} | ${compact(item.tokens)} | ${percent(item.cache_hit)} | ${costStr} |`);
   }
-  lines.push("", "> 费用是本地估算，Google 服务端剩余额度没有被查询。");
+  const hasLiveQuota = Boolean(
+    data.quota &&
+    data.quota.status === "ok" &&
+    ((Array.isArray(data.quota.groups) && data.quota.groups.length > 0) || data.quota.summary_text)
+  );
+  const quotaNote = hasLiveQuota
+    ? "服务端剩余额度经由官方 agy CLI 异步缓存查询。"
+    : "Google 服务端剩余额度没有被查询。";
+  const multiNote = isMulti ? `（已合并 ${devices.length} 台同步设备）` : "";
+  lines.push("", `> 费用是本地估算${multiNote}，${quotaNote}`);
   if (data.side_question_duplicates) {
     lines.push(`> 已移除 ${data.side_question_duplicates} 条与主会话重合的 Side question 请求。`);
   }

@@ -227,11 +227,20 @@ async function queryReport({ period = "default", start = "", end = "", source = 
   return run;
 }
 
+function killProcTree(proc) {
+  if (!proc || proc.killed) return;
+  if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, "SIGTERM");
+      return;
+    } catch {}
+  }
+  try { proc.kill("SIGTERM"); } catch {}
+}
+
 function stopQuotaProc(targetProc = quotaProc) {
   if (!targetProc) return;
-  if (!targetProc.killed) {
-    try { targetProc.kill(); } catch {}
-  }
+  killProcTree(targetProc);
   if (quotaProc === targetProc) {
     quotaProc = null;
   }
@@ -251,7 +260,11 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
     if (activitySig) args.push("--activity-sig", String(activitySig));
     let proc;
     try {
-      proc = spawn("python3", args, { cwd: HERE, stdio: ["ignore", "pipe", "pipe"] });
+      proc = spawn("python3", args, {
+        cwd: HERE,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
     } catch (err) {
       reject(err);
       return;
@@ -299,9 +312,7 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
 
 function stopSyncProc(targetProc = syncProc) {
   if (!targetProc) return;
-  if (!targetProc.killed) {
-    try { targetProc.kill(); } catch {}
-  }
+  killProcTree(targetProc);
   if (syncProc === targetProc) {
     syncProc = null;
   }
@@ -320,7 +331,11 @@ function runDriveSync({ force = false } = {}) {
     if (forced) args.push("--force");
     let proc;
     try {
-      proc = spawn("python3", args, { cwd: HERE, stdio: ["ignore", "pipe", "pipe"] });
+      proc = spawn("python3", args, {
+        cwd: HERE,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
     } catch (err) {
       reject(err);
       return;
@@ -596,19 +611,62 @@ export async function startServer({ port = 3498 } = {}) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
-        let body = {};
         const ct = String(req.headers["content-type"] || "").toLowerCase();
-        if (ct.includes("application/json")) {
-          try {
-            body = await readJsonBody(req);
-          } catch (error) {
-            const status = /too large/i.test(error?.message) ? 413 : 400;
-            sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
-            return;
-          }
+        if (!ct.includes("application/json")) {
+          sendJson(res, 415, { error: "content-type must be application/json" }, reqOrigin);
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          const status = /too large/i.test(error?.message) ? 413 : 400;
+          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+          return;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid sync payload" }, reqOrigin);
+          return;
         }
         try {
-          const data = await runDriveSync({ force: Boolean(body && body.force) });
+          const data = await runDriveSync({ force: Boolean(body.force) });
+          sendJson(res, 200, data, reqOrigin);
+        } catch (error) {
+          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+        }
+        return;
+      }
+      sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "POST" });
+      return;
+    }
+    if (url.pathname === "/api/quota") {
+      if (method === "POST") {
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
+          sendJson(res, 403, { error: "forbidden origin" });
+          return;
+        }
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          sendJson(res, 415, { error: "content-type must be application/json" }, reqOrigin);
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          const status = /too large/i.test(error?.message) ? 413 : 400;
+          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+          return;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          sendJson(res, 400, { error: "invalid quota payload" }, reqOrigin);
+          return;
+        }
+        try {
+          const force = Boolean(body.force);
+          const activitySig = typeof body.activity_sig === "string" ? body.activity_sig.trim() : "";
+          const data = await queryQuota({ force, activitySig });
           sendJson(res, 200, data, reqOrigin);
         } catch (error) {
           sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
@@ -635,17 +693,6 @@ export async function startServer({ port = 3498 } = {}) {
           limit: url.searchParams.get("limit") || 400,
           offset: url.searchParams.get("offset") || 0,
         });
-        sendJson(res, 200, data, reqOrigin, headOnly);
-      } catch (error) {
-        sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
-      }
-      return;
-    }
-    if (url.pathname === "/api/quota") {
-      try {
-        const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
-        const activitySig = (url.searchParams.get("activity_sig") || "").trim();
-        const data = await queryQuota({ force, activitySig });
         sendJson(res, 200, data, reqOrigin, headOnly);
       } catch (error) {
         sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);

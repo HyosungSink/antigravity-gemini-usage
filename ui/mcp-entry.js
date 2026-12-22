@@ -137,6 +137,7 @@ async function boot() {
     if (args) {
       if (args.period) dashboard.getState().period = args.period;
       if (args.source) dashboard.getState().source = args.source;
+      if (args.device) dashboard.getState().device = args.device;
       if (args.start) {
         dashboard.getState().customStart = args.start;
         dashboard.getState().period = "custom";
