@@ -4793,11 +4793,12 @@ export function createUsageDashboard(mount, adapter) {
       const perPctSub = effCpp != null
         ? rc.kpiPerPctSub(money(effFullCost || 0), effTpp ? compact(effTpp) : "", rangeStr)
         : rc.kpiPerPctEmptySub;
-      const perPctCaveatHtml = calMode === "calibrated"
-        ? `<div class="recon-kpi-caveat is-cal" title="${esc(rc.kpiPerPctTip)}">${esc(rc.kpiPerPctCaveatCal(cal.calibrated_count || 1))}</div>`
+      const perPctCaveatText = calMode === "calibrated"
+        ? rc.kpiPerPctCaveatCal(cal.calibrated_count || 1)
         : calMode === "provisional"
-          ? `<div class="recon-kpi-caveat is-prov" title="${esc(rc.kpiPerPctTip)}">${esc(rc.kpiPerPctCaveatProv(settleMin))}</div>`
+          ? rc.kpiPerPctCaveatProv(settleMin)
           : "";
+      const perPctCaveatCls = calMode === "calibrated" ? " is-cal" : calMode === "provisional" ? " is-prov" : "";
 
       const tail = active.since_last_change;
       const tailBannerHtml = tail && tail.requests > 0
@@ -5003,28 +5004,31 @@ export function createUsageDashboard(mount, adapter) {
           <div class="seg" role="tablist">${seriesTabsHtml}</div>
           ${tailBannerHtml}
         </div>
-        <div class="recon-kpi-grid">
-          <div class="card recon-kpi-card">
-            <div class="kpi-label">${esc(rc.kpiCurrent)}</div>
-            <div class="kpi-value ${curTier}">${active.current_pct}%</div>
-            <div class="kpi-sub">${esc(resetSub)}</div>
-          </div>
-          <div class="card recon-kpi-card">
-            <div class="kpi-label">${esc(rc.kpiTrackedDrop)}</div>
-            <div class="kpi-value">-${epTotalDrop}%</div>
-            <div class="kpi-sub${epUnaccDrop > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(epMatchedDrop, epUnaccDrop, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</div>
-          </div>
-          <div class="card recon-kpi-card">
-            <div class="kpi-label">${esc(rc.kpiReconciled)}</div>
-            <div class="kpi-value money">${esc(money(epTotalCost))}</div>
-            <div class="kpi-sub">${esc(rc.kpiReconciledSub(epTotalReqs, compact(epTotalTok)))}</div>
-          </div>
-          <div class="card recon-kpi-card" title="${esc(rc.kpiPerPctTip)}">
-            <div class="kpi-label">${esc(rc.kpiPerPct)}</div>
-            <div class="kpi-value">${esc(perPctVal)}</div>
-            <div class="kpi-sub">${esc(perPctSub)}</div>
-            ${perPctCaveatHtml}
-          </div>
+        <div class="recon-summary-line">
+          <span class="recon-sum-item">
+            <span class="recon-sum-label">${esc(rc.kpiCurrent)}</span>
+            <strong class="recon-sum-val num ${curTier}">${active.current_pct}%</strong>
+            <span class="recon-sum-detail">${esc(resetSub)}</span>
+          </span>
+          <span class="recon-sum-sep" aria-hidden="true">·</span>
+          <span class="recon-sum-item">
+            <span class="recon-sum-label">${esc(rc.kpiTrackedDrop)}</span>
+            <strong class="recon-sum-val num">-${epTotalDrop}%</strong>
+            <span class="recon-sum-detail${epUnaccDrop > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(epMatchedDrop, epUnaccDrop, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</span>
+          </span>
+          <span class="recon-sum-sep" aria-hidden="true">·</span>
+          <span class="recon-sum-item">
+            <span class="recon-sum-label">${esc(rc.kpiReconciled)}</span>
+            <strong class="recon-sum-val num money">${esc(money(epTotalCost))}</strong>
+            <span class="recon-sum-detail">${esc(rc.kpiReconciledSub(epTotalReqs, compact(epTotalTok)))}</span>
+          </span>
+          <span class="recon-sum-sep" aria-hidden="true">·</span>
+          <span class="recon-sum-item" title="${esc(rc.kpiPerPctTip)}">
+            <span class="recon-sum-label">${esc(rc.kpiPerPct)}</span>
+            <strong class="recon-sum-val num">${esc(perPctVal)}</strong>
+            <span class="recon-sum-detail">${esc(perPctSub)}</span>
+            ${perPctCaveatText ? `<span class="recon-sum-caveat${perPctCaveatCls}">${esc(perPctCaveatText)}</span>` : ""}
+          </span>
         </div>
         <div class="card recon-chart-card">
           <div class="recon-card-head">
