@@ -3252,11 +3252,6 @@ table.req-table tr.detail-row td {
   flex: none;
 }
 
-.recon-tail-note {
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
 .recon-summary-line {
   display: flex;
   align-items: baseline;

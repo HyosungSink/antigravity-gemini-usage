@@ -555,7 +555,6 @@ const I18N = {
       kpiPerPctTip: "不同模型、缓存命中率与服务端计费规则下，每 1% 额度未必等价于固定 API 美元费用；此处仅作参考量级，不代表精准折算。",
       kpiPerPctEmpty: "待采集下次下降",
       kpiPerPctEmptySub: "至少观察到 1 次额度下降后自动校准",
-      tailNote: (reqs, tok, cost) => `距上次额度变化后，已累计 ${reqs} 次请求（${tok} Token · ${cost}），尚未触发下一次百分比变动`,
       chartTitle: "额度变化与等价满窗额度",
       chartLegendQuota: "剩余额度 %",
       chartLegendEstQuota: (cppStr) => `费用反推估算 %${cppStr ? `（~${cppStr}/1%）` : ""}`,
@@ -934,7 +933,6 @@ const I18N = {
       kpiPerPctTip: "Each 1% of quota is not guaranteed to map linearly to a fixed API dollar amount across models, cache ratios, or server metering rules; treat this as an approximate reference only.",
       kpiPerPctEmpty: "Awaiting next drop",
       kpiPerPctEmptySub: "Calibrates automatically after the first tracked drop",
-      tailNote: (reqs, tok, cost) => `Since last quota change: ${reqs} requests (${tok} tokens · ${cost}) not yet reflected in a % drop`,
       chartTitle: "Quota Trajectory & Implied Dollar Budget",
       chartLegendQuota: "Remaining %",
       chartLegendEstQuota: (cppStr) => `Cost-Implied %${cppStr ? ` (~${cppStr}/1%)` : ""}`,
@@ -4796,11 +4794,6 @@ export function createUsageDashboard(mount, adapter) {
         ? cal.calibrated_avg_cost_per_pct
         : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
 
-      const tail = active.since_last_change;
-      const tailBannerHtml = tail && tail.requests > 0
-        ? `<div class="recon-tail-note">${esc(rc.tailNote(tail.requests, compact(tail.tokens || 0), money(tail.cost || 0)))}</div>`
-        : "";
-
       const renderCalStatusPill = (ep) => {
         const grade = ep.calibration || (ep.status === "unaccounted" ? "unaccounted" : "matched");
         if (grade === "confirmed") {
@@ -5005,7 +4998,6 @@ export function createUsageDashboard(mount, adapter) {
       bodyHtml = `
         <div class="recon-series-bar">
           <div class="seg" role="tablist">${seriesTabsHtml}</div>
-          ${tailBannerHtml}
         </div>
         <div class="recon-summary-line">
           <span class="recon-sum-item">
