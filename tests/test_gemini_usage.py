@@ -867,8 +867,20 @@ class UsageTests(unittest.TestCase):
                 # Underlying model aliases merge cleanly into canonical base models
                 self.assertEqual(module.normalize_model("gemini-flash-worker-agy"), "gemini-4-hydrogen")
                 self.assertEqual(module.normalize_model("gemini-pro-orchestrator-g1-pro"), "gemini-4-argon")
+                self.assertEqual(module.normalize_model("gemini-pro-orchestrator-neon"), "gemini-4-neon")
+                self.assertEqual(module.normalize_model("gemini-pro-orchestrator-neon-high"), "gemini-4-neon")
+                self.assertEqual(module.normalize_model("gemini-pro-orchestrator-carbon"), "gemini-4-carbon")
+                self.assertEqual(module.normalize_model("gemini-orchestrator-neon-trial"), "gemini-4-neon")
                 self.assertEqual(module.normalize_model("gemini-4-argon-trial"), "gemini-4-argon")
                 self.assertEqual(module.normalize_model("gemini-4-neon-trial"), "gemini-4-neon")
+                self.assertEqual(
+                    module.record_cost("gemini-pro-orchestrator-neon", 100_000, 10_000, 50_000, 0),
+                    module.record_cost("gemini-4-neon", 100_000, 10_000, 50_000, 0),
+                )
+                self.assertEqual(
+                    module.record_cost("gemini-pro-orchestrator-carbon", 250_000, 10_000, 50_000, 0),
+                    module.record_cost("gemini-4-carbon", 250_000, 10_000, 50_000, 0),
+                )
                 self.assertEqual(
                     module.record_cost("gemini-flash-worker-agy", 100_000, 10_000, 50_000, 0),
                     module.record_cost("gemini-4-hydrogen", 100_000, 10_000, 50_000, 0),

@@ -104,6 +104,10 @@ EFFORT_SUFFIX = re.compile(
 )
 DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
 TRIAL_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-trial$", re.I)
+ORCHESTRATOR_ELEMENT_RE = re.compile(
+    r"^(?:gemini-(?:pro-)?orchestrator|orchestrator)[-\s(]+(neon|carbon|argon|hydrogen|helium|titanium)\)?(?:-[a-z]|-trial)?$",
+    re.I,
+)
 DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "gemini-neon": "gemini-4-neon",
     "gemini-hydrogen": "gemini-4-hydrogen",
@@ -117,6 +121,12 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "orchestrator-(hydrogen)": "gemini-4-hydrogen",
     "orchestrator-(helium)": "gemini-4-helium",
     "orchestrator-(titanium)": "gemini-4-titanium",
+    "gemini-pro-orchestrator-neon": "gemini-4-neon",
+    "gemini-pro-orchestrator-carbon": "gemini-4-carbon",
+    "gemini-pro-orchestrator-argon": "gemini-4-argon",
+    "gemini-pro-orchestrator-hydrogen": "gemini-4-hydrogen",
+    "gemini-pro-orchestrator-helium": "gemini-4-helium",
+    "gemini-pro-orchestrator-titanium": "gemini-4-titanium",
     "gemini-flash-worker-agy": "gemini-4-hydrogen",
     "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
     "gemini-4-argon-trial": "gemini-4-argon",
@@ -124,7 +134,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync)-.+\.tmp$")
-CACHE_VERSION = 10
+CACHE_VERSION = 11
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -289,6 +299,9 @@ def normalize_model(raw: Any) -> str:
     model = re.sub(r"\s+", "-", text)
     if model in DISPLAY_MODEL_ALIASES:
         return DISPLAY_MODEL_ALIASES[model]
+    orch_match = ORCHESTRATOR_ELEMENT_RE.match(model)
+    if orch_match:
+        return f"gemini-4-{orch_match.group(1).lower()}"
     trial_match = TRIAL_SUFFIX.match(model)
     if trial_match:
         model = trial_match.group(1)
@@ -825,7 +838,7 @@ def transcript_files() -> list[tuple[Path, str, str, str]]:
 
 
 def record_cost(model: str, inp: int, out: int, cache_read: int, cache_write: int) -> float | None:
-    price = PRICES.get(model)
+    price = PRICES.get(model) or PRICES.get(normalize_model(model))
     if not price:
         return None
     is_long = (inp + cache_read + cache_write) > LONG_CONTEXT_THRESHOLD
