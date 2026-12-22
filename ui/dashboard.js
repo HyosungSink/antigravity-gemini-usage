@@ -568,6 +568,8 @@ const I18N = {
       chartLegendUnacc: "未匹配扣减",
       zoomReset: "重置全览",
       brushHint: "左右拖动窗帘手柄缩放时间范围，拖动中间平移，双击重置",
+      subTabChart: "额度曲线",
+      subTabTable: "空白夹逼校准段",
       tableTitle: "空白夹逼校准段",
       tableMeta: (snaps, settleMin) => `${snaps} 个快照 · 静默阈值 ${settleMin} 分钟 · 点击展开过程快照与明细`,
       colWindow: "时间区间",
@@ -948,6 +950,8 @@ const I18N = {
       chartLegendUnacc: "Unaccounted",
       zoomReset: "Reset zoom",
       brushHint: "Drag curtain handles to zoom, drag window to pan, double-click to reset",
+      subTabChart: "Quota Chart",
+      subTabTable: "Calibration Segments",
       tableTitle: "Idle-Bracketed Calibration Segments",
       tableMeta: (snaps, settleMin) => `${snaps} snapshots · ${settleMin}m settle window · Click row for raw snapshots & breakdown`,
       colWindow: "Time Window",
@@ -1348,6 +1352,7 @@ export function createUsageDashboard(mount, adapter) {
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
     reconcileSeriesKey: "",
+    reconcileSubTab: "chart",
     reconcileZoom: {},
     expandedIntervalKey: null,
     data: null,
@@ -5027,20 +5032,8 @@ export function createUsageDashboard(mount, adapter) {
         : "";
       const hasFullQuotaCurve = Boolean(effCpp && Number(effCpp) > 0);
 
-      bodyHtml = `
-        <div class="recon-summary-line">
-          <span class="recon-sum-item">
-            <span class="recon-sum-label">${esc(rc.kpiTrackedDrop)}</span>
-            <strong class="recon-sum-val num">-${epTotalDrop}%</strong>
-            <span class="recon-sum-detail${epUnaccDrop > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(epMatchedDrop, epUnaccDrop, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</span>
-          </span>
-          <span class="recon-sum-sep" aria-hidden="true">·</span>
-          <span class="recon-sum-item">
-            <span class="recon-sum-label">${esc(rc.kpiReconciled)}</span>
-            <strong class="recon-sum-val num money">${esc(money(epTotalCost))}</strong>
-            <span class="recon-sum-detail">${esc(rc.kpiReconciledSub(epTotalReqs, compact(epTotalTok)))}</span>
-          </span>
-        </div>
+      const subTab = state.reconcileSubTab === "table" ? "table" : "chart";
+      const chartCardHtml = `
         <div class="card recon-chart-card">
           <div class="recon-card-head">
             <div class="recon-head-left">
@@ -5059,7 +5052,8 @@ export function createUsageDashboard(mount, adapter) {
           </div>
           <div class="recon-chart-stage${hasFullQuotaCurve ? " is-stacked" : ""}" id="reconcile-chart-stage"></div>
           <div class="recon-brush-stage" id="reconcile-brush-stage" title="${esc(rc.brushHint)}"></div>
-        </div>
+        </div>`;
+      const tableCardHtml = `
         <div class="card table-card">
           <div class="recon-card-head">
             <span class="recon-card-title">${esc(rc.tableTitle)}</span>
@@ -5067,6 +5061,28 @@ export function createUsageDashboard(mount, adapter) {
           </div>
           ${tableHtml}
         </div>`;
+
+      bodyHtml = `
+        <div class="recon-subnav-row">
+          <div class="recon-subnav" role="tablist">
+            <button class="recon-subtab${subTab === "chart" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "chart"}" data-recon-subtab="chart">${esc(rc.subTabChart)}</button>
+            <button class="recon-subtab${subTab === "table" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "table"}" data-recon-subtab="table">${esc(rc.subTabTable)}<span class="recon-subtab-cnt num">${episodes.length}</span></button>
+          </div>
+          <div class="recon-summary-line">
+            <span class="recon-sum-item">
+              <span class="recon-sum-label">${esc(rc.kpiTrackedDrop)}</span>
+              <strong class="recon-sum-val num">-${epTotalDrop}%</strong>
+              <span class="recon-sum-detail${epUnaccDrop > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(epMatchedDrop, epUnaccDrop, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</span>
+            </span>
+            <span class="recon-sum-sep" aria-hidden="true">·</span>
+            <span class="recon-sum-item">
+              <span class="recon-sum-label">${esc(rc.kpiReconciled)}</span>
+              <strong class="recon-sum-val num money">${esc(money(epTotalCost))}</strong>
+              <span class="recon-sum-detail">${esc(rc.kpiReconciledSub(epTotalReqs, compact(epTotalTok)))}</span>
+            </span>
+          </div>
+        </div>
+        ${subTab === "table" ? tableCardHtml : chartCardHtml}`;
     }
 
     return `
@@ -5108,8 +5124,18 @@ export function createUsageDashboard(mount, adapter) {
       if (v < minP) minP = v;
       if (v > maxP) maxP = v;
     }
-    if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP - minP < 0.05) {
+    if (!Number.isFinite(minP) || !Number.isFinite(maxP)) {
       return { yMin: 0, yMax: 100, step: 25 };
+    }
+    if (maxP - minP < 0.05) {
+      const step = 0.5;
+      let yMax = Math.min(100, Math.ceil((maxP + 1.0) / step) * step);
+      let yMin = Number((yMax - 4 * step).toFixed(4));
+      if (yMin < 0) {
+        yMin = 0;
+        yMax = 4 * step;
+      }
+      return { yMin, yMax, step };
     }
     const span = maxP - minP;
     const pad = Math.max(0.2, span * 0.10);
@@ -7719,6 +7745,21 @@ export function createUsageDashboard(mount, adapter) {
         if (key && key !== state.reconcileSeriesKey) {
           state.reconcileSeriesKey = key;
           state.expandedIntervalKey = null;
+          render();
+        }
+      });
+    });
+
+    mount.querySelectorAll("[data-recon-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.getAttribute("data-recon-subtab");
+        if ((tab === "chart" || tab === "table") && tab !== state.reconcileSubTab) {
+          if (reconActiveDragCleanup) {
+            reconActiveDragCleanup();
+            reconActiveDragCleanup = null;
+          }
+          hideTooltip();
+          state.reconcileSubTab = tab;
           render();
         }
       });
