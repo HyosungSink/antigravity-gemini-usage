@@ -475,7 +475,7 @@ const I18N = {
       driveIntervalManual: "仅手动",
       driveSyncNow: "立即同步",
       driveSyncing: "同步中…",
-      driveStatusOk: (tStr, peers) => `已同步${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · 发现 ${peers} 台其他设备` : " · 仅本机"}`,
+      driveStatusOk: (tStr, peers, sizeStr = "") => `已同步${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · ${peers} 台其他设备` : " · 仅本机"}${sizeStr ? ` · 云端 ${sizeStr}` : ""}`,
       driveStatusIdle: "尚未同步，点击「同步云盘」初始化云盘目录",
       driveStatusDisabled: "云盘同步已关闭",
       driveStatusCliMissing: "未检测到官方 gdrive CLI，请先在插件市场添加官方 Google Drive 插件",
@@ -792,7 +792,7 @@ const I18N = {
       driveIntervalManual: "Manual",
       driveSyncNow: "Sync now",
       driveSyncing: "Syncing…",
-      driveStatusOk: (tStr, peers) => `Synced${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · ${peers} peer${peers > 1 ? "s" : ""}` : " · local only"}`,
+      driveStatusOk: (tStr, peers, sizeStr = "") => `Synced${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · ${peers} peer${peers > 1 ? "s" : ""}` : " · local only"}${sizeStr ? ` · ${sizeStr}` : ""}`,
       driveStatusIdle: "Not synced yet — click Sync Drive to initialize Drive folder",
       driveStatusDisabled: "Drive sync is turned off",
       driveStatusCliMissing: "Official gdrive CLI not found — add the official Google Drive plugin first",
@@ -2595,7 +2595,11 @@ export function createUsageDashboard(mount, adapter) {
     }
     if (ds.status === "ok") {
       const peers = Number(ds.stats?.peers ?? Math.max(0, (state.data?.devices?.length || 1) - 1));
-      const msg = st.driveStatusOk(formatSyncAge(ds), peers);
+      const totalBytes = Number(ds.stats?.bytes_total_local || 0);
+      const sizeStr = totalBytes > 0
+        ? (totalBytes >= 1024 * 1024 ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB` : `${(totalBytes / 1024).toFixed(1)} KB`)
+        : "";
+      const msg = st.driveStatusOk(formatSyncAge(ds), peers, sizeStr);
       return { kind: "ok", badge: msg, text: msg };
     }
     if (ds.status === "auth_required") {

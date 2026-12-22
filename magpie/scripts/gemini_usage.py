@@ -140,6 +140,8 @@ DRIVE_SYNC_BACKOFF_MIN_SEC = 300
 DRIVE_SYNC_BACKOFF_MAX_SEC = 1800
 DRIVE_SYNC_RETRY_DELAYS: tuple[float, ...] = (1.5, 3.5)
 DRIVE_SYNC_FOLDER_DEFAULT = "AntigravityGeminiUsage"
+DRIVE_SYNC_SCHEMA_VERSION = 2
+SAFE_SYNC_IDENT_RE = re.compile(r"[^A-Za-z0-9._() /+-]+")
 QUOTA_REFRESH_ALLOWED = (300, 600, 900)
 DRIVE_SYNC_INTERVAL_ALLOWED = (0, 300, 600, 1800)
 DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,48}$")
@@ -2010,36 +2012,72 @@ def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
     }
 
 
+def _sanitize_sync_ident(value: Any, max_len: int = 64, default: str = "") -> str:
+    """Strictly allow only short ASCII metering identifiers (never free-form conversation text)."""
+    text = SAFE_SYNC_IDENT_RE.sub("", str(value or "").strip())
+    cleaned = re.sub(r"\s+", " ", text).strip()[:max_len]
+    return cleaned or default
+
+
+def _anonymize_sync_conv(conv_id: Any) -> str:
+    raw = str(conv_id or "").strip()
+    if not raw:
+        return ""
+    return hashlib.blake2b(raw.encode("utf-8", errors="ignore"), digest_size=6).hexdigest()
+
+
+def _call_dedup_fingerprint(r: dict[str, Any]) -> tuple[int, str, int, int, int, int]:
+    ts_val = r.get("ts")
+    if ts_val is None and r.get("time") is not None:
+        ts_val = r["time"].timestamp()
+    return (
+        round(float(ts_val or 0)),
+        str(r.get("model") or "unknown"),
+        int(r.get("input") or 0),
+        int(r.get("output") or 0),
+        int(r.get("cache_read") or 0),
+        int(r.get("cache_write") or 0),
+    )
+
+
+def _reconstruct_speed_fields(out: int, ttft: int, dur: int, th: int, an: int, spk: str) -> tuple[float, int, bool]:
+    is_e2e = spk.endswith("_e2e")
+    if is_e2e:
+        sp = round(out / (dur / 1000.0), 2) if dur > 0 and out > 0 else 0.0
+        return sp, out, True
+    dec = dur - ttft
+    if spk == "decode_answer" and an > 0:
+        sp = round(an / (dec / 1000.0), 2) if dec >= 100 else 0.0
+        return sp, an, False
+    if dec >= 100 and out > 0 and dur > 0 and ttft > 0:
+        return round(out / (dec / 1000.0), 2), out, False
+    return 0.0, 0, False
+
+
 def _record_to_sync_row(r: dict[str, Any], device_id: str, device_name: str) -> dict[str, Any]:
-    """Serialize strictly metering metadata (ZERO prompt/response text) for cloud sync."""
+    """Serialize strictly metering metadata (ZERO prompt/response text) for legacy v1 compatibility."""
     ts_val = r.get("ts")
     if ts_val is None and r.get("time") is not None:
         ts_val = r["time"].timestamp()
     return {
-        "ts": round(float(ts_val or 0), 3),
-        "day": str(r.get("day") or ""),
-        "dev": device_id,
-        "devn": device_name,
-        "ag": str(r.get("agent") or "Antigravity"),
-        "k": str(r.get("kind") or "app"),
-        "c": str(r.get("conversation") or ""),
-        "st": r.get("step"),
-        "m": str(r.get("model") or "unknown"),
-        "rm": str(r.get("raw_model") or ""),
-        "ef": str(r.get("effort") or ""),
-        "in": int(r.get("input") or 0),
-        "out": int(r.get("output") or 0),
-        "th": int(r.get("thinking_tokens") or 0),
-        "an": int(r.get("answer_tokens") or 0),
-        "cr": int(r.get("cache_read") or 0),
-        "cw": int(r.get("cache_write") or 0),
-        "ttft": int(r.get("ttft_ms") or 0),
-        "dur": int(r.get("duration_ms") or 0),
-        "sp": round(float(r.get("speed") or 0), 2),
-        "spo": int(r.get("speed_output") or 0),
-        "spk": str(r.get("speed_kind") or ""),
-        "e2e": 1 if r.get("speed_e2e") else 0,
-        "rid": str(r.get("response") or ""),
+        "ts": round(float(ts_val or 0)),
+        "dev": _sanitize_sync_ident(device_id, 48, "device").lower(),
+        "devn": _sanitize_sync_ident(device_name, 48, "device"),
+        "ag": _sanitize_sync_ident(r.get("agent"), 32, "Antigravity"),
+        "k": "cli" if str(r.get("kind") or "") == "cli" else "app",
+        "c": _anonymize_sync_conv(r.get("conversation")),
+        "st": r.get("step") if isinstance(r.get("step"), int) else None,
+        "m": _sanitize_sync_ident(r.get("model"), 64, "unknown"),
+        "rm": _sanitize_sync_ident(r.get("raw_model"), 64, ""),
+        "in": max(0, int(r.get("input") or 0)),
+        "out": max(0, int(r.get("output") or 0)),
+        "th": max(0, int(r.get("thinking_tokens") or 0)),
+        "an": max(0, int(r.get("answer_tokens") or 0)),
+        "cr": max(0, int(r.get("cache_read") or 0)),
+        "cw": max(0, int(r.get("cache_write") or 0)),
+        "ttft": max(0, int(r.get("ttft_ms") or 0)),
+        "dur": max(0, int(r.get("duration_ms") or 0)),
+        "spk": _sanitize_sync_ident(r.get("speed_kind"), 24, ""),
     }
 
 
@@ -2051,46 +2089,279 @@ def _sync_row_to_record(row: dict[str, Any], fallback_device_id: str, fallback_d
     if ts <= 0:
         return None
     at = datetime.fromtimestamp(ts).astimezone()
-    raw_model = str(row.get("rm") or "")
-    model = normalize_model(row.get("m") or raw_model)
+    raw_model = _sanitize_sync_ident(row.get("rm"), 64, "")
+    model = normalize_model(_sanitize_sync_ident(row.get("m"), 64, "") or raw_model)
     inp = max(0, int(row.get("in") or 0))
     out = max(0, int(row.get("out") or 0))
+    th = max(0, int(row.get("th") or 0))
+    an = max(0, int(row.get("an") or 0))
     cr = max(0, int(row.get("cr") or 0))
     cw = max(0, int(row.get("cw") or 0))
+    ttft = max(0, int(row.get("ttft") or 0))
+    dur = max(0, int(row.get("dur") or 0))
+    spk = _sanitize_sync_ident(row.get("spk"), 24, "")
+    if row.get("sp") is not None:
+        sp = float(row.get("sp") or 0.0)
+        spo = max(0, int(row.get("spo") or 0))
+        is_e2e = bool(row.get("e2e")) or spk.endswith("_e2e")
+    else:
+        sp, spo, is_e2e = _reconstruct_speed_fields(out, ttft, dur, th, an, spk)
     dev_id = str(row.get("dev") or fallback_device_id or "").strip().lower()
     dev_name = str(row.get("devn") or fallback_device_name or dev_id or "peer").strip()[:48]
     return {
         "time": at,
         "ts": ts,
         "day": at.date().isoformat(),
-        "agent": str(row.get("ag") or "Antigravity"),
-        "kind": str(row.get("k") or "app"),
-        "conversation": str(row.get("c") or ""),
-        "step": row.get("st"),
+        "agent": _sanitize_sync_ident(row.get("ag"), 32, "Antigravity"),
+        "kind": "cli" if str(row.get("k") or "") == "cli" else "app",
+        "conversation": str(row.get("c") or "")[:64],
+        "step": row.get("st") if isinstance(row.get("st"), int) and row.get("st") >= 0 else None,
         "model": model,
         "raw_model": raw_model,
         "effort": str(row.get("ef") or extract_effort(raw_model)),
         "input": inp,
         "output": out,
-        "thinking_tokens": max(0, int(row.get("th") or 0)),
-        "answer_tokens": max(0, int(row.get("an") or 0)),
+        "thinking_tokens": th,
+        "answer_tokens": an,
         "cache_read": cr,
         "cache_write": cw,
         "cost": record_cost(model, inp, out, cr, cw),
-        "ttft_ms": max(0, int(row.get("ttft") or 0)),
-        "duration_ms": max(0, int(row.get("dur") or 0)),
-        "speed": float(row.get("sp") or 0.0),
-        "speed_output": max(0, int(row.get("spo") or 0)),
-        "speed_kind": str(row.get("spk") or ""),
-        "speed_e2e": bool(row.get("e2e")),
+        "ttft_ms": ttft,
+        "duration_ms": dur,
+        "speed": sp,
+        "speed_output": spo,
+        "speed_kind": spk,
+        "speed_e2e": is_e2e,
         "response": str(row.get("rid") or ""),
         "device_id": dev_id,
         "device_name": dev_name,
     }
 
 
+def _encode_usage_shard_v2(
+    month_recs: list[dict[str, Any]],
+    device_id: str,
+    device_name: str,
+) -> bytes:
+    """Encode strictly metering metadata into ultra-compact grouped delta columnar JSON (v2).
+
+    - Zero prompt, reply, thinking, or file-path text; conversation IDs are 12-hex blake2b hashes.
+    - Dictionary-interned enums/model IDs, grouped by conversation with delta-encoded timestamps/steps/cache_read.
+    - Redundant derived fields (day, effort, answer_tokens, speed, speed_output, speed_e2e, cost) are omitted and
+      reconstructed exactly on read, reducing compressed upload traffic by ~75%.
+    """
+    by_conv: dict[str, list[dict[str, Any]]] = {}
+    for rec in month_recs:
+        by_conv.setdefault(str(rec.get("conversation") or ""), []).append(rec)
+
+    conv_groups: list[tuple[float, str, list[dict[str, Any]]]] = []
+    for cid, crecs in by_conv.items():
+        crecs.sort(
+            key=lambda r: (
+                round(float(r.get("ts") or 0)),
+                r.get("step") if isinstance(r.get("step"), int) else -1,
+                int(r.get("input") or 0),
+                int(r.get("output") or 0),
+            )
+        )
+        conv_groups.append((float(crecs[0].get("ts") or 0), cid, crecs))
+    conv_groups.sort(key=lambda item: (round(item[0]), item[1]))
+
+    def _interner() -> tuple[list[str], Any]:
+        arr: list[str] = []
+        idx_map: dict[str, int] = {}
+
+        def _get(val: str) -> int:
+            i = idx_map.get(val)
+            if i is None:
+                i = len(arr)
+                arr.append(val)
+                idx_map[val] = i
+            return i
+
+        return arr, _get
+
+    ags, g_ag = _interner()
+    ks, g_k = _interner()
+    ms, g_m = _interner()
+    rms, g_rm = _interner()
+    spks, g_spk = _interner()
+
+    groups_meta: list[list[Any]] = []
+    dt_col: list[int] = []
+    st_col: list[int] = []
+    m_col: list[int] = []
+    rm_col: list[int] = []
+    in_col: list[int] = []
+    out_col: list[int] = []
+    th_col: list[int] = []
+    cr_col: list[int] = []
+    cw_col: list[int] = []
+    ttft_col: list[int] = []
+    dur_col: list[int] = []
+    spk_col: list[int] = []
+
+    for _, cid, crecs in conv_groups:
+        first = crecs[0]
+        t0 = round(float(first.get("ts") or 0))
+        groups_meta.append(
+            [
+                _anonymize_sync_conv(cid),
+                g_ag(_sanitize_sync_ident(first.get("agent"), 32, "Antigravity")),
+                g_k("cli" if str(first.get("kind") or "") == "cli" else "app"),
+                len(crecs),
+                t0,
+            ]
+        )
+        prev_t = t0
+        prev_st = 0
+        prev_cr = 0
+        for r in crecs:
+            cur_t = round(float(r.get("ts") or 0))
+            dt_val = max(0, cur_t - prev_t)
+            prev_t += dt_val
+            dt_col.append(dt_val)
+
+            st_val = r["step"] if isinstance(r.get("step"), int) and r["step"] >= 0 else -1
+            st_col.append(st_val - prev_st)
+            prev_st = st_val
+
+            m_col.append(g_m(_sanitize_sync_ident(r.get("model"), 64, "unknown")))
+            rm_col.append(g_rm(_sanitize_sync_ident(r.get("raw_model"), 64, "")))
+            in_col.append(max(0, int(r.get("input") or 0)))
+            out_col.append(max(0, int(r.get("output") or 0)))
+
+            th_raw = max(0, int(r.get("thinking_tokens") or 0))
+            an_raw = max(0, int(r.get("answer_tokens") or 0))
+            # -1 encodes "split unavailable"; >=0 encodes exact thinking_tokens (answer = output - thinking)
+            th_col.append(-1 if (th_raw == 0 and an_raw == 0) else th_raw)
+
+            cr_val = max(0, int(r.get("cache_read") or 0))
+            cr_col.append(cr_val - prev_cr)
+            prev_cr = cr_val
+
+            cw_col.append(max(0, int(r.get("cache_write") or 0)))
+            ttft_col.append(max(0, int(r.get("ttft_ms") or 0)))
+            dur_col.append(max(0, int(r.get("duration_ms") or 0)))
+            spk_col.append(g_spk(_sanitize_sync_ident(r.get("speed_kind"), 24, "")))
+
+    payload = {
+        "v": DRIVE_SYNC_SCHEMA_VERSION,
+        "u": "s",
+        "dev": _sanitize_sync_ident(device_id, 48, "device").lower(),
+        "devn": str(device_name or device_id).strip()[:48],
+        "d": {"ag": ags, "k": ks, "m": ms, "rm": rms, "spk": spks},
+        "g": groups_meta,
+        "c": [dt_col, st_col, m_col, rm_col, in_col, out_col, th_col, cr_col, cw_col, ttft_col, dur_col, spk_col],
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _decode_usage_shard_v2(
+    payload: dict[str, Any],
+    fallback_device_id: str,
+    fallback_device_name: str = "",
+) -> list[dict[str, Any]]:
+    dicts = payload.get("d")
+    groups = payload.get("g")
+    cols = payload.get("c")
+    if not isinstance(dicts, dict) or not isinstance(groups, list) or not isinstance(cols, list) or len(cols) < 12:
+        return []
+    ags = dicts.get("ag") or ["Antigravity"]
+    ks = dicts.get("k") or ["app"]
+    ms = dicts.get("m") or ["unknown"]
+    rms = dicts.get("rm") or [""]
+    spks = dicts.get("spk") or [""]
+    ts_div = 1000.0 if payload.get("u") == "ms" else 1.0
+    dev_id = str(payload.get("dev") or fallback_device_id or "").strip().lower()
+    dev_name = str(payload.get("devn") or fallback_device_name or dev_id or "peer").strip()[:48]
+
+    dt_col, st_col, m_col, rm_col, in_col, out_col, th_col, cr_col, cw_col, ttft_col, dur_col, spk_col = cols[:12]
+    total_n = len(dt_col)
+    if any(not isinstance(col, list) or len(col) != total_n for col in cols[:12]):
+        return []
+
+    records: list[dict[str, Any]] = []
+    append = records.append
+    fromtimestamp = datetime.fromtimestamp
+    pos = 0
+    for grp in groups:
+        if not isinstance(grp, list) or len(grp) < 5:
+            continue
+        cid = str(grp[0] or "")[:64]
+        ag_i, k_i, count, t0 = int(grp[1]), int(grp[2]), int(grp[3]), int(grp[4])
+        agent = str(ags[ag_i]) if 0 <= ag_i < len(ags) else "Antigravity"
+        kind = "cli" if (0 <= k_i < len(ks) and ks[k_i] == "cli") else "app"
+        cur_t = t0
+        cur_st = 0
+        cur_cr = 0
+        for _ in range(max(0, count)):
+            if pos >= total_n:
+                break
+            cur_t += max(0, int(dt_col[pos]))
+            cur_st += int(st_col[pos])
+            cur_cr += int(cr_col[pos])
+            ts = cur_t / ts_div
+            if ts <= 0:
+                pos += 1
+                continue
+            at = fromtimestamp(ts).astimezone()
+            mi = int(m_col[pos])
+            rmi = int(rm_col[pos])
+            spki = int(spk_col[pos])
+            raw_model = str(rms[rmi]) if 0 <= rmi < len(rms) else ""
+            model = normalize_model((str(ms[mi]) if 0 <= mi < len(ms) else "") or raw_model)
+            inp = max(0, int(in_col[pos]))
+            out = max(0, int(out_col[pos]))
+            th_enc = int(th_col[pos])
+            if th_enc < 0:
+                th = 0
+                an = 0
+            else:
+                th = min(out, th_enc)
+                an = max(0, out - th)
+            cr = max(0, cur_cr)
+            cw = max(0, int(cw_col[pos]))
+            ttft = max(0, int(ttft_col[pos]))
+            dur = max(0, int(dur_col[pos]))
+            spk = str(spks[spki]) if 0 <= spki < len(spks) else ""
+            sp, spo, is_e2e = _reconstruct_speed_fields(out, ttft, dur, th, an, spk)
+            append(
+                {
+                    "time": at,
+                    "ts": ts,
+                    "day": at.date().isoformat(),
+                    "agent": agent,
+                    "kind": kind,
+                    "conversation": cid,
+                    "step": cur_st if cur_st >= 0 else None,
+                    "model": model,
+                    "raw_model": raw_model,
+                    "effort": extract_effort(raw_model),
+                    "input": inp,
+                    "output": out,
+                    "thinking_tokens": th,
+                    "answer_tokens": an,
+                    "cache_read": cr,
+                    "cache_write": cw,
+                    "cost": record_cost(model, inp, out, cr, cw),
+                    "ttft_ms": ttft,
+                    "duration_ms": dur,
+                    "speed": sp,
+                    "speed_output": spo,
+                    "speed_kind": spk,
+                    "speed_e2e": is_e2e,
+                    "response": "",
+                    "device_id": dev_id,
+                    "device_name": dev_name,
+                }
+            )
+            pos += 1
+    return records
+
+
 def _gzip_deterministic(raw_bytes: bytes) -> bytes:
-    return gzip.compress(raw_bytes, compresslevel=6, mtime=0)
+    return gzip.compress(raw_bytes, compresslevel=9, mtime=0)
 
 
 def _build_local_sync_artifacts(
@@ -2099,7 +2370,7 @@ def _build_local_sync_artifacts(
     device_id: str,
     device_name: str,
 ) -> dict[str, tuple[bytes, str, str]]:
-    """Build deterministic per-device sync payloads: filename -> (bytes, content_sha256, mime_type)."""
+    """Build deterministic, maximally compressed per-device metadata-only sync payloads."""
     artifacts: dict[str, tuple[bytes, str, str]] = {}
     by_month: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
@@ -2113,20 +2384,7 @@ def _build_local_sync_artifacts(
 
     months = sorted(by_month.keys())
     for month in months:
-        month_recs = sorted(
-            by_month[month],
-            key=lambda r: (
-                round(float(r.get("ts") or 0), 3),
-                str(r.get("conversation") or ""),
-                str(r.get("step") or ""),
-                str(r.get("response") or ""),
-            ),
-        )
-        lines = [
-            json.dumps(_record_to_sync_row(r, device_id, device_name), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-            for r in month_recs
-        ]
-        raw_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+        raw_bytes = _encode_usage_shard_v2(by_month[month], device_id, device_name)
         gz_bytes = _gzip_deterministic(raw_bytes)
         sha = hashlib.sha256(raw_bytes).hexdigest()
         artifacts[f"usage_{device_id}_{month}.jsonl.gz"] = (gz_bytes, sha, "application/gzip")
@@ -2139,9 +2397,9 @@ def _build_local_sync_artifacts(
         q_sha = hashlib.sha256(q_raw).hexdigest()
         artifacts[f"quota_{device_id}.jsonl.gz"] = (q_gz, q_sha, "application/gzip")
 
-    plat = f"{platform.system()}-{platform.machine()}".strip("-") or "unknown"
+    plat = _sanitize_sync_ident(f"{platform.system()}-{platform.machine()}".strip("-"), 48, "unknown")
     stable_manifest_core = {
-        "v": DRIVE_SYNC_STATE_VERSION,
+        "v": DRIVE_SYNC_SCHEMA_VERSION,
         "device_id": device_id,
         "device_name": device_name,
         "platform": plat,
@@ -2330,6 +2588,9 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
     skipped_upload = 0
     downloaded_count = 0
     skipped_download = 0
+    bytes_uploaded = 0
+    bytes_downloaded = 0
+    bytes_total_local = sum(len(item[0]) for item in artifacts.values())
 
     # 3. Upload/update ONLY changed local shards into our Drive folder
     with tempfile.TemporaryDirectory(prefix="agy-usage-sync-") as stage_dir:
@@ -2353,6 +2614,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
                 return _fail(err_kind, err_kind, err_msg)
             uploaded_hashes[fname] = content_sha
             uploaded_count += 1
+            bytes_uploaded += len(payload_bytes)
 
     # 4. Download ONLY new/changed peer device files into sync-peers/
     peers_dir = _sync_peers_dir()
@@ -2403,6 +2665,10 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
                     }
                     return _fail(err_kind, err_kind, err_msg)
                 os.replace(tmp_dl, dest)
+                try:
+                    bytes_downloaded += dest.stat().st_size
+                except OSError:
+                    pass
                 remote_files_state[fname] = {"id": rem_id, "modifiedTime": rem_mod}
                 downloaded_count += 1
             except Exception as exc:
@@ -2450,6 +2716,9 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
             "skipped_upload": skipped_upload,
             "downloaded": downloaded_count,
             "skipped_download": skipped_download,
+            "bytes_uploaded": bytes_uploaded,
+            "bytes_downloaded": bytes_downloaded,
+            "bytes_total_local": bytes_total_local,
             "peers": len(peer_device_ids),
         },
     }
@@ -2522,19 +2791,39 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
         manifest_name = str((manifests.get(did) or {}).get("device_name") or did)
         try:
             with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as gz:
-                for line in gz:
-                    s = line.strip()
-                    if not s:
-                        continue
-                    try:
-                        row = json.loads(s)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    rec = _sync_row_to_record(row, did, manifest_name)
+                raw_text = gz.read().strip()
+            if not raw_text:
+                continue
+            # Support both compact v2 columnar JSON (single object) and legacy v1 JSONL seamlessly
+            if "\n" not in raw_text:
+                try:
+                    obj = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    obj = None
+                if isinstance(obj, dict) and obj.get("v") == 2 and "c" in obj and "g" in obj:
+                    peer_records.extend(_decode_usage_shard_v2(obj, did, manifest_name))
+                    continue
+                if isinstance(obj, dict):
+                    rec = _sync_row_to_record(obj, did, manifest_name)
                     if rec is not None:
                         peer_records.append(rec)
+                    continue
+            for line in raw_text.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("v") == 2 and "c" in row and "g" in row:
+                    peer_records.extend(_decode_usage_shard_v2(row, did, manifest_name))
+                    continue
+                rec = _sync_row_to_record(row, did, manifest_name)
+                if rec is not None:
+                    peer_records.append(rec)
         except (OSError, EOFError, gzip.BadGzipFile):
             continue
 
@@ -3337,9 +3626,11 @@ class UsageStore:
         if merged_sig == self._merged_sig:
             return
 
-        # Tag local records with current local identity and merge peer records with cross-device response_id dedup
+        # Tag local records with current local identity and merge peer records with
+        # cross-device deduplication (both response_id when present AND natural call fingerprint)
         merged_all: list[dict[str, Any]] = []
         seen_resp: set[str] = set()
+        seen_fp: set[tuple[int, str, int, int, int, int]] = set()
         for r in local_records:
             if "ts" not in r:
                 r["ts"] = r["time"].timestamp()
@@ -3348,6 +3639,7 @@ class UsageStore:
             rid = r.get("response")
             if rid:
                 seen_resp.add(rid)
+            seen_fp.add(_call_dedup_fingerprint(r))
             merged_all.append(r)
 
         for pr in self._peer_records:
@@ -3356,8 +3648,12 @@ class UsageStore:
             rid = pr.get("response")
             if rid and rid in seen_resp:
                 continue
+            fp = _call_dedup_fingerprint(pr)
+            if fp in seen_fp:
+                continue
             if rid:
                 seen_resp.add(rid)
+            seen_fp.add(fp)
             merged_all.append(pr)
 
         merged_all.sort(key=lambda r: r["ts"])

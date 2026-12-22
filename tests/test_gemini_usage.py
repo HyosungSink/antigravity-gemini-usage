@@ -1666,8 +1666,11 @@ class UsageTests(unittest.TestCase):
                 folder_id = st1["folder_id"]
                 self.assertTrue(folder_id)
 
-                # Verify strict privacy: NO prompt/reply/thinking strings in ANY uploaded blob!
+                # Verify strict privacy & v2 columnar compression:
+                # NO prompt/reply/thinking/raw-conv-uuid strings in ANY uploaded blob!
                 meta = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                self.assertGreater(st1["stats"]["bytes_total_local"], 0)
+                self.assertEqual(st1["stats"]["bytes_uploaded"], st1["stats"]["bytes_total_local"])
                 for fid, item in meta["items"].items():
                     if item["mimeType"] == "application/vnd.google-apps.folder":
                         continue
@@ -1676,6 +1679,19 @@ class UsageTests(unittest.TestCase):
                     self.assertNotIn(secret_prompt, decoded_text)
                     self.assertNotIn(secret_reply, decoded_text)
                     self.assertNotIn("TOP_SECRET_THINKING", decoded_text)
+                    self.assertNotIn(conv_id, decoded_text)
+                    if item["name"].startswith("usage_"):
+                        parsed_v2 = json.loads(decoded_text)
+                        self.assertEqual(parsed_v2["v"], 2)
+                        self.assertEqual(set(parsed_v2.keys()), {"v", "u", "dev", "devn", "d", "g", "c"})
+                        roundtripped = module._decode_usage_shard_v2(parsed_v2, "mac-main", "MacBook-Main")
+                        self.assertEqual(len(roundtripped), 1)
+                        self.assertEqual(roundtripped[0]["input"], 2000)
+                        self.assertEqual(roundtripped[0]["output"], 500)
+                        self.assertEqual(roundtripped[0]["cache_read"], 18000)
+                        self.assertEqual(roundtripped[0]["model"], "gemini-4-neon")
+                        self.assertEqual(roundtripped[0]["effort"], "high")
+                        self.assertNotEqual(roundtripped[0]["conversation"], conv_id)
 
                 # 2. Second forced sync with no local changes uploads 0 files!
                 st2 = module.sync_google_drive(force=True, store=store)
@@ -1683,36 +1699,48 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(st2["stats"]["uploaded"], 0)
                 self.assertEqual(st2["stats"]["skipped_upload"], 2)
 
-                # 3. Seed a peer device's shards on Drive (1 unique call + 1 quota drop) and sync!
+                # 3. Seed a peer device's v2 shards on Drive (1 unique call + 1 cross-device duplicate of local call + 1 quota drop)
                 t_peer = datetime.now().astimezone() - timedelta(minutes=10)
                 peer_month = t_peer.astimezone(timezone.utc).strftime("%Y-%m")
-                peer_row = {
-                    "ts": round(t_peer.timestamp(), 3),
-                    "day": t_peer.date().isoformat(),
-                    "dev": "linux-work",
-                    "devn": "Linux-Workstation",
-                    "ag": "Antigravity",
-                    "k": "app",
-                    "c": "peer-conv-1",
-                    "st": 1,
-                    "m": "gemini-4-hydrogen",
-                    "rm": "gemini-4-hydrogen-medium",
-                    "ef": "medium",
-                    "in": 4000,
-                    "out": 800,
-                    "th": 0,
-                    "an": 800,
-                    "cr": 36000,
-                    "cw": 0,
-                    "ttft": 1200,
-                    "dur": 3200,
-                    "sp": 400.0,
-                    "spo": 800,
-                    "spk": "decode",
-                    "e2e": 0,
-                    "rid": "peer-unique-resp-1",
-                }
-                peer_usage_gz = module._gzip_deterministic((json.dumps(peer_row) + "\n").encode("utf-8"))
+                peer_recs_src = [
+                    {
+                        "ts": t_local.timestamp(),
+                        "agent": "Antigravity",
+                        "kind": "app",
+                        "conversation": "copied-local-conv",
+                        "step": 1,
+                        "model": "gemini-4-neon",
+                        "raw_model": "gemini-4-neon-high",
+                        "input": 2000,
+                        "output": 500,
+                        "thinking_tokens": 0,
+                        "answer_tokens": 0,
+                        "cache_read": 18000,
+                        "cache_write": 0,
+                        "ttft_ms": 0,
+                        "duration_ms": 0,
+                        "speed_kind": "",
+                    },
+                    {
+                        "ts": t_peer.timestamp(),
+                        "agent": "Antigravity",
+                        "kind": "app",
+                        "conversation": "peer-conv-1",
+                        "step": 1,
+                        "model": "gemini-4-hydrogen",
+                        "raw_model": "gemini-4-hydrogen-medium",
+                        "input": 4000,
+                        "output": 800,
+                        "thinking_tokens": 200,
+                        "answer_tokens": 600,
+                        "cache_read": 36000,
+                        "cache_write": 0,
+                        "ttft_ms": 1200,
+                        "duration_ms": 3200,
+                        "speed_kind": "decode",
+                    },
+                ]
+                peer_usage_gz = module._gzip_deterministic(module._encode_usage_shard_v2(peer_recs_src, "linux-work", "Linux-Workstation"))
                 peer_q_lines = [
                     json.dumps({
                         "v": 1,
