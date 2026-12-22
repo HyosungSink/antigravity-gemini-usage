@@ -2340,6 +2340,48 @@ class UsageTests(unittest.TestCase):
                     check=True,
                 )
                 self.assertEqual(magpie_check.returncode, 0)
+
+                # 7. _find_gdrive_binary() always prefers standalone plugin_bin and skips Antigravity's plugin_cli_shims
+                shim_dir = root / "home" / ".gemini" / "antigravity" / "plugin_cli_shims" / "agy-plugin-cli-123"
+                shim_dir.mkdir(parents=True)
+                shim_bin = shim_dir / "gdrive"
+                shim_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                shim_bin.chmod(0o755)
+                user_bin_dir = root / "user_bin"
+                user_bin_dir.mkdir()
+                user_bin = user_bin_dir / "gdrive"
+                user_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                user_bin.chmod(0o755)
+                plugin_bin = fake_home / ".gemini" / "config" / "plugins" / "gdrive" / "skills" / "gdrive" / "scripts" / "gdrive"
+                plugin_bin.parent.mkdir(parents=True, exist_ok=True)
+                plugin_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                plugin_bin.chmod(0o755)
+
+                old_path = os.environ.get("PATH")
+                os.environ.pop("ANTIGRAVITY_GDRIVE_BIN", None)
+                try:
+                    # With shim first in PATH AND plugin_bin installed -> chooses plugin_bin!
+                    os.environ["PATH"] = f"{shim_dir}{os.pathsep}{user_bin_dir}"
+                    found_bin, mode = module._find_gdrive_binary()
+                    self.assertEqual(found_bin, str(plugin_bin))
+                    self.assertEqual(mode, "plugin_bin")
+
+                    # Without plugin_bin, skips shim and falls back to real user PATH binary
+                    plugin_bin.unlink()
+                    found_bin2, mode2 = module._find_gdrive_binary()
+                    self.assertEqual(found_bin2, str(user_bin))
+                    self.assertEqual(mode2, "path")
+
+                    # With ONLY Antigravity shim on PATH -> returns missing (never uses shared-project shim!)
+                    os.environ["PATH"] = str(shim_dir)
+                    found_bin3, mode3 = module._find_gdrive_binary()
+                    self.assertIsNone(found_bin3)
+                    self.assertEqual(mode3, "missing")
+                finally:
+                    if old_path is None:
+                        os.environ.pop("PATH", None)
+                    else:
+                        os.environ["PATH"] = old_path
             finally:
                 module._DEVICE_ID_MEM_CACHE = None
                 module._DRIVE_SYNC_STATE_CACHE = (None, None)

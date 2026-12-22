@@ -6,9 +6,9 @@
 
 ---
 
-## 为什么推荐配置个人 Google Cloud OAuth？
+## 为什么统一使用个人 Google Cloud OAuth？
 
-官方 `gdrive` CLI 默认的共享 OAuth 项目会被所有用户共同消耗 Google Drive API 配额，容易触发 `403 RATE_LIMIT_EXCEEDED` 限流。创建个人 Google Cloud 项目并用于 `gdrive auth login` 有三个核心优势：
+本插件的多设备额度对账功能本身依赖你自己的 Google Cloud 项目与 Google Drive 空间，**不依赖、也不回落到 Antigravity 官方默认的共享 OAuth 项目**（`plugin_cli_shims`）。使用个人 Google Cloud 项目配合 `gdrive auth login` 有三个核心优势：
 
 1. **独享 Google Drive API 配额**：彻底告别共享项目 403 限流，读写秒级完成。
 2. **发布为生产模式（Production）**：避免测试模式下 Refresh Token 每 7 天失效导致反复重新登录。
@@ -136,9 +136,8 @@ Google Drive / AntigravityGeminiUsage/
 
 ## 运行环境说明与常见问题
 
-### 1. 对话终端调用 vs 插件 UI / Magpie 独立子进程
-- **插件 UI（Antigravity MCP App）与 Magpie**：以独立本地子进程运行，直接调用 `~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive`（`cli_mode: "plugin_bin"`），始终读取你的个人 `~/.gemini/antigravity/plugin_data/gdrive/token.json`，完全走你的个人 GCP 项目配额。
-- **Antigravity 对话内执行命令行**：宿主可能会向对话终端 `PATH` 注入托管 `gdrive` shim 与 `GCLI_ACCESS_TOKEN`（走宿主共享项目）。因此排查个人 OAuth 时，请以本机独立终端或插件 UI 点击「同步云盘」的结果为准。
+### 1. 全入口统一走个人 GCP 项目（不使用官方默认共享 shim）
+- 无论从 **Antigravity 插件 UI（MCP App）**、**Magpie 页面**、**本机终端 CLI** 还是 **Antigravity 对话内调用** 触发 `gemini_usage.py --sync-drive`，插件都会直接解析本机独立 `gdrive` 可执行文件（优先 `~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive`，并显式跳过 Antigravity 的 `plugin_cli_shims` 共享项目代理），统一使用你通过个人 GCP 桌面 OAuth 授权的 `~/.gemini/antigravity/plugin_data/gdrive/token.json`。
 
 ### 2. 仍提示「需要授权」或「未检测到凭据」
 - 确认已在本机终端用个人 Client ID/Secret 成功跑完 `gdrive auth login`，且 `token.json` 存在；

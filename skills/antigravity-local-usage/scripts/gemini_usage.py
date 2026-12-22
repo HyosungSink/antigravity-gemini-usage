@@ -2017,6 +2017,14 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
         return _decorate_quota_snapshot(result, done_ts)
 
 
+def _is_antigravity_gdrive_shim(path_str: str) -> bool:
+    try:
+        parts = {p.lower() for p in Path(path_str).parts}
+    except (OSError, ValueError):
+        return False
+    return "plugin_cli_shims" in parts
+
+
 def _find_gdrive_binary() -> tuple[str | None, str]:
     env_bin = os.environ.get("ANTIGRAVITY_GDRIVE_BIN")
     if env_bin is not None:
@@ -2028,10 +2036,8 @@ def _find_gdrive_binary() -> tuple[str | None, str]:
             return str(candidate), "env"
         found_env = shutil.which(cleaned)
         return (found_env, "env") if found_env else (None, "missing")
-    # Prefer bare `gdrive` on PATH so Antigravity's managed official plugin shim is used whenever active.
-    found = shutil.which("gdrive")
-    if found:
-        return found, "path"
+    # Always prefer the standalone gdrive binary (personal GCP OAuth token.json)
+    # and skip Antigravity's host-managed shared-project shim (plugin_cli_shims).
     home = Path.home()
     exe_name = "gdrive.exe" if os.name == "nt" else "gdrive"
     for candidate in (
@@ -2041,6 +2047,17 @@ def _find_gdrive_binary() -> tuple[str | None, str]:
         try:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate), "plugin_bin"
+        except OSError:
+            continue
+    for raw_dir in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not raw_dir:
+            continue
+        candidate = Path(raw_dir) / exe_name
+        if _is_antigravity_gdrive_shim(str(candidate)):
+            continue
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate), "path"
         except OSError:
             continue
     return None, "missing"

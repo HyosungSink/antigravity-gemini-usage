@@ -54,8 +54,8 @@ magpie plugin add ./antigravity-gemini-usage/magpie
 
 ## 多设备同步与额度对账（简明步骤）
 
-1. 在 Antigravity 插件市场安装官方 **Google Drive** 插件；
-2. 强烈建议创建一次个人 Google Cloud 桌面 OAuth 客户端（启用 Google Drive API、将 OAuth 应用发布为**生产模式**避免 7 天过期），在终端运行一次 `gdrive auth login`（仅申请最小 3 个 scope：`drive`、`userinfo.email`、`openid`）；
+1. 在 Antigravity 插件市场安装官方 **Google Drive** 插件（用于提供 `gdrive` 可执行文件）；
+2. 创建一次个人 Google Cloud 桌面 OAuth 客户端（启用 Google Drive API、将 OAuth 应用发布为**生产模式**避免 7 天过期），在终端用个人 Client ID/Secret 运行一次 `gdrive auth login`（仅申请最小 3 个 scope：`drive`、`userinfo.email`、`openid`）。插件全入口统一走你的个人 GCP 项目，不使用官方默认共享 OAuth 项目；
 3. 接入第二台机器时，安装本插件与官方 Google Drive 插件，用**同一套个人桌面 OAuth Client ID/Secret** 跑一次 `gdrive auth login` 登录同一 Google 账号，保持云盘目录名为默认 `AntigravityGeminiUsage`，打开插件即可自动双向合并与对账。
 
 完整图文级操作步骤、验证命令与排查指南见：**[docs/multi-device-sync.md](docs/multi-device-sync.md)**。
