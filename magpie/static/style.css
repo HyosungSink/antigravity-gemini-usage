@@ -3450,6 +3450,10 @@ table.req-table tr.detail-row td {
   height: 226px;
 }
 
+.recon-chart-stage.is-stacked {
+  height: 304px;
+}
+
 .recon-table th.right,
 .recon-table td.right {
   text-align: right;

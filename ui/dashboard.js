@@ -556,14 +556,15 @@ const I18N = {
       kpiPerPctEmpty: "待采集下次下降",
       kpiPerPctEmptySub: "至少观察到 1 次额度下降后自动校准",
       tailNote: (reqs, tok, cost) => `距上次额度变化后，已累计 ${reqs} 次请求（${tok} Token · ${cost}），尚未触发下一次百分比变动`,
-      chartTitle: "额度变化与等价满窗额度曲线",
-      chartLegendQuota: "剩余额度 %（左轴）",
-      chartLegendEstQuota: (cppStr) => `费用反推估算 %${cppStr ? `（~${cppStr}/1%）` : ""}（左轴）`,
+      chartTitle: "额度变化与等价满窗额度",
+      chartLegendQuota: "剩余额度 %",
+      chartLegendEstQuota: (cppStr) => `费用反推估算 %${cppStr ? `（~${cppStr}/1%）` : ""}`,
       chartLegendFullQuota: (win, fullStr = "") => {
         const name = win === "weekly" ? "反推等价周额度" : win === "5h" ? "反推等价 5h 额度" : "反推满窗等价额度";
-        return `${name}${fullStr ? `（~${fullStr}）` : ""}（右轴）`;
+        return `${name}${fullStr ? `（~${fullStr}）` : ""}`;
       },
-      chartLegendCost: "累计等价消耗（右轴）",
+      chartSubFullQuota: (win) => (win === "weekly" ? "反推等价周额度（$）" : win === "5h" ? "反推等价 5h 额度（$）" : "反推满窗等价额度（$）"),
+      chartLegendCost: "累计等价消耗",
       chartLegendQuiet: "空白沉降期",
       chartLegendUnacc: "未匹配扣减",
       tableTitle: "空白夹逼校准段",
@@ -935,13 +936,14 @@ const I18N = {
       kpiPerPctEmptySub: "Calibrates automatically after the first tracked drop",
       tailNote: (reqs, tok, cost) => `Since last quota change: ${reqs} requests (${tok} tokens · ${cost}) not yet reflected in a % drop`,
       chartTitle: "Quota Trajectory & Implied Dollar Budget",
-      chartLegendQuota: "Remaining % (L)",
-      chartLegendEstQuota: (cppStr) => `Cost-Implied %${cppStr ? ` (~${cppStr}/1%)` : ""} (L)`,
+      chartLegendQuota: "Remaining %",
+      chartLegendEstQuota: (cppStr) => `Cost-Implied %${cppStr ? ` (~${cppStr}/1%)` : ""}`,
       chartLegendFullQuota: (win, fullStr = "") => {
         const name = win === "weekly" ? "Implied Weekly Quota" : win === "5h" ? "Implied 5h Quota" : "Implied Full Quota";
-        return `${name}${fullStr ? ` (~${fullStr})` : ""} (R)`;
+        return `${name}${fullStr ? ` (~${fullStr})` : ""}`;
       },
-      chartLegendCost: "Cumulative Est. Cost (R)",
+      chartSubFullQuota: (win) => (win === "weekly" ? "Implied Weekly Quota ($)" : win === "5h" ? "Implied 5h Quota ($)" : "Implied Full Quota ($)"),
+      chartLegendCost: "Cumulative Est. Cost",
       chartLegendQuiet: "Quiet gap",
       chartLegendUnacc: "Unaccounted",
       tableTitle: "Idle-Bracketed Calibration Segments",
@@ -5031,7 +5033,7 @@ export function createUsageDashboard(mount, adapter) {
               ${hasUnaccEp ? `<span class="recon-leg-item"><span class="recon-leg-bar unacc"></span>${esc(rc.chartLegendUnacc)}</span>` : ""}
             </div>
           </div>
-          <div class="recon-chart-stage" id="reconcile-chart-stage"></div>
+          <div class="recon-chart-stage${hasFullQuotaCurve ? " is-stacked" : ""}" id="reconcile-chart-stage"></div>
         </div>
         <div class="card table-card">
           <div class="recon-card-head">
@@ -5082,10 +5084,10 @@ export function createUsageDashboard(mount, adapter) {
       return { yMin: 0, yMax: 100, step: 25 };
     }
     const span = maxP - minP;
-    const pad = Math.max(0.25, span * 0.16);
+    const pad = Math.max(0.2, span * 0.10);
     const loRaw = Math.max(0, minP - pad);
     const hiRaw = Math.min(100, maxP + pad);
-    const steps = [0.5, 1, 2, 2.5, 5, 10, 15, 20, 25];
+    const steps = [0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 10, 15, 20, 25];
     for (const step of steps) {
       let yMax = Math.min(100, Math.ceil(hiRaw / step) * step);
       let yMin = Number((yMax - 4 * step).toFixed(4));
@@ -5109,11 +5111,6 @@ export function createUsageDashboard(mount, adapter) {
       stage.innerHTML = `<div class="chart-empty">${esc(t().noChartData)}</div>`;
       return;
     }
-
-    const rect = stage.getBoundingClientRect();
-    const W = Math.max(320, Math.round(rect.width || 640));
-    const H = Math.max(204, Math.round(rect.height || 232));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const episodesAll = Array.isArray(active.episodes) && active.episodes.length ? active.episodes : (active.intervals || []);
     const epDrops = episodesAll.filter((iv) => iv.kind === "drop");
@@ -5222,7 +5219,7 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // Compute Right Y-axis: Implied Full-Window Equivalent Dollar Quota (when available), else fallback to cumulative cost
+    // Lower-panel Y-axis for implied full-window dollar quota (3 grid intervals so $3.9K maps cleanly to $0..$4.5K)
     let maxFullCore = 0;
     for (const fp of fullQuotaLineRaw) {
       if (fp.fullQuota > maxFullCore) maxFullCore = fp.fullQuota;
@@ -5236,19 +5233,33 @@ export function createUsageDashboard(mount, adapter) {
         maxFullAxisRaw = sp.fullQuota;
       }
     }
-    const useFullQuotaRightAxis = fullQuotaLineRaw.length > 0 && maxFullAxisRaw > 0;
-    const rightAxis = useFullQuotaRightAxis
-      ? computeNiceYAxis(maxFullAxisRaw, { fixedTicks: 4 })
-      : (maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null);
+    const useStackedFullPanel = fullQuotaLineRaw.length > 0 && maxFullAxisRaw > 0;
+    const fullAxis = useStackedFullPanel ? computeNiceYAxis(maxFullAxisRaw, { fixedTicks: 3 }) : null;
+    const fallbackCostAxis = !useStackedFullPanel && maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null;
     const quotaAxis = computeQuotaYAxis(pts, estAllPcts);
 
-    const padL = 48;
-    const padR = rightAxis ? 56 : 18;
-    const padT = 18;
-    const padB = 28;
+    stage.classList.toggle("is-stacked", useStackedFullPanel);
+    const rect = stage.getBoundingClientRect();
+    const W = Math.max(320, Math.round(rect.width || 640));
+    const H = Math.max(useStackedFullPanel ? 296 : 210, Math.round(rect.height || (useStackedFullPanel ? 304 : 226)));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    const padL = 52;
+    const padR = fallbackCostAxis ? 54 : 16;
+    const padT = 14;
+    const padB = 26;
     const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-    const baseY = padT + plotH;
+
+    // Stacked dual-panel vertical layout: Upper = Quota % (actual + cost-implied), Lower = Implied Full-Window $
+    const topY = padT;
+    const panelGap = useStackedFullPanel ? 30 : 0;
+    const availH = H - padT - padB - panelGap;
+    const topH = useStackedFullPanel ? Math.round(availH * 0.59) : availH;
+    const topBaseY = topY + topH;
+    const botY = useStackedFullPanel ? topBaseY + panelGap : topY;
+    const botH = useStackedFullPanel ? Math.max(54, availH - topH) : topH;
+    const botBaseY = useStackedFullPanel ? botY + botH : topBaseY;
+    const fullPlotBottom = botBaseY;
 
     const rawSpan = Math.max(0, maxTs - minTs);
     const domainStart = rawSpan < 60_000 ? minTs - 180_000 : minTs - rawSpan * 0.03;
@@ -5257,9 +5268,10 @@ export function createUsageDashboard(mount, adapter) {
 
     const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
     const pctSpan = Math.max(0.01, quotaAxis.yMax - quotaAxis.yMin);
-    const yPct = (p) => baseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * plotH;
-    const yRight = (v) => (rightAxis ? baseY - (Math.max(0, Math.min(rightAxis.yMax, v)) / rightAxis.yMax) * plotH : baseY);
-    const fmtRightTick = (v) => {
+    const yPct = (p) => topBaseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * topH;
+    const yFull = (v) => (fullAxis ? botBaseY - (Math.max(0, Math.min(fullAxis.yMax, v)) / fullAxis.yMax) * botH : botBaseY);
+    const yFallbackCost = (c) => (fallbackCostAxis ? topBaseY - (Math.max(0, c) / fallbackCostAxis.yMax) * topH : topBaseY);
+    const fmtDollarTick = (v) => {
       if (v <= 0) return "$0";
       if (v >= 1000) return `$${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1).replace(/\.0$/, "")}K`;
       if (v >= 100) return `$${Math.round(v)}`;
@@ -5279,6 +5291,7 @@ export function createUsageDashboard(mount, adapter) {
     octx.scale(dpr, dpr);
     const dark = isDarkActive();
     const gridColor = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.14)";
+    const dividerColor = dark ? "rgba(148,163,184,0.24)" : "rgba(100,116,139,0.22)";
     const axisColor = dark ? "#8c96ab" : "#747e94";
     const lineColor = dark ? "#818cf8" : "#4f46e5";
     const estLineColor = dark ? "#fb923c" : "#ea580c";
@@ -5288,7 +5301,7 @@ export function createUsageDashboard(mount, adapter) {
     const unaccBarFill = dark ? "rgba(251,191,36,0.18)" : "rgba(245,158,11,0.15)";
     const unaccBarStroke = dark ? "#fbbf24" : "#d97706";
 
-    // 1. Quiet-gap vertical bands (visualizing idle periods that bracket active consumption)
+    // 1. Quiet-gap vertical bands across upper (and lower) panels
     for (const qs of quietSpans) {
       const sMs = Number(qs[0]);
       const eMs = Number(qs[1]);
@@ -5297,9 +5310,13 @@ export function createUsageDashboard(mount, adapter) {
       const x2 = Math.max(padL, Math.min(W - padR, xOf(eMs)));
       const qw = Math.max(2, x2 - x1);
       ctx.fillStyle = quietFill;
-      ctx.fillRect(x1, padT, qw, plotH);
+      ctx.fillRect(x1, topY, qw, topH);
       ctx.fillStyle = quietBorder;
-      ctx.fillRect(x1, padT, qw, 2);
+      ctx.fillRect(x1, topY, qw, 2);
+      if (useStackedFullPanel) {
+        ctx.fillStyle = quietFill;
+        ctx.fillRect(x1, botY, qw, botH);
+      }
     }
 
     // 2. Episode hit-boxes & unaccounted vertical highlight bands
@@ -5313,14 +5330,18 @@ export function createUsageDashboard(mount, adapter) {
       const bw = Math.max(6, x2 - x1);
       if (iv.status === "unaccounted" || iv.calibration === "unaccounted") {
         ctx.fillStyle = unaccBarFill;
-        ctx.fillRect(x1, padT, bw, plotH);
+        ctx.fillRect(x1, topY, bw, topH);
         ctx.fillStyle = unaccBarStroke;
-        ctx.fillRect(x1, padT, bw, 2.5);
+        ctx.fillRect(x1, topY, bw, 2.5);
+        if (useStackedFullPanel) {
+          ctx.fillStyle = unaccBarFill;
+          ctx.fillRect(x1, botY, bw, botH);
+        }
       }
       epBoxes.push({ x0: x1, x1: x1 + bw, iv });
     }
 
-    // 3. Horizontal grid & Left (Quota %) + Right (Cumulative Equiv. Cost $) Y ticks
+    // 3. Upper Panel grid & Left Quota % Y ticks
     ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
@@ -5341,32 +5362,48 @@ export function createUsageDashboard(mount, adapter) {
       ctx.textBaseline = "middle";
       ctx.fillText(fmtQuotaTick(pVal), padL - 7, y);
 
-      if (rightAxis) {
-        const rVal = (rightAxis.yMax / 4) * i;
+      if (fallbackCostAxis) {
+        const cVal = (fallbackCostAxis.yMax / 4) * i;
         ctx.fillStyle = costLineColor;
         ctx.textAlign = "left";
-        ctx.fillText(fmtRightTick(rVal), W - padR + 7, y);
+        ctx.fillText(fmtDollarTick(cVal), W - padR + 7, y);
       }
     }
 
-    // 4. Reset vertical markers + 5. Right-axis curve + 5b. Cost-implied % curve + 6. Quota % curve (clipped to plot area)
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(padL, padT, plotW, plotH);
-    ctx.clip();
-
-    for (const rv of resets) {
-      const rx = xOf(Number(rv.end_ts) * 1000);
-      if (rx < padL || rx > W - padR) continue;
+    // 3b. Lower Panel divider, sub-label, grid & Left Full-Window $ Y ticks
+    if (useStackedFullPanel && fullAxis) {
+      const divY = Math.round(topBaseY + panelGap * 0.36) + 0.5;
       ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = costLineColor;
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = dividerColor;
+      ctx.setLineDash([2, 3]);
       ctx.beginPath();
-      ctx.moveTo(rx, padT);
-      ctx.lineTo(rx, baseY);
+      ctx.moveTo(padL, divY);
+      ctx.lineTo(W - padR, divY);
       ctx.stroke();
       ctx.restore();
+
+      ctx.fillStyle = costLineColor;
+      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(t().reconcile.chartSubFullQuota(active.window), padL + 2, botY - 5);
+
+      ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 3; i++) {
+        const fVal = (fullAxis.yMax / 3) * i;
+        const y = Math.round(yFull(fVal)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(W - padR, y);
+        ctx.stroke();
+
+        ctx.fillStyle = costLineColor;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(fmtDollarTick(fVal), padL - 7, y);
+      }
     }
 
     // Build costSegments for tooltip evaluation (and fallback right-axis curve before first tracked drop)
@@ -5378,7 +5415,7 @@ export function createUsageDashboard(mount, adapter) {
         const tsMs = Number(cp[0]);
         const cVal = Number(cp[1] || 0);
         const segId = cp[2] ?? 0;
-        const ptObj = { x: xOf(tsMs), y: yRight(cVal), ts: tsMs, cost: cVal, segId };
+        const ptObj = { x: xOf(tsMs), y: yFallbackCost(cVal), ts: tsMs, cost: cVal, segId };
         if (curSegId !== null && segId !== curSegId) {
           if (curArr.length) costSegments.push(curArr);
           curArr = [];
@@ -5389,50 +5426,36 @@ export function createUsageDashboard(mount, adapter) {
       if (curArr.length) costSegments.push(curArr);
     }
 
-    // 5. Draw Implied Full-Window Equivalent Dollar Quota Curve (Right Y-axis $, emerald)
-    //    Falls back to cumulative equivalent cost curve only when 0 drops have occurred yet.
-    const fullQuotaLine = fullQuotaLineRaw.map((fp) => ({
-      ...fp,
-      x: xOf(fp.ts),
-      y: yRight(fp.fullQuota),
-    }));
-    const fullQuotaSegPts = fullQuotaSegPtsRaw.map((sp) => ({
-      ...sp,
-      x: xOf(sp.ts),
-      y: yRight(sp.fullQuota),
-      clamped: rightAxis ? sp.fullQuota > rightAxis.yMax : false,
-    }));
+    // 4. Upper Panel curves: reset lines, fallback cost (if 0 drops), cost-implied % (orange dashed), actual % (indigo solid)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, topY, plotW, topH);
+    ctx.clip();
 
-    if (useFullQuotaRightAxis && fullQuotaLine.length >= 2) {
-      const fGrad = ctx.createLinearGradient(0, padT, 0, baseY);
-      fGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.14 : 0.095));
-      fGrad.addColorStop(1, hexToRgba(costLineColor, 0.008));
-      ctx.beginPath();
-      ctx.moveTo(fullQuotaLine[0].x, baseY);
-      for (const fp of fullQuotaLine) ctx.lineTo(fp.x, fp.y);
-      ctx.lineTo(fullQuotaLine[fullQuotaLine.length - 1].x, baseY);
-      ctx.closePath();
-      ctx.fillStyle = fGrad;
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.moveTo(fullQuotaLine[0].x, fullQuotaLine[0].y);
-      for (let i = 1; i < fullQuotaLine.length; i++) ctx.lineTo(fullQuotaLine[i].x, fullQuotaLine[i].y);
+    for (const rv of resets) {
+      const rx = xOf(Number(rv.end_ts) * 1000);
+      if (rx < padL || rx > W - padR) continue;
+      ctx.save();
+      ctx.setLineDash([3, 3]);
       ctx.strokeStyle = costLineColor;
-      ctx.lineWidth = 2;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(rx, topY);
+      ctx.lineTo(rx, topBaseY);
       ctx.stroke();
-    } else if (!useFullQuotaRightAxis && rightAxis && costSegments.length) {
+      ctx.restore();
+    }
+
+    if (!useStackedFullPanel && fallbackCostAxis && costSegments.length) {
       for (const segPts of costSegments) {
         if (segPts.length < 2) continue;
-        const cGrad = ctx.createLinearGradient(0, padT, 0, baseY);
+        const cGrad = ctx.createLinearGradient(0, topY, 0, topBaseY);
         cGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.16 : 0.11));
         cGrad.addColorStop(1, hexToRgba(costLineColor, 0.008));
         ctx.beginPath();
-        ctx.moveTo(segPts[0].x, baseY);
+        ctx.moveTo(segPts[0].x, topBaseY);
         for (const sp of segPts) ctx.lineTo(sp.x, sp.y);
-        ctx.lineTo(segPts[segPts.length - 1].x, baseY);
+        ctx.lineTo(segPts[segPts.length - 1].x, topBaseY);
         ctx.closePath();
         ctx.fillStyle = cGrad;
         ctx.fill();
@@ -5448,7 +5471,6 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // 5b. Draw Cost-Implied Estimated Remaining Quota Curve per window (Left Y-axis %, dashed warm orange)
     const estSegments = estRawSegments.map((seg) =>
       seg.map((pt) => ({ ...pt, x: xOf(pt.ts), y: yPct(pt.pct) }))
     );
@@ -5469,7 +5491,6 @@ export function createUsageDashboard(mount, adapter) {
       ctx.restore();
     }
 
-    // 6. Draw Quota Remaining % Curve (Left Y-axis, indigo) + Quiet Anchor rings
     const pxPts = pts.map((p) => ({
       x: xOf(Number(p[0])),
       y: yPct(Number(p[1])),
@@ -5491,12 +5512,86 @@ export function createUsageDashboard(mount, adapter) {
     }
     ctx.restore();
 
-    // Draw discrete per-segment implied full-window quota diamonds (emerald)
-    if (useFullQuotaRightAxis && fullQuotaSegPts.length) {
+    // Upper Panel anchor dots
+    for (const p of pxPts) {
+      if (p.x < padL - 2 || p.x > W - padR + 2) continue;
+      const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
+      if (isCleanAnchor) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 4.1, 0, Math.PI * 2);
+        ctx.fillStyle = dark ? "#151822" : "#ffffff";
+        ctx.fill();
+        ctx.strokeStyle = p.anchor === "confirmed" ? costLineColor : lineColor;
+        ctx.lineWidth = 2.1;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, pxPts.length <= 40 ? 2.8 : 1.9, 0, Math.PI * 2);
+        ctx.fillStyle = lineColor;
+        ctx.fill();
+      }
+    }
+
+    // 5. Lower Panel: Implied Full-Window Equivalent Dollar Quota curve & per-segment diamonds (zero overlap!)
+    const fullQuotaLine = fullQuotaLineRaw.map((fp) => ({
+      ...fp,
+      x: xOf(fp.ts),
+      y: yFull(fp.fullQuota),
+    }));
+    const fullQuotaSegPts = fullQuotaSegPtsRaw.map((sp) => ({
+      ...sp,
+      x: xOf(sp.ts),
+      y: yFull(sp.fullQuota),
+    }));
+
+    if (useStackedFullPanel && fullAxis) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, botY, plotW, botH);
+      ctx.clip();
+
+      for (const rv of resets) {
+        const rx = xOf(Number(rv.end_ts) * 1000);
+        if (rx < padL || rx > W - padR) continue;
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = costLineColor;
+        ctx.lineWidth = 1.1;
+        ctx.globalAlpha = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(rx, botY);
+        ctx.lineTo(rx, botBaseY);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (fullQuotaLine.length >= 2) {
+        const fGrad = ctx.createLinearGradient(0, botY, 0, botBaseY);
+        fGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.18 : 0.12));
+        fGrad.addColorStop(1, hexToRgba(costLineColor, 0.01));
+        ctx.beginPath();
+        ctx.moveTo(fullQuotaLine[0].x, botBaseY);
+        for (const fp of fullQuotaLine) ctx.lineTo(fp.x, fp.y);
+        ctx.lineTo(fullQuotaLine[fullQuotaLine.length - 1].x, botBaseY);
+        ctx.closePath();
+        ctx.fillStyle = fGrad;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(fullQuotaLine[0].x, fullQuotaLine[0].y);
+        for (let i = 1; i < fullQuotaLine.length; i++) ctx.lineTo(fullQuotaLine[i].x, fullQuotaLine[i].y);
+        ctx.strokeStyle = costLineColor;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.stroke();
+      }
+      ctx.restore();
+
       for (const sp of fullQuotaSegPts) {
         if (sp.x < padL - 2 || sp.x > W - padR + 2) continue;
         const r = sp.isCal && !sp.isSmall ? 4.4 : 3.4;
-        const dy = Math.max(padT + r, Math.min(baseY - r, sp.y));
+        const dy = Math.max(botY + r, Math.min(botBaseY - r, sp.y));
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(sp.x, dy - r);
@@ -5522,35 +5617,17 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    for (const p of pxPts) {
-      if (p.x < padL - 2 || p.x > W - padR + 2) continue;
-      const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
-      if (isCleanAnchor) {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 4.1, 0, Math.PI * 2);
-        ctx.fillStyle = dark ? "#151822" : "#ffffff";
-        ctx.fill();
-        ctx.strokeStyle = p.anchor === "confirmed" ? costLineColor : lineColor;
-        ctx.lineWidth = 2.1;
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, pxPts.length <= 40 ? 2.8 : 1.9, 0, Math.PI * 2);
-        ctx.fillStyle = lineColor;
-        ctx.fill();
-      }
-    }
-
-    // X-axis ticks
+    // Shared Bottom X-axis ticks
     const tickCount = Math.min(5, Math.max(2, Math.floor(plotW / 120)));
     ctx.fillStyle = axisColor;
+    ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textBaseline = "top";
     for (let i = 0; i <= tickCount; i++) {
       const frac = i / tickCount;
       const tMs = domainStart + spanMs * frac;
       const x = padL + plotW * frac;
       ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center";
-      ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 7);
+      ctx.fillText(formatAxisTime(tMs, spanMs), x, fullPlotBottom + 7);
     }
 
     // Helper: evaluate cumulative equivalent cost at timestamp tsMs (for hover tooltip)
@@ -5580,7 +5657,7 @@ export function createUsageDashboard(mount, adapter) {
 
     // Helper: evaluate converged implied full-window quota ($) at timestamp tsMs
     const evalFullQuotaAt = (tsMs) => {
-      if (!useFullQuotaRightAxis || !fullQuotaLine.length) return null;
+      if (!useStackedFullPanel || !fullQuotaLine.length) return null;
       if (tsMs < fullQuotaLine[0].ts - 1) return null;
       if (tsMs >= fullQuotaLine[fullQuotaLine.length - 1].ts) {
         return fullQuotaLine[fullQuotaLine.length - 1].fullQuota;
@@ -5647,12 +5724,12 @@ export function createUsageDashboard(mount, adapter) {
       return p0.pct + (p1.pct - p0.pct) * f;
     };
 
-    // Interactive hover tooltip (RAF-throttled; snaps to nearby snapshot or glides smoothly along curves)
+    // Synchronized Interactive Hover across both Upper & Lower panels (RAF-throttled)
     const drawReconHover = (clientX, clientY) => {
       const box = overlay.getBoundingClientRect();
       const mx = clientX - box.left;
       const my = clientY - box.top;
-      if (mx < padL || mx > W - padR || my < padT || my > baseY) {
+      if (mx < padL || mx > W - padR || my < topY || my > fullPlotBottom) {
         octx.clearRect(0, 0, W, H);
         hideTooltip();
         return;
@@ -5668,7 +5745,7 @@ export function createUsageDashboard(mount, adapter) {
       }
       const cursorTs = domainStart + ((mx - padL) / plotW) * spanMs;
       const pastLastSnap = pxPts.length > 0 && cursorTs > pxPts[pxPts.length - 1].ts + 1000;
-      const snapToPoint = !pastLastSnap && (bestDist <= 18 || (!rightAxis && !estSegments.length) || (!costSegments.length && !fullQuotaLine.length));
+      const snapToPoint = !pastLastSnap && (bestDist <= 18 || (!useStackedFullPanel && !fallbackCostAxis && !estSegments.length) || (!costSegments.length && !fullQuotaLine.length));
       const hoverX = snapToPoint ? nearest.x : mx;
       const hoverTs = snapToPoint ? nearest.ts : cursorTs;
       const hoverPct = snapToPoint ? nearest.pct : (pastLastSnap ? null : (evalQuotaAt(cursorTs) ?? nearest.pct));
@@ -5683,18 +5760,25 @@ export function createUsageDashboard(mount, adapter) {
       octx.clearRect(0, 0, W, H);
       if (hoveredEp) {
         octx.fillStyle = dark ? "rgba(129,140,248,0.08)" : "rgba(79,70,229,0.055)";
-        octx.fillRect(hoveredEp.x0, padT, Math.max(2, hoveredEp.x1 - hoveredEp.x0), plotH);
+        octx.fillRect(hoveredEp.x0, topY, Math.max(2, hoveredEp.x1 - hoveredEp.x0), topH);
+        if (useStackedFullPanel) {
+          octx.fillRect(hoveredEp.x0, botY, Math.max(2, hoveredEp.x1 - hoveredEp.x0), botH);
+        }
       }
       octx.strokeStyle = dark ? "rgba(148,163,184,0.38)" : "rgba(100,116,139,0.38)";
       octx.lineWidth = 1;
       octx.beginPath();
-      octx.moveTo(hoverX, padT);
-      octx.lineTo(hoverX, baseY);
+      octx.moveTo(hoverX, topY);
+      octx.lineTo(hoverX, topBaseY);
+      if (useStackedFullPanel) {
+        octx.moveTo(hoverX, botY);
+        octx.lineTo(hoverX, botBaseY);
+      }
       octx.stroke();
 
-      // Highlight right-axis dot (implied full-window quota $, or fallback cumulative cost $)
-      if (useFullQuotaRightAxis && fullQuotaVal != null) {
-        const fy = yRight(fullQuotaVal);
+      // Highlight Lower Panel implied full-window quota dot (or fallback cumulative cost dot)
+      if (useStackedFullPanel && fullQuotaVal != null) {
+        const fy = yFull(fullQuotaVal);
         octx.beginPath();
         octx.arc(hoverX, fy, 4.5, 0, Math.PI * 2);
         octx.fillStyle = costLineColor;
@@ -5702,8 +5786,8 @@ export function createUsageDashboard(mount, adapter) {
         octx.strokeStyle = dark ? "#151822" : "#ffffff";
         octx.lineWidth = 1.8;
         octx.stroke();
-      } else if (!useFullQuotaRightAxis && rightAxis && cumCostVal != null) {
-        const cy = yRight(cumCostVal);
+      } else if (!useStackedFullPanel && fallbackCostAxis && cumCostVal != null) {
+        const cy = yFallbackCost(cumCostVal);
         octx.beginPath();
         octx.arc(hoverX, cy, 4.2, 0, Math.PI * 2);
         octx.fillStyle = costLineColor;
@@ -5713,7 +5797,7 @@ export function createUsageDashboard(mount, adapter) {
         octx.stroke();
       }
 
-      // Highlight cost-implied estimated quota dot on left % axis
+      // Highlight Upper Panel cost-implied estimated quota dot
       if (estQuotaVal != null) {
         const ey = yPct(estQuotaVal);
         octx.beginPath();
@@ -5725,7 +5809,7 @@ export function createUsageDashboard(mount, adapter) {
         octx.stroke();
       }
 
-      // Highlight actual quota dot
+      // Highlight Upper Panel actual quota dot
       if (hoverY != null) {
         octx.beginPath();
         octx.arc(hoverX, hoverY, snapToPoint ? 5 : 4, 0, Math.PI * 2);
