@@ -3234,19 +3234,17 @@ table.req-table tr.detail-row td {
   border-color: rgba(251, 191, 36, 0.28);
 }
 
-.recon-series-seg {
+.recon-series-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
   max-width: 100%;
 }
 
-.recon-tab-pct {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.seg-btn.active .recon-tab-pct {
-  color: var(--accent-strong);
+.recon-series-seg {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .recon-unacc-dot {

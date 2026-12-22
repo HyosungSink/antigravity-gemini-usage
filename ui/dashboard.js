@@ -4771,16 +4771,39 @@ export function createUsageDashboard(mount, adapter) {
           <div class="recon-empty-desc">${esc(rc.emptyNoSnapDesc)}</div>
         </div>`;
     } else {
-      const seriesTabsHtml = seriesList
-        .map((s) => {
-          const isAct = s.key === active.key;
-          const label = `${s.group_name} · ${rc.winLabel(s.window)}`;
-          const sUnacc = s.calibration_summary?.unaccounted_count ?? s.unaccounted_count ?? 0;
-          const unaccDot = sUnacc > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
-          return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
+      const groupMap = new Map();
+      for (const s of seriesList) {
+        const gk = s.group_key || s.group_name;
+        if (!groupMap.has(gk)) {
+          groupMap.set(gk, { key: gk, name: s.group_name || gk, series: [] });
+        }
+        groupMap.get(gk).series.push(s);
+      }
+      const activeGroupKey = active.group_key || active.group_name;
+      const activeGroup = groupMap.get(activeGroupKey);
+      const groupBtnsHtml = [...groupMap.values()]
+        .map((g) => {
+          const isAct = g.key === activeGroupKey;
+          const target = g.series.find((s) => s.window === active.window) || g.series[0];
+          const gUnacc = g.series.some((s) => (s.calibration_summary?.unaccounted_count ?? s.unaccounted_count ?? 0) > 0);
+          const unaccDot = gUnacc ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
+          return `<button class="seg-btn${isAct ? " active" : ""}" type="button" data-recon-series="${esc(target.key)}">${esc(g.name)}${unaccDot}</button>`;
         })
         .join("");
-      seriesSegHtml = `<div class="seg recon-series-seg" role="tablist">${seriesTabsHtml}</div>`;
+      const windowList = activeGroup ? activeGroup.series : [active];
+      const windowBtnsHtml = windowList
+        .map((s) => {
+          const isAct = s.key === active.key;
+          const sUnacc = s.calibration_summary?.unaccounted_count ?? s.unaccounted_count ?? 0;
+          const unaccDot = sUnacc > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
+          return `<button class="seg-btn${isAct ? " active" : ""}" type="button" data-recon-series="${esc(s.key)}">${esc(rc.winLabel(s.window))}${unaccDot}</button>`;
+        })
+        .join("");
+      seriesSegHtml = `
+        <div class="recon-series-controls">
+          <div class="seg recon-series-seg" role="tablist">${groupBtnsHtml}</div>
+          <div class="seg recon-series-seg" role="tablist">${windowBtnsHtml}</div>
+        </div>`;
 
       const cal = active.calibration_summary || {};
       const settleSec = Number(active.settle_sec || cal.settle_sec || state.settings.reconcile_settle_sec || 600);
