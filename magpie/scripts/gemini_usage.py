@@ -142,6 +142,9 @@ QUOTA_DELTA_MIN = 0.0005 - 1e-9  # 0.05% with IEEE-754 guard (e.g. 0.8038 - 0.80
 RECONCILE_SETTLE_DEFAULT_SEC = 600
 RECONCILE_SETTLE_ALLOWED = (180, 300, 600, 900, 1800)
 DRIVE_SYNC_STATE_VERSION = 1
+DRIVE_TRAFFIC_LOG_VERSION = 1
+DRIVE_TRAFFIC_MAX_LINES = 2000
+DRIVE_TRAFFIC_TRIM_KEEP = 1500
 DRIVE_SYNC_TIMEOUT_SEC = 45
 DRIVE_SYNC_BACKOFF_MIN_SEC = 300
 DRIVE_SYNC_BACKOFF_MAX_SEC = 1800
@@ -182,6 +185,7 @@ _QUOTA_MEM_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (N
 _QUOTA_HISTORY_LOCK = threading.Lock()
 _QUOTA_HISTORY_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
 _DRIVE_SYNC_STATE_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (None, None)
+_DRIVE_TRAFFIC_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
 _ACTIVE_CHILDREN_LOCK = threading.RLock()
 _ACTIVE_CHILDREN: set[subprocess.Popen[str]] = set()
 _SIGNAL_HANDLERS_INSTALLED = False
@@ -1400,6 +1404,11 @@ def _drive_sync_state_path() -> Path | None:
     return root / "drive-sync-state.json" if root is not None else None
 
 
+def _drive_traffic_log_path() -> Path | None:
+    root = _usage_cache_dir()
+    return root / "drive-traffic.jsonl" if root is not None else None
+
+
 def _sync_peers_dir() -> Path | None:
     root = _usage_cache_dir()
     return root / "sync-peers" if root is not None else None
@@ -2449,6 +2458,7 @@ def _run_gdrive(
     args: list[str],
     timeout: int = DRIVE_SYNC_TIMEOUT_SEC,
     allow_retry: bool = False,
+    call_counter: list[int] | None = None,
 ) -> tuple[int, str, str]:
     no_retry = os.environ.get("ANTIGRAVITY_GDRIVE_NO_RETRY") == "1"
     rate_delays = () if (not allow_retry or no_retry) else DRIVE_SYNC_RETRY_DELAYS
@@ -2458,6 +2468,8 @@ def _run_gdrive(
     retry_budget_sec = max(15.0, float(timeout))
     last_res = (127, "", "")
     for idx in range(max_attempts):
+        if call_counter is not None:
+            call_counter[0] += 1
         try:
             last_res = _run_subprocess_managed([gdrive_bin, *args], timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -2528,6 +2540,441 @@ def _write_drive_sync_state(payload: dict[str, Any]) -> None:
         pass
 
 
+def _classify_sync_shard_name(fname: str) -> tuple[str, str, str]:
+    m = PEER_USAGE_FILE_RE.match(fname)
+    if m:
+        return "usage", m.group(1).lower(), m.group(2)
+    m = PEER_QUOTA_FILE_RE.match(fname)
+    if m:
+        return "quota", m.group(1).lower(), ""
+    m = PEER_DEVICE_FILE_RE.match(fname)
+    if m:
+        return "manifest", m.group(1).lower(), ""
+    return "other", "", ""
+
+
+def _read_drive_traffic_events() -> list[dict[str, Any]]:
+    global _DRIVE_TRAFFIC_MEM_CACHE
+    path = _drive_traffic_log_path()
+    if path is None:
+        return []
+    st = _stat_pair(path)
+    if st == (0, 0):
+        _DRIVE_TRAFFIC_MEM_CACHE = ((str(path), 0, 0), [])
+        return []
+    cache_key = (str(path), st[0], st[1])
+    prev_key, prev_val = _DRIVE_TRAFFIC_MEM_CACHE
+    if prev_key == cache_key:
+        return list(prev_val)
+    events: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                s = raw_line.strip()
+                if not s:
+                    continue
+                try:
+                    item = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict) and float(item.get("ts") or 0) > 0:
+                    events.append(item)
+    except OSError:
+        return []
+    _DRIVE_TRAFFIC_MEM_CACHE = (cache_key, events)
+    return list(events)
+
+
+def _append_drive_traffic_event(event: dict[str, Any]) -> None:
+    global _DRIVE_TRAFFIC_MEM_CACHE
+    path = _drive_traffic_log_path()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+        # Bound JSONL size safely while all-time cumulative counters remain in drive-sync-state.json
+        try:
+            if path.stat().st_size > 260_000:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if len(lines) > DRIVE_TRAFFIC_MAX_LINES:
+                    trimmed = "\n".join(lines[-DRIVE_TRAFFIC_TRIM_KEEP:]) + "\n"
+                    fd, tmp_name = tempfile.mkstemp(prefix=".drive-traffic-", suffix=".tmp", dir=str(path.parent))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as tmp_h:
+                            tmp_h.write(trimmed)
+                        os.replace(tmp_name, path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+        except OSError:
+            pass
+    except OSError:
+        pass
+    finally:
+        _DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+
+
+def _scan_peer_disk_storage() -> tuple[int, int, list[dict[str, Any]]]:
+    peers_dir = _sync_peers_dir()
+    if peers_dir is None or not peers_dir.is_dir():
+        return 0, 0, []
+    total_bytes = 0
+    total_files = 0
+    by_dev: dict[str, dict[str, Any]] = {}
+    manifest_names: dict[str, str] = {}
+    try:
+        with os.scandir(peers_dir) as entries:
+            for entry in entries:
+                if not entry.is_file() or entry.name.startswith("."):
+                    continue
+                kind, dev_id, _month = _classify_sync_shard_name(entry.name)
+                if not dev_id:
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    continue
+                total_bytes += sz
+                total_files += 1
+                slot = by_dev.setdefault(
+                    dev_id,
+                    {"device_id": dev_id, "device_name": dev_id, "files": 0, "bytes": 0, "usage_bytes": 0, "quota_bytes": 0},
+                )
+                slot["files"] += 1
+                slot["bytes"] += sz
+                if kind == "usage":
+                    slot["usage_bytes"] += sz
+                elif kind == "quota":
+                    slot["quota_bytes"] += sz
+                elif kind == "manifest":
+                    try:
+                        raw_m = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+                        if isinstance(raw_m, dict) and raw_m.get("device_name"):
+                            manifest_names[dev_id] = str(raw_m["device_name"]).strip()[:48]
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        pass
+    except OSError:
+        return 0, 0, []
+    devices_out: list[dict[str, Any]] = []
+    for dev_id, slot in sorted(by_dev.items(), key=lambda kv: (-kv[1]["bytes"], kv[0])):
+        if dev_id in manifest_names:
+            slot["device_name"] = manifest_names[dev_id]
+        devices_out.append(slot)
+    return total_bytes, total_files, devices_out
+
+
+def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: float | None = None) -> dict[str, Any]:
+    """Build compact upload/download traffic analytics from local sync state & drive-traffic.jsonl."""
+    ts_now = time.time() if now_ts is None else now_ts
+    state = raw_state if isinstance(raw_state, dict) else (_read_raw_drive_sync_state() or {})
+    events = _read_drive_traffic_events()
+    raw_totals = state.get("traffic_totals") if isinstance(state.get("traffic_totals"), dict) else {}
+    last_stats = state.get("last_stats") if isinstance(state.get("last_stats"), dict) else {}
+    last_sync_at = float(state.get("last_sync_at") or 0)
+    shard_traffic = state.get("shard_traffic") if isinstance(state.get("shard_traffic"), dict) else {}
+    stored_shards = state.get("local_shards") if isinstance(state.get("local_shards"), list) else []
+
+    seeded = False
+    if not raw_totals and not events and last_sync_at > 0 and last_stats:
+        seeded = True
+        dt_last = datetime.fromtimestamp(last_sync_at).astimezone()
+        seeded_ev = {
+            "v": DRIVE_TRAFFIC_LOG_VERSION,
+            "ts": round(last_sync_at, 3),
+            "iso": str(state.get("last_sync_iso") or dt_last.isoformat(timespec="seconds")),
+            "day": dt_last.date().isoformat(),
+            "status": str(state.get("status") or "ok"),
+            "trigger": "auto",
+            "dur_ms": 0,
+            "api_calls": 0,
+            "up_n": int(last_stats.get("uploaded") or 0),
+            "up_skip_n": int(last_stats.get("skipped_upload") or 0),
+            "up_b": int(last_stats.get("bytes_uploaded") or 0),
+            "up_raw_b": 0,
+            "up_skip_b": 0,
+            "dn_n": int(last_stats.get("downloaded") or 0),
+            "dn_skip_n": int(last_stats.get("skipped_download") or 0),
+            "dn_b": int(last_stats.get("bytes_downloaded") or 0),
+            "local_b": int(last_stats.get("bytes_total_local") or 0),
+            "files": [],
+        }
+        events = [seeded_ev]
+        raw_totals = {
+            "sync_runs": 1,
+            "ok_runs": 1 if state.get("status") == "ok" else 0,
+            "failed_runs": 0 if state.get("status") == "ok" else 1,
+            "upload_files": seeded_ev["up_n"],
+            "skipped_upload_files": seeded_ev["up_skip_n"],
+            "download_files": seeded_ev["dn_n"],
+            "skipped_download_files": seeded_ev["dn_skip_n"],
+            "bytes_uploaded": seeded_ev["up_b"],
+            "bytes_uploaded_raw": 0,
+            "bytes_skipped_upload": 0,
+            "bytes_downloaded": seeded_ev["dn_b"],
+            "api_calls": 0,
+            "first_ts": round(last_sync_at, 3),
+        }
+
+    # Windowed & daily aggregation over drive-traffic.jsonl events
+    now_local = datetime.fromtimestamp(ts_now).astimezone()
+    today_day = now_local.date()
+    today_str = today_day.isoformat()
+    d7_start = (today_day - timedelta(days=6)).isoformat()
+    d30_start = (today_day - timedelta(days=29)).isoformat()
+
+    def _empty_win() -> dict[str, int]:
+        return {"up_b": 0, "up_raw_b": 0, "up_skip_b": 0, "dn_b": 0, "runs": 0, "ok_runs": 0, "up_n": 0, "up_skip_n": 0, "dn_n": 0, "api_calls": 0}
+
+    win_today = _empty_win()
+    win_d7 = _empty_win()
+    win_d30 = _empty_win()
+    daily_map: dict[str, dict[str, Any]] = {}
+
+    for ev in events:
+        ev_ts = float(ev.get("ts") or 0)
+        day_s = str(ev.get("day") or "")
+        if not day_s and ev_ts > 0:
+            day_s = datetime.fromtimestamp(ev_ts).astimezone().date().isoformat()
+        if not day_s:
+            continue
+        up_b = max(0, int(ev.get("up_b") or 0))
+        up_raw_b = max(0, int(ev.get("up_raw_b") or 0))
+        up_skip_b = max(0, int(ev.get("up_skip_b") or 0))
+        dn_b = max(0, int(ev.get("dn_b") or 0))
+        up_n = max(0, int(ev.get("up_n") or 0))
+        up_skip_n = max(0, int(ev.get("up_skip_n") or 0))
+        dn_n = max(0, int(ev.get("dn_n") or 0))
+        api_c = max(0, int(ev.get("api_calls") or 0))
+        is_ok = 1 if str(ev.get("status") or "") == "ok" else 0
+
+        def _acc(target: dict[str, Any]) -> None:
+            target["up_b"] += up_b
+            target["up_raw_b"] += up_raw_b
+            target["up_skip_b"] += up_skip_b
+            target["dn_b"] += dn_b
+            target["runs"] += 1
+            target["ok_runs"] += is_ok
+            target["up_n"] += up_n
+            target["up_skip_n"] += up_skip_n
+            target["dn_n"] += dn_n
+            target["api_calls"] += api_c
+
+        if day_s == today_str:
+            _acc(win_today)
+        if day_s >= d7_start:
+            _acc(win_d7)
+        if day_s >= d30_start:
+            _acc(win_d30)
+            slot = daily_map.get(day_s)
+            if slot is None:
+                slot = {"day": day_s, **_empty_win()}
+                daily_map[day_s] = slot
+            _acc(slot)
+
+    # Dense 30-day calendar series (oldest -> newest) so frontend charts render continuous days cleanly
+    daily_list: list[dict[str, Any]] = []
+    for offset in range(29, -1, -1):
+        d_str = (today_day - timedelta(days=offset)).isoformat()
+        daily_list.append(daily_map.get(d_str) or {"day": d_str, **_empty_win()})
+
+    # Local shard breakdown (current snapshot merged with cumulative per-shard upload stats)
+    local_shards: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    by_kind: dict[str, dict[str, int]] = {
+        "usage": {"files": 0, "gz_bytes": 0, "raw_bytes": 0, "items": 0, "upload_count": 0, "total_uploaded_bytes": 0},
+        "quota": {"files": 0, "gz_bytes": 0, "raw_bytes": 0, "items": 0, "upload_count": 0, "total_uploaded_bytes": 0},
+        "manifest": {"files": 0, "gz_bytes": 0, "raw_bytes": 0, "items": 0, "upload_count": 0, "total_uploaded_bytes": 0},
+    }
+
+    for sh in stored_shards:
+        if not isinstance(sh, dict):
+            continue
+        fname = str(sh.get("name") or "").strip()
+        if not fname:
+            continue
+        seen_names.add(fname)
+        kind = str(sh.get("kind") or _classify_sync_shard_name(fname)[0])
+        month = str(sh.get("month") or _classify_sync_shard_name(fname)[2])
+        items_n = max(0, int(sh.get("items") or 0))
+        raw_b = max(0, int(sh.get("raw_bytes") or 0))
+        gz_b = max(0, int(sh.get("gz_bytes") or 0))
+        st_rec = shard_traffic.get(fname) if isinstance(shard_traffic.get(fname), dict) else {}
+        up_cnt = max(0, int(st_rec.get("upload_count") or 0))
+        tot_up_b = max(0, int(st_rec.get("total_bytes") or 0))
+        last_up = float(st_rec.get("last_uploaded_at") or 0)
+        saved_pct = round((1.0 - gz_b / raw_b) * 100.0, 1) if raw_b > 0 and gz_b <= raw_b else 0.0
+        bpi = round(gz_b / items_n, 1) if items_n > 0 and gz_b > 0 else None
+        local_shards.append(
+            {
+                "name": fname,
+                "kind": kind,
+                "month": month,
+                "items": items_n,
+                "raw_bytes": raw_b,
+                "gz_bytes": gz_b,
+                "saved_pct": saved_pct,
+                "bytes_per_item": bpi,
+                "upload_count": up_cnt,
+                "total_uploaded_bytes": tot_up_b,
+                "last_uploaded_at": round(last_up, 3) if last_up > 0 else 0.0,
+            }
+        )
+        if kind in by_kind:
+            bk = by_kind[kind]
+            bk["files"] += 1
+            bk["gz_bytes"] += gz_b
+            bk["raw_bytes"] += raw_b
+            bk["items"] += items_n
+            bk["upload_count"] += up_cnt
+            bk["total_uploaded_bytes"] += tot_up_b
+
+    # Legacy fallback if local_shards was not yet persisted (before next sync after upgrade)
+    if not local_shards:
+        uploaded_hashes = state.get("uploaded_hashes") if isinstance(state.get("uploaded_hashes"), dict) else {}
+        for fname in sorted(uploaded_hashes.keys()):
+            kind, _dev, month = _classify_sync_shard_name(str(fname))
+            local_shards.append(
+                {
+                    "name": str(fname),
+                    "kind": kind,
+                    "month": month,
+                    "items": 0,
+                    "raw_bytes": 0,
+                    "gz_bytes": 0,
+                    "saved_pct": 0.0,
+                    "bytes_per_item": None,
+                    "upload_count": 0,
+                    "total_uploaded_bytes": 0,
+                    "last_uploaded_at": round(last_sync_at, 3) if last_sync_at > 0 else 0.0,
+                }
+            )
+            if kind in by_kind:
+                by_kind[kind]["files"] += 1
+
+    # Sort local shards: usage (newest month first) -> quota -> manifest
+    kind_order = {"usage": 0, "quota": 1, "manifest": 2, "other": 3}
+    local_shards.sort(key=lambda s: (kind_order.get(s["kind"], 9), "" if s["kind"] != "usage" else s["month"]), reverse=False)
+    # Keep usage shards newest-month first while preserving kind order
+    usage_sh = sorted([s for s in local_shards if s["kind"] == "usage"], key=lambda s: s["month"], reverse=True)
+    other_sh = [s for s in local_shards if s["kind"] != "usage"]
+    local_shards = usage_sh + other_sh
+
+    peer_cache_bytes, peer_files_count, peer_devices = _scan_peer_disk_storage()
+    local_cloud_bytes = sum(s["gz_bytes"] for s in local_shards) or max(0, int(last_stats.get("bytes_total_local") or 0))
+    local_raw_bytes = sum(s["raw_bytes"] for s in local_shards)
+
+    tot_up_b = max(0, int(raw_totals.get("bytes_uploaded") or 0))
+    tot_up_raw_b = max(0, int(raw_totals.get("bytes_uploaded_raw") or 0))
+    tot_up_skip_b = max(0, int(raw_totals.get("bytes_skipped_upload") or 0))
+    tot_dn_b = max(0, int(raw_totals.get("bytes_downloaded") or 0))
+    tot_up_files = max(0, int(raw_totals.get("upload_files") or 0))
+    tot_skip_files = max(0, int(raw_totals.get("skipped_upload_files") or 0))
+    tot_dn_files = max(0, int(raw_totals.get("download_files") or 0))
+    tot_dn_skip_files = max(0, int(raw_totals.get("skipped_download_files") or 0))
+    tot_runs = max(0, int(raw_totals.get("sync_runs") or 0))
+    tot_ok = max(0, int(raw_totals.get("ok_runs") or 0))
+    tot_fail = max(0, int(raw_totals.get("failed_runs") or 0))
+    tot_api = max(0, int(raw_totals.get("api_calls") or 0))
+    first_ts = float(raw_totals.get("first_ts") or 0)
+
+    if tot_up_raw_b > 0 and tot_up_b <= tot_up_raw_b:
+        comp_saved_pct: float | None = round((1.0 - tot_up_b / tot_up_raw_b) * 100.0, 1)
+    elif local_raw_bytes > 0 and local_cloud_bytes <= local_raw_bytes:
+        comp_saved_pct = round((1.0 - local_cloud_bytes / local_raw_bytes) * 100.0, 1)
+    else:
+        comp_saved_pct = None
+
+    dedup_den = tot_up_files + tot_skip_files
+    dedup_skip_pct: float | None = round((tot_skip_files / dedup_den) * 100.0, 1) if dedup_den > 0 else None
+
+    usage_items = by_kind["usage"]["items"]
+    usage_gz = by_kind["usage"]["gz_bytes"]
+    bytes_per_request: float | None = round(usage_gz / usage_items, 1) if usage_items > 0 and usage_gz > 0 else None
+
+    # Active tracking span in days (clamped to [1, 30]) for daily average & monthly projection
+    earliest_30d_ts = first_ts if first_ts > 0 else (events[0]["ts"] if events else 0.0)
+    if earliest_30d_ts > 0 and win_d30["up_b"] > 0:
+        raw_span_days = max(0.0, (ts_now - earliest_30d_ts) / 86400.0)
+        # Use whole-day calendar granularity so a 10-minute session counts as 1 day (not 1/144 day)
+        span_days_cal = max(1, min(30, int(raw_span_days) + 1))
+        avg_daily_up_b = round(win_d30["up_b"] / span_days_cal)
+        est_monthly_up_b = round(avg_daily_up_b * 30)
+    else:
+        span_days_cal = 0
+        avg_daily_up_b = 0
+        est_monthly_up_b = 0
+
+    recent_out = []
+    for ev in reversed(events[-30:]):
+        recent_out.append(
+            {
+                "ts": round(float(ev.get("ts") or 0), 3),
+                "iso": str(ev.get("iso") or ""),
+                "day": str(ev.get("day") or ""),
+                "status": str(ev.get("status") or ""),
+                "reason": str(ev.get("reason") or ""),
+                "trigger": str(ev.get("trigger") or "auto"),
+                "dur_ms": max(0, int(ev.get("dur_ms") or 0)),
+                "api_calls": max(0, int(ev.get("api_calls") or 0)),
+                "up_n": max(0, int(ev.get("up_n") or 0)),
+                "up_skip_n": max(0, int(ev.get("up_skip_n") or 0)),
+                "up_b": max(0, int(ev.get("up_b") or 0)),
+                "up_raw_b": max(0, int(ev.get("up_raw_b") or 0)),
+                "up_skip_b": max(0, int(ev.get("up_skip_b") or 0)),
+                "dn_n": max(0, int(ev.get("dn_n") or 0)),
+                "dn_b": max(0, int(ev.get("dn_b") or 0)),
+                "files": ev.get("files") if isinstance(ev.get("files"), list) else [],
+            }
+        )
+
+    return {
+        "seeded_from_last_sync": seeded,
+        "totals": {
+            "sync_runs": tot_runs,
+            "ok_runs": tot_ok,
+            "failed_runs": tot_fail,
+            "upload_files": tot_up_files,
+            "skipped_upload_files": tot_skip_files,
+            "download_files": tot_dn_files,
+            "skipped_download_files": tot_dn_skip_files,
+            "bytes_uploaded": tot_up_b,
+            "bytes_uploaded_raw": tot_up_raw_b,
+            "bytes_skipped_upload": tot_up_skip_b,
+            "bytes_downloaded": tot_dn_b,
+            "api_calls": tot_api,
+            "first_ts": round(first_ts, 3) if first_ts > 0 else 0.0,
+            "compression_saved_pct": comp_saved_pct,
+            "dedup_skip_pct": dedup_skip_pct,
+            "bytes_per_request": bytes_per_request,
+        },
+        "windows": {
+            "today": win_today,
+            "d7": win_d7,
+            "d30": win_d30,
+            "tracked_days": span_days_cal,
+            "avg_daily_up_b": avg_daily_up_b,
+            "est_monthly_up_b": est_monthly_up_b,
+        },
+        "storage": {
+            "local_cloud_bytes": local_cloud_bytes,
+            "local_raw_bytes": local_raw_bytes,
+            "peer_cache_bytes": peer_cache_bytes,
+            "peer_files_count": peer_files_count,
+            "peer_devices": peer_devices,
+        },
+        "by_kind": by_kind,
+        "local_shards": local_shards,
+        "daily": daily_list,
+        "recent": recent_out,
+    }
+
+
 def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
     """Fast non-blocking summary of Google Drive multi-device sync state."""
     ts_now = time.time() if now_ts is None else now_ts
@@ -2569,6 +3016,7 @@ def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
         "backoff_remaining_sec": backoff_remaining,
         "needs_sync": needs_sync,
         "stats": raw.get("last_stats") if isinstance(raw.get("last_stats"), dict) else {},
+        "traffic": read_drive_traffic_summary(raw, ts_now),
     }
 
 
@@ -2935,14 +3383,15 @@ def _gzip_deterministic(raw_bytes: bytes) -> bytes:
     return gzip.compress(raw_bytes, compresslevel=9, mtime=0)
 
 
-def _build_local_sync_artifacts(
+def _build_local_sync_artifacts_detailed(
     records: list[dict[str, Any]],
     quota_history: list[dict[str, Any]],
     device_id: str,
     device_name: str,
-) -> dict[str, tuple[bytes, str, str]]:
-    """Build deterministic, maximally compressed per-device metadata-only sync payloads."""
+) -> tuple[dict[str, tuple[bytes, str, str]], dict[str, dict[str, Any]]]:
+    """Build deterministic, maximally compressed per-device metadata-only sync payloads + size metadata."""
     artifacts: dict[str, tuple[bytes, str, str]] = {}
+    shard_meta: dict[str, dict[str, Any]] = {}
     by_month: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
         ts_val = rec.get("ts")
@@ -2958,7 +3407,16 @@ def _build_local_sync_artifacts(
         raw_bytes = _encode_usage_shard_v2(by_month[month], device_id, device_name)
         gz_bytes = _gzip_deterministic(raw_bytes)
         sha = hashlib.sha256(raw_bytes).hexdigest()
-        artifacts[f"usage_{device_id}_{month}.jsonl.gz"] = (gz_bytes, sha, "application/gzip")
+        fname = f"usage_{device_id}_{month}.jsonl.gz"
+        artifacts[fname] = (gz_bytes, sha, "application/gzip")
+        shard_meta[fname] = {
+            "name": fname,
+            "kind": "usage",
+            "month": month,
+            "items": len(by_month[month]),
+            "raw_bytes": len(raw_bytes),
+            "gz_bytes": len(gz_bytes),
+        }
 
     if quota_history:
         q_sorted = sorted(quota_history, key=lambda e: float(e.get("ts") or 0))
@@ -2966,7 +3424,16 @@ def _build_local_sync_artifacts(
         q_raw = ("\n".join(q_lines) + "\n").encode("utf-8")
         q_gz = _gzip_deterministic(q_raw)
         q_sha = hashlib.sha256(q_raw).hexdigest()
-        artifacts[f"quota_{device_id}.jsonl.gz"] = (q_gz, q_sha, "application/gzip")
+        q_name = f"quota_{device_id}.jsonl.gz"
+        artifacts[q_name] = (q_gz, q_sha, "application/gzip")
+        shard_meta[q_name] = {
+            "name": q_name,
+            "kind": "quota",
+            "month": "",
+            "items": len(q_sorted),
+            "raw_bytes": len(q_raw),
+            "gz_bytes": len(q_gz),
+        }
 
     plat = _sanitize_sync_ident(f"{platform.system()}-{platform.machine()}".strip("-"), 48, "unknown")
     # Hash only structural device identity fields (not volatile record/snapshot counts) so
@@ -2990,7 +3457,27 @@ def _build_local_sync_artifacts(
         "updated_ts": round(now_ts, 3),
     }
     manifest_bytes = json.dumps(manifest_body, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    artifacts[f"device_{device_id}.json"] = (manifest_bytes, manifest_sig, "application/json")
+    m_name = f"device_{device_id}.json"
+    artifacts[m_name] = (manifest_bytes, manifest_sig, "application/json")
+    shard_meta[m_name] = {
+        "name": m_name,
+        "kind": "manifest",
+        "month": "",
+        "items": 1,
+        "raw_bytes": len(manifest_bytes),
+        "gz_bytes": len(manifest_bytes),
+    }
+    return artifacts, shard_meta
+
+
+def _build_local_sync_artifacts(
+    records: list[dict[str, Any]],
+    quota_history: list[dict[str, Any]],
+    device_id: str,
+    device_name: str,
+) -> dict[str, tuple[bytes, str, str]]:
+    """Build deterministic, maximally compressed per-device metadata-only sync payloads."""
+    artifacts, _ = _build_local_sync_artifacts_detailed(records, quota_history, device_id, device_name)
     return artifacts
 
 
@@ -3095,6 +3582,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
             folder_name=folder_name,
             prev_state=prev_state,
             allow_retry=force,
+            trigger="manual" if force else "auto",
             store=store,
         )
 
@@ -3106,16 +3594,83 @@ def _sync_google_drive_locked(
     folder_name: str,
     prev_state: dict[str, Any],
     allow_retry: bool,
+    trigger: str = "auto",
     store: UsageStore | None = None,
 ) -> dict[str, Any]:
+    sync_t0 = time.perf_counter()
     folder_changed = prev_state.get("folder_name") != folder_name
     folder_id = "" if folder_changed else str(prev_state.get("folder_id") or "")
     uploaded_hashes = {} if folder_changed else dict(prev_state.get("uploaded_hashes") or {})
     remote_files_state = {} if folder_changed else dict(prev_state.get("remote_files") or {})
     manifest_uploaded_at = 0.0 if folder_changed else float(prev_state.get("manifest_uploaded_at") or 0.0)
 
+    # Lifetime traffic counters & per-shard upload counters persist across folder switches
+    raw_prev_totals = prev_state.get("traffic_totals") if isinstance(prev_state.get("traffic_totals"), dict) else {}
+    prev_shard_traffic = prev_state.get("shard_traffic") if isinstance(prev_state.get("shard_traffic"), dict) else {}
+    shard_traffic: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in prev_shard_traffic.items() if isinstance(v, dict)
+    }
+    local_shards_snapshot: list[dict[str, Any]] = (
+        list(prev_state.get("local_shards")) if isinstance(prev_state.get("local_shards"), list) else []
+    )
+    api_calls = [0]
+    uploaded_count = 0
+    skipped_upload = 0
+    downloaded_count = 0
+    skipped_download = 0
+    bytes_uploaded = 0
+    bytes_uploaded_raw = 0
+    bytes_skipped_upload = 0
+    bytes_downloaded = 0
+    bytes_total_local = 0
+    uploaded_files_detail: list[dict[str, Any]] = []
+
+    def _commit_traffic(eff_status: str, eff_reason: str, done_ts: float, done_iso: str) -> dict[str, Any]:
+        dur_ms = max(0, round((time.perf_counter() - sync_t0) * 1000))
+        prev_first = float(raw_prev_totals.get("first_ts") or 0)
+        new_totals = {
+            "sync_runs": int(raw_prev_totals.get("sync_runs") or 0) + 1,
+            "ok_runs": int(raw_prev_totals.get("ok_runs") or 0) + (1 if eff_status == "ok" else 0),
+            "failed_runs": int(raw_prev_totals.get("failed_runs") or 0) + (0 if eff_status == "ok" else 1),
+            "upload_files": int(raw_prev_totals.get("upload_files") or 0) + uploaded_count,
+            "skipped_upload_files": int(raw_prev_totals.get("skipped_upload_files") or 0) + skipped_upload,
+            "download_files": int(raw_prev_totals.get("download_files") or 0) + downloaded_count,
+            "skipped_download_files": int(raw_prev_totals.get("skipped_download_files") or 0) + skipped_download,
+            "bytes_uploaded": int(raw_prev_totals.get("bytes_uploaded") or 0) + bytes_uploaded,
+            "bytes_uploaded_raw": int(raw_prev_totals.get("bytes_uploaded_raw") or 0) + bytes_uploaded_raw,
+            "bytes_skipped_upload": int(raw_prev_totals.get("bytes_skipped_upload") or 0) + bytes_skipped_upload,
+            "bytes_downloaded": int(raw_prev_totals.get("bytes_downloaded") or 0) + bytes_downloaded,
+            "api_calls": int(raw_prev_totals.get("api_calls") or 0) + api_calls[0],
+            "first_ts": round(prev_first if prev_first > 0 else done_ts, 3),
+        }
+        day_str = datetime.fromtimestamp(done_ts).astimezone().date().isoformat()
+        ev = {
+            "v": DRIVE_TRAFFIC_LOG_VERSION,
+            "ts": round(done_ts, 3),
+            "iso": done_iso,
+            "day": day_str,
+            "status": eff_status,
+            "reason": eff_reason,
+            "trigger": trigger,
+            "dur_ms": dur_ms,
+            "api_calls": api_calls[0],
+            "up_n": uploaded_count,
+            "up_skip_n": skipped_upload,
+            "up_b": bytes_uploaded,
+            "up_raw_b": bytes_uploaded_raw,
+            "up_skip_b": bytes_skipped_upload,
+            "dn_n": downloaded_count,
+            "dn_skip_n": skipped_download,
+            "dn_b": bytes_downloaded,
+            "local_b": bytes_total_local,
+            "files": uploaded_files_detail[:12],
+        }
+        _append_drive_traffic_event(ev)
+        return new_totals
+
     def _fail(status_kind: str, reason: str, message: str) -> dict[str, Any]:
         done_ts = time.time()
+        done_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         fails = int(prev_state.get("consecutive_failures") or 0) + 1
         eff_status = "error" if status_kind == "network_transient" else status_kind
         eff_reason = "network_error" if status_kind == "network_transient" else reason
@@ -3126,6 +3681,7 @@ def _sync_google_drive_locked(
             backoff = done_ts + DRIVE_SYNC_BACKOFF_MIN_SEC
         else:
             backoff = done_ts + DRIVE_SYNC_BACKOFF_MIN_SEC
+        new_totals = _commit_traffic(eff_status, eff_reason, done_ts, done_iso)
         state = {
             **prev_state,
             "version": DRIVE_SYNC_STATE_VERSION,
@@ -3140,6 +3696,9 @@ def _sync_google_drive_locked(
             "last_attempt_at": round(done_ts, 3),
             "backoff_until": round(backoff, 3),
             "consecutive_failures": fails,
+            "traffic_totals": new_totals,
+            "shard_traffic": shard_traffic,
+            "local_shards": local_shards_snapshot,
         }
         _write_drive_sync_state(state)
         return read_drive_sync_status(done_ts)
@@ -3148,7 +3707,9 @@ def _sync_google_drive_locked(
     remote_list: list[dict[str, Any]] | None = None
 
     if folder_id:
-        rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "0", "--json"], allow_retry=allow_retry)
+        rc, out, err = _run_gdrive(
+            gdrive_bin, ["readonly", "ls", folder_id, "--max", "0", "--json"], allow_retry=allow_retry, call_counter=api_calls
+        )
         if rc == 0:
             ok_ls, ls_items = _parse_gdrive_file_list(out)
             if not ok_ls:
@@ -3169,6 +3730,7 @@ def _sync_google_drive_locked(
             gdrive_bin,
             ["readonly", "search", "--name-exact", folder_name, "--type", "folder", "--json"],
             allow_retry=allow_retry,
+            call_counter=api_calls,
         )
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
@@ -3182,7 +3744,9 @@ def _sync_google_drive_locked(
                 break
 
     if not folder_id:
-        rc, out, err = _run_gdrive(gdrive_bin, ["mutate", "mkdir", folder_name, "--json"], allow_retry=allow_retry)
+        rc, out, err = _run_gdrive(
+            gdrive_bin, ["mutate", "mkdir", folder_name, "--json"], allow_retry=allow_retry, call_counter=api_calls
+        )
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             return _fail(err_kind, err_kind, err_msg)
@@ -3198,7 +3762,9 @@ def _sync_google_drive_locked(
         remote_list = []
 
     if remote_list is None:
-        rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "0", "--json"], allow_retry=allow_retry)
+        rc, out, err = _run_gdrive(
+            gdrive_bin, ["readonly", "ls", folder_id, "--max", "0", "--json"], allow_retry=allow_retry, call_counter=api_calls
+        )
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             return _fail(err_kind, err_kind, err_msg)
@@ -3229,17 +3795,12 @@ def _sync_google_drive_locked(
         record_quota_snapshot(cached_q, device_id=dev_id, device_name=dev_name)
     local_quota_history = _read_local_quota_history()
 
-    artifacts = _build_local_sync_artifacts(local_records, local_quota_history, dev_id, dev_name)
+    artifacts, shard_meta = _build_local_sync_artifacts_detailed(local_records, local_quota_history, dev_id, dev_name)
+    local_shards_snapshot = list(shard_meta.values())
     if prev_state.get("folder_id") != folder_id:
         uploaded_hashes = {}
         remote_files_state = {}
 
-    uploaded_count = 0
-    skipped_upload = 0
-    downloaded_count = 0
-    skipped_download = 0
-    bytes_uploaded = 0
-    bytes_downloaded = 0
     bytes_total_local = sum(len(item[0]) for item in artifacts.values())
 
     # 3. Upload/update ONLY changed local shards into our Drive folder
@@ -3250,6 +3811,9 @@ def _sync_google_drive_locked(
         stage_root = Path(stage_dir)
         for fname, (payload_bytes, content_sha, mime_type) in artifacts.items():
             remote_entry = remote_by_name.get(fname)
+            meta = shard_meta.get(fname) or {}
+            raw_len = int(meta.get("raw_bytes") or len(payload_bytes))
+            gz_len = len(payload_bytes)
             manifest_heartbeat_due = (
                 fname == manifest_fname
                 and manifest_uploaded_at > 0
@@ -3257,24 +3821,46 @@ def _sync_google_drive_locked(
             )
             if remote_entry is not None and uploaded_hashes.get(fname) == content_sha and not manifest_heartbeat_due:
                 skipped_upload += 1
+                bytes_skipped_upload += gz_len
                 continue
             local_file = stage_root / fname
             local_file.write_bytes(payload_bytes)
+            op_kind = "update" if remote_entry is not None else "upload"
             if remote_entry is not None:
                 args = ["mutate", "update", str(remote_entry["id"]), str(local_file), "--mime-type", mime_type, "--json"]
             else:
                 args = ["mutate", "upload", str(local_file), "--parent", folder_id, "--mime-type", mime_type, "--json"]
-            rc, out, err = _run_gdrive(gdrive_bin, args, allow_retry=allow_retry)
+            rc, out, err = _run_gdrive(gdrive_bin, args, allow_retry=allow_retry, call_counter=api_calls)
             if rc != 0:
                 err_kind, err_msg = _classify_gdrive_error(out, err, rc)
                 # Persist partial progress so completed uploads aren't redone next time
                 prev_state = {**prev_state, "folder_id": folder_id, "folder_name": folder_name, "uploaded_hashes": uploaded_hashes}
                 return _fail(err_kind, err_kind, err_msg)
+            now_up = time.time()
             uploaded_hashes[fname] = content_sha
             if fname == manifest_fname:
-                manifest_uploaded_at = time.time()
+                manifest_uploaded_at = now_up
             uploaded_count += 1
-            bytes_uploaded += len(payload_bytes)
+            bytes_uploaded += gz_len
+            bytes_uploaded_raw += raw_len
+            uploaded_files_detail.append(
+                {
+                    "n": fname,
+                    "k": str(meta.get("kind") or _classify_sync_shard_name(fname)[0]),
+                    "m": str(meta.get("month") or ""),
+                    "op": op_kind,
+                    "b": gz_len,
+                    "raw": raw_len,
+                }
+            )
+            st_slot = shard_traffic.get(fname)
+            if not isinstance(st_slot, dict):
+                st_slot = {"upload_count": 0, "total_bytes": 0, "total_raw_bytes": 0, "last_uploaded_at": 0.0}
+                shard_traffic[fname] = st_slot
+            st_slot["upload_count"] = int(st_slot.get("upload_count") or 0) + 1
+            st_slot["total_bytes"] = int(st_slot.get("total_bytes") or 0) + gz_len
+            st_slot["total_raw_bytes"] = int(st_slot.get("total_raw_bytes") or 0) + raw_len
+            st_slot["last_uploaded_at"] = round(now_up, 3)
 
     # 4. Download ONLY new/changed peer device files into sync-peers/
     peers_dir = _sync_peers_dir()
@@ -3309,7 +3895,12 @@ def _sync_google_drive_locked(
             fd, tmp_dl = tempfile.mkstemp(prefix=".peer-", suffix=".tmp", dir=str(peers_dir))
             os.close(fd)
             try:
-                rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "download", rem_id, "--out", tmp_dl], allow_retry=allow_retry)
+                rc, out, err = _run_gdrive(
+                    gdrive_bin,
+                    ["readonly", "download", rem_id, "--out", tmp_dl],
+                    allow_retry=allow_retry,
+                    call_counter=api_calls,
+                )
                 if rc != 0:
                     try:
                         os.unlink(tmp_dl)
@@ -3356,6 +3947,7 @@ def _sync_google_drive_locked(
 
     done_ts = time.time()
     done_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    new_totals = _commit_traffic("ok", "", done_ts, done_iso)
     final_state = {
         "version": DRIVE_SYNC_STATE_VERSION,
         "status": "ok",
@@ -3372,14 +3964,20 @@ def _sync_google_drive_locked(
         "uploaded_hashes": uploaded_hashes,
         "remote_files": remote_files_state,
         "manifest_uploaded_at": round(manifest_uploaded_at, 3) if manifest_uploaded_at > 0 else round(done_ts, 3),
+        "traffic_totals": new_totals,
+        "shard_traffic": shard_traffic,
+        "local_shards": local_shards_snapshot,
         "last_stats": {
             "uploaded": uploaded_count,
             "skipped_upload": skipped_upload,
             "downloaded": downloaded_count,
             "skipped_download": skipped_download,
             "bytes_uploaded": bytes_uploaded,
+            "bytes_uploaded_raw": bytes_uploaded_raw,
+            "bytes_skipped_upload": bytes_skipped_upload,
             "bytes_downloaded": bytes_downloaded,
             "bytes_total_local": bytes_total_local,
+            "api_calls": api_calls[0],
             "peers": len(peer_device_ids),
         },
     }

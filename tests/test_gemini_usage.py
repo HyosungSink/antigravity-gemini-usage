@@ -3549,6 +3549,248 @@ console.log("MAGPIE_R6_OK");
             self.assertNotIn("formatQuotaResetShort", js_text)
             self.assertIn("setPointerCapture", js_text)
             self.assertIn("isDarkActive", js_text)
+            for sub in ("display", "sync", "traffic", "charts", "about"):
+                self.assertIn(f'data-settings-subtab="{sub}"', js_text)
+
+    def test_drive_sync_traffic_analytics_and_legacy_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            fake_home = root / "home"
+            brain_dir = root / "data" / "brain" / "conv-tf" / ".system_generated" / "logs"
+            brain_dir.mkdir(parents=True)
+            fake_home.mkdir()
+            drive_store = root / "fake_drive"
+            drive_store.mkdir()
+            drive_mode = root / "drive_mode.txt"
+            drive_mode.write_text("ok", encoding="utf-8")
+
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "HOME",
+                    "ANTIGRAVITY_USAGE_CACHE_DIR",
+                    "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                    "ANTIGRAVITY_DATA_ROOT",
+                    "ANTIGRAVITY_BRAIN_ROOT",
+                    "ANTIGRAVITY_GDRIVE_BIN",
+                    "ANTIGRAVITY_GDRIVE_NO_RETRY",
+                    "ANTIGRAVITY_DEVICE_ID",
+                    "ANTIGRAVITY_DEVICE_NAME",
+                )
+            }
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+                os.environ["ANTIGRAVITY_GDRIVE_NO_RETRY"] = "1"
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-tf"
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Mac-TF"
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                # Seed 10 local calls across 1 conversation so v2 + gzip-9 compression ratio is measurable
+                now_dt = datetime.now().astimezone()
+                lines = []
+                for idx in range(10):
+                    t_call = now_dt - timedelta(minutes=20 - idx)
+                    lines.append(json.dumps({
+                        "step_index": idx + 1,
+                        "source": "MODEL",
+                        "created_at": t_call.isoformat(timespec="seconds"),
+                        "completed_at": (t_call + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1200 + idx * 50,
+                        "output_tokens": 300 + idx * 10,
+                        "cache_read_tokens": 50000 + idx * 1000,
+                    }))
+                (brain_dir / "transcript_full.jsonl").write_text("\n".join(lines), encoding="utf-8")
+
+                # Seed 1 quota snapshot so quota shard is also generated
+                module.record_quota_snapshot(
+                    {
+                        "status": "ok",
+                        "fetched_at": time.time() - 60,
+                        "fetched_at_iso": (now_dt - timedelta(minutes=1)).isoformat(timespec="seconds"),
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "short_name": "Gemini",
+                            "buckets": [{"id": "g5h", "window": "5h", "remaining_fraction": 0.92, "reset_time": "2026-12-23T12:00:00Z"}],
+                        }],
+                    },
+                    device_id="mac-tf",
+                    device_name="Mac-TF",
+                )
+
+                # Stateful fake gdrive CLI with peer seeding & partial-failure mode
+                fake_gd = root / "fake_gdrive.py"
+                fake_gd.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, shutil, sys\n"
+                    "from pathlib import Path\n"
+                    f"store = Path({str(drive_store)!r})\n"
+                    f"mode = Path({str(drive_mode)!r}).read_text().strip()\n"
+                    "meta_p = store / 'meta.json'; blobs = store / 'blobs'; blobs.mkdir(exist_ok=True)\n"
+                    "meta = json.loads(meta_p.read_text()) if meta_p.exists() else {'seq': 0, 'items': {}, 'up_seen': 0}\n"
+                    "def save(): meta_p.write_text(json.dumps(meta))\n"
+                    "def nid(): meta['seq'] += 1; return f'fid_{meta[\"seq\"]}'\n"
+                    "args = sys.argv[1:]\n"
+                    "if args[:2] == ['readonly', 'search']:\n"
+                    "  name = args[args.index('--name-exact') + 1]\n"
+                    "  res = [it for it in meta['items'].values() if it['name'] == name and it['mimeType'] == 'application/vnd.google-apps.folder']\n"
+                    "  print(json.dumps(res)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'mkdir']:\n"
+                    "  fid = nid(); it = {'id': fid, 'name': args[2], 'mimeType': 'application/vnd.google-apps.folder', 'modifiedTime': '2026-12-23T00:00:00Z'}\n"
+                    "  meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'ls']:\n"
+                    "  parent = args[2]\n"
+                    "  res = [it for it in meta['items'].values() if it.get('parent') == parent]\n"
+                    "  print(json.dumps(res)); sys.exit(0)\n"
+                    "if args[:2] in (['mutate', 'upload'], ['mutate', 'update']):\n"
+                    "  if mode == 'fail_second_upload':\n"
+                    "    meta['up_seen'] = meta.get('up_seen', 0) + 1; save()\n"
+                    "    if meta['up_seen'] >= 2:\n"
+                    "      sys.stderr.write('googleapi: Error 503: Service Unavailable'); sys.exit(1)\n"
+                    "  if args[1] == 'upload':\n"
+                    "    src = Path(args[2]); parent = args[args.index('--parent') + 1]; fid = nid()\n"
+                    "    shutil.copyfile(src, blobs / fid)\n"
+                    "    it = {'id': fid, 'name': src.name, 'mimeType': 'application/octet-stream', 'parent': parent, 'modifiedTime': '2026-12-23T00:01:00Z'}\n"
+                    "    meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "  else:\n"
+                    "    fid = args[2]; shutil.copyfile(Path(args[3]), blobs / fid)\n"
+                    "    meta['items'][fid]['modifiedTime'] = '2026-12-23T00:02:00Z'; save()\n"
+                    "    print(json.dumps(meta['items'][fid])); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'download']:\n"
+                    "  shutil.copyfile(blobs / args[2], Path(args[args.index('--out') + 1])); sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                fake_gd.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gd)
+
+                # 1. First sync: uploads usage + quota + manifest
+                st1 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st1["status"], "ok")
+                tf1 = st1["traffic"]
+                self.assertFalse(tf1["seeded_from_last_sync"])
+                self.assertEqual(tf1["totals"]["sync_runs"], 1)
+                self.assertEqual(tf1["totals"]["ok_runs"], 1)
+                self.assertEqual(tf1["totals"]["upload_files"], 3)
+                self.assertGreater(tf1["totals"]["bytes_uploaded"], 0)
+                self.assertGreater(tf1["totals"]["bytes_uploaded_raw"], tf1["totals"]["bytes_uploaded"])
+                self.assertGreater(tf1["totals"]["compression_saved_pct"], 0)
+                self.assertIsNotNone(tf1["totals"]["bytes_per_request"])
+                self.assertGreater(tf1["totals"]["api_calls"], 0)
+                self.assertEqual(len(tf1["local_shards"]), 3)
+                self.assertEqual(len(tf1["daily"]), 30)
+                self.assertEqual(tf1["windows"]["today"]["up_b"], tf1["totals"]["bytes_uploaded"])
+                self.assertEqual(len(tf1["recent"]), 1)
+                self.assertEqual(tf1["recent"][0]["trigger"], "manual")
+                self.assertEqual(len(tf1["recent"][0]["files"]), 3)
+
+                # Seed a peer device manifest in fake_drive before sync 2
+                meta = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                peer_manifest = json.dumps({"device_id": "peer-win", "device_name": "Office-Win", "months": []}).encode("utf-8")
+                (drive_store / "blobs" / "fid_peer_m").write_bytes(peer_manifest)
+                meta["items"]["fid_peer_m"] = {
+                    "id": "fid_peer_m",
+                    "name": "device_peer-win.json",
+                    "mimeType": "application/json",
+                    "parent": st1["folder_id"],
+                    "modifiedTime": "2026-12-23T00:05:00Z",
+                }
+                (drive_store / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+                # 2. Second sync: 0 uploads (all 3 skipped via SHA-256!), 1 peer downloaded
+                st2 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st2["status"], "ok")
+                tf2 = st2["traffic"]
+                self.assertEqual(tf2["totals"]["sync_runs"], 2)
+                self.assertEqual(tf2["totals"]["skipped_upload_files"], 3)
+                self.assertGreater(tf2["totals"]["bytes_skipped_upload"], 0)
+                self.assertAlmostEqual(tf2["totals"]["dedup_skip_pct"], 50.0, places=1)
+                self.assertEqual(tf2["totals"]["download_files"], 1)
+                self.assertEqual(tf2["totals"]["bytes_downloaded"], len(peer_manifest))
+                self.assertEqual(tf2["storage"]["peer_files_count"], 1)
+                self.assertEqual(tf2["storage"]["peer_devices"][0]["device_name"], "Office-Win")
+
+                # 3. Third sync: modify local transcript + quota AND fail on 2nd upload -> partial uploaded bytes MUST still be tracked!
+                lines.append(json.dumps({
+                    "step_index": 11,
+                    "source": "MODEL",
+                    "created_at": now_dt.isoformat(timespec="seconds"),
+                    "completed_at": (now_dt + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 2000,
+                    "output_tokens": 500,
+                    "cache_read_tokens": 60000,
+                }))
+                (brain_dir / "transcript_full.jsonl").write_text("\n".join(lines), encoding="utf-8")
+                module.record_quota_snapshot(
+                    {
+                        "status": "ok",
+                        "fetched_at": time.time(),
+                        "fetched_at_iso": now_dt.isoformat(timespec="seconds"),
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "short_name": "Gemini",
+                            "buckets": [{"id": "g5h", "window": "5h", "remaining_fraction": 0.90, "reset_time": "2026-12-23T12:00:00Z"}],
+                        }],
+                    },
+                    device_id="mac-tf",
+                    device_name="Mac-TF",
+                )
+                drive_mode.write_text("fail_second_upload", encoding="utf-8")
+                prev_up_b = tf2["totals"]["bytes_uploaded"]
+                st3 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st3["status"], "error")
+                tf3 = st3["traffic"]
+                self.assertEqual(tf3["totals"]["sync_runs"], 3)
+                self.assertEqual(tf3["totals"]["failed_runs"], 1)
+                self.assertGreater(tf3["totals"]["bytes_uploaded"], prev_up_b)
+                self.assertEqual(tf3["recent"][0]["status"], "error")
+                self.assertEqual(tf3["recent"][0]["up_n"], 1)
+
+                # 4. Legacy bootstrap when drive-traffic.jsonl & traffic_totals are absent
+                legacy_state = {
+                    "version": 1,
+                    "status": "ok",
+                    "last_sync_at": time.time() - 120,
+                    "last_sync_iso": now_dt.isoformat(timespec="seconds"),
+                    "uploaded_hashes": {"usage_mac-tf_2026-12.jsonl.gz": "abc"},
+                    "last_stats": {
+                        "uploaded": 1,
+                        "skipped_upload": 2,
+                        "downloaded": 0,
+                        "skipped_download": 1,
+                        "bytes_uploaded": 51200,
+                        "bytes_downloaded": 0,
+                        "bytes_total_local": 81920,
+                        "peers": 0,
+                    },
+                }
+                (cache_dir / "drive-traffic.jsonl").unlink()
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                tf_legacy = module.read_drive_traffic_summary(legacy_state)
+                self.assertTrue(tf_legacy["seeded_from_last_sync"])
+                self.assertEqual(tf_legacy["totals"]["bytes_uploaded"], 51200)
+                self.assertEqual(tf_legacy["storage"]["local_cloud_bytes"], 81920)
+                self.assertEqual(len(tf_legacy["local_shards"]), 1)
+            finally:
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
 
 
 if __name__ == "__main__":

@@ -400,6 +400,11 @@ const I18N = {
       secDisplay: "展示与界面",
       secCharts: "图表与明细偏好",
       secAbout: "数据来源与统计说明",
+      subTabDisplay: "展示与界面",
+      subTabSync: "多设备与同步",
+      subTabTraffic: "流量监控",
+      subTabCharts: "图表与偏好",
+      subTabAbout: "关于与说明",
       modelDisplayLabel: "请求明细模型样式",
       modelDisplayDesc: "控制「请求明细」中实际模型列的展示风格，悬停或展开行可查看完整模型标识",
       modelDisplayElement: "元素图标",
@@ -482,6 +487,77 @@ const I18N = {
       aboutCostDesc: "按基础单价本地估算（不叠加公开 API 的 >200K 长上下文翻倍阶梯），包含缓存读写与系统压缩调用。",
       aboutConfigTitle: "配置文件位置",
       aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
+    },
+    traffic: {
+      folderLabel: "同步目录",
+      cloudLocal: (sz) => `本机云端 ${sz}`,
+      peerCache: (sz, devs) => `对端缓存 ${sz}${devs > 0 ? `（${devs} 台设备）` : ""}`,
+      seededNote: "已启用细粒度同步流量日志，当前展示上次同步基线；下一次同步起将自动累计压缩率、分片明细与 API 调用次数。",
+      emptyTitle: "尚未产生同步流量记录",
+      emptyDesc: "启用 Google Drive 多设备同步并完成首次同步后，此处会自动统计每次上传/下载字节数、gzip-9 压缩率、SHA-256 增量免传节约与 Drive API 调用次数。",
+      goSyncConfig: "前往同步设置",
+      kpiUploaded: "累计上传流量",
+      kpiUploadedSub: (t, d7, d30) => `今日 ${t} · 近 7 天 ${d7} · 近 30 天 ${d30}`,
+      kpiUploadedFoot: (mo, files, runs) => `${files} 个分片 · ${runs} 次同步${mo ? ` · 估算月均 ≈ ${mo}` : ""}`,
+      kpiDownloaded: "累计下载流量",
+      kpiDownloadedSub: (files, skip) => `拉取 ${files} 个分片 · 跳过未变动 ${skip} 次`,
+      kpiDownloadedFoot: (sz, devs) => (devs > 0 ? `本地缓存 ${sz}（${devs} 台其他设备）` : "暂无其他设备缓存"),
+      kpiEfficiency: "压缩与增量节约",
+      kpiEfficiencyRaw: (raw, gz) => `原始 ${raw} → 实传 ${gz}`,
+      kpiEfficiencyBpr: (bpr) => `单条均值 ~${bpr} B/请求`,
+      kpiEfficiencySkip: (skipB, pct) => `SHA-256 免重传 ${skipB}${pct != null ? `（跳过率 ${pct}%）` : ""}`,
+      kpiEfficiencyPending: "下次同步后自动统计压缩比",
+      kpiApi: "Drive API 调用",
+      kpiApiVal: (n) => `${n} 次`,
+      kpiApiSub: (ok, total, fail) => `成功 ${ok} / 共 ${total} 次同步${fail > 0 ? `（失败 ${fail}）` : ""}`,
+      kpiApiFoot: (d7, avg) => `近 7 天 ${d7} 次${avg != null ? ` · 平均 ${avg} 次/同步` : ""}`,
+      chartTitle: "每日同步流量趋势",
+      chartDays: (d) => `近 ${d} 天`,
+      legendUpload: "上传",
+      legendDownload: "下载",
+      tipUpload: "上传流量",
+      tipDownload: "下载流量",
+      tipSkipped: "哈希跳过节约",
+      tipRuns: "同步次数",
+      tipApi: "API 调用",
+      shardsTitle: "本机上传分片与压缩效率",
+      shardsMeta: (n, sz) => `${n} 个分片 · 云端合计 ${sz}`,
+      kindUsage: "用量分片",
+      kindQuota: "额度台账",
+      kindManifest: "设备清单",
+      kindOther: "其他",
+      colShard: "分片文件",
+      colItems: "条目数",
+      colSize: "原始 → 压缩体积",
+      colPerItem: "单条体积",
+      colCumUpload: "累计上传",
+      colLastUpload: "上次上传",
+      peerStripLabel: "其他设备本地缓存：",
+      peerChipMeta: (files, sz) => `${files} 分片 · ${sz}`,
+      logTitle: "最近同步流水",
+      logMeta: (n) => `保留最近 ${n} 次同步记录`,
+      logEmpty: "暂无同步记录",
+      colTime: "时间",
+      colTrigger: "方式",
+      colStatus: "状态",
+      colUp: "上传",
+      colDn: "下载",
+      colCostApi: "耗时 / API",
+      colDetail: "上传内容",
+      trigManual: "手动",
+      trigAuto: "自动",
+      stOk: "成功",
+      stFail: "失败",
+      stRate: "限流",
+      stNet: "网络中断",
+      stAuth: "需授权",
+      upSkippedAll: (n) => `全部未变动（跳过 ${n}）`,
+      upSkipTag: (n) => `跳过 ${n}`,
+      fileUsageTag: (m, sz) => `${m || "用量"} ${sz}`,
+      fileQuotaTag: (sz) => `额度 ${sz}`,
+      fileManifestTag: (sz) => `清单 ${sz}`,
+      showAllLog: (n) => `展开全部 ${n} 条记录`,
+      collapseLog: "收起记录",
     },
     reconcile: {
       title: "多设备额度对账",
@@ -749,6 +825,11 @@ const I18N = {
       secDisplay: "Display & Appearance",
       secCharts: "Charts & Table Preferences",
       secAbout: "Data Source & Methodology",
+      subTabDisplay: "Display",
+      subTabSync: "Multi-Device & Sync",
+      subTabTraffic: "Sync Traffic",
+      subTabCharts: "Charts & Table",
+      subTabAbout: "About",
       modelDisplayLabel: "Request model display",
       modelDisplayDesc: "Style for the Served Model column in Requests; hover or expand a row for the full model ID",
       modelDisplayElement: "Element tile",
@@ -831,6 +912,77 @@ const I18N = {
       aboutCostDesc: "Estimated locally with flat base rates (no >200K public API tier surcharge), including cache tokens and system compaction calls.",
       aboutConfigTitle: "Settings file",
       aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
+    },
+    traffic: {
+      folderLabel: "Drive folder",
+      cloudLocal: (sz) => `Local cloud ${sz}`,
+      peerCache: (sz, devs) => `Peer cache ${sz}${devs > 0 ? ` (${devs} device${devs > 1 ? "s" : ""})` : ""}`,
+      seededNote: "Detailed sync traffic logging is now active (bootstrapped from your last sync). Compression ratio, per-shard stats, and API call counts will populate from the next sync onward.",
+      emptyTitle: "No sync traffic recorded yet",
+      emptyDesc: "Once Google Drive sync runs, this view tracks uploaded/downloaded bytes, v2 + gzip-9 compression savings, SHA-256 skip savings, and Drive API call counts.",
+      goSyncConfig: "Open Sync Settings",
+      kpiUploaded: "Total Uploaded",
+      kpiUploadedSub: (t, d7, d30) => `Today ${t} · 7d ${d7} · 30d ${d30}`,
+      kpiUploadedFoot: (mo, files, runs) => `${files} shards · ${runs} syncs${mo ? ` · Est. ~${mo}/mo` : ""}`,
+      kpiDownloaded: "Total Downloaded",
+      kpiDownloadedSub: (files, skip) => `${files} peer shards fetched · ${skip} skipped`,
+      kpiDownloadedFoot: (sz, devs) => (devs > 0 ? `${sz} cached locally (${devs} peer${devs > 1 ? "s" : ""})` : "No peer cache yet"),
+      kpiEfficiency: "Compression & Dedup",
+      kpiEfficiencyRaw: (raw, gz) => `${raw} raw → ${gz} wire`,
+      kpiEfficiencyBpr: (bpr) => `~${bpr} B/req`,
+      kpiEfficiencySkip: (skipB, pct) => `${skipB} saved via SHA-256${pct != null ? ` (${pct}% skipped)` : ""}`,
+      kpiEfficiencyPending: "Populates on next sync",
+      kpiApi: "Drive API Calls",
+      kpiApiVal: (n) => `${n}`,
+      kpiApiSub: (ok, total, fail) => `${ok}/${total} syncs succeeded${fail > 0 ? ` (${fail} failed)` : ""}`,
+      kpiApiFoot: (d7, avg) => `${d7} in last 7d${avg != null ? ` · avg ${avg}/sync` : ""}`,
+      chartTitle: "Daily Sync Traffic",
+      chartDays: (d) => `${d}d`,
+      legendUpload: "Upload",
+      legendDownload: "Download",
+      tipUpload: "Uploaded",
+      tipDownload: "Downloaded",
+      tipSkipped: "Saved via hash skip",
+      tipRuns: "Sync runs",
+      tipApi: "API calls",
+      shardsTitle: "Local Shards & Compression Efficiency",
+      shardsMeta: (n, sz) => `${n} shards · ${sz} in Drive`,
+      kindUsage: "Usage",
+      kindQuota: "Quota",
+      kindManifest: "Manifest",
+      kindOther: "Other",
+      colShard: "Shard file",
+      colItems: "Items",
+      colSize: "Raw → Compressed",
+      colPerItem: "Per item",
+      colCumUpload: "Cum. uploaded",
+      colLastUpload: "Last uploaded",
+      peerStripLabel: "Cached peer devices:",
+      peerChipMeta: (files, sz) => `${files} files · ${sz}`,
+      logTitle: "Recent Sync Activity",
+      logMeta: (n) => `Last ${n} sync runs`,
+      logEmpty: "No sync activity yet",
+      colTime: "Time",
+      colTrigger: "Trigger",
+      colStatus: "Status",
+      colUp: "Uploaded",
+      colDn: "Downloaded",
+      colCostApi: "Duration / API",
+      colDetail: "Uploaded Shards",
+      trigManual: "Manual",
+      trigAuto: "Auto",
+      stOk: "OK",
+      stFail: "Failed",
+      stRate: "Rate-limited",
+      stNet: "Net error",
+      stAuth: "Auth req.",
+      upSkippedAll: (n) => `Unchanged (${n} skipped)`,
+      upSkipTag: (n) => `${n} skip`,
+      fileUsageTag: (m, sz) => `${m || "usage"} ${sz}`,
+      fileQuotaTag: (sz) => `quota ${sz}`,
+      fileManifestTag: (sz) => `manifest ${sz}`,
+      showAllLog: (n) => `Show all ${n} runs`,
+      collapseLog: "Show fewer",
     },
     reconcile: {
       title: "Multi-Device Quota Reconciliation",
@@ -1290,6 +1442,9 @@ export function createUsageDashboard(mount, adapter) {
     reconcileSubTab: "chart",
     reconcileZoom: {},
     expandedIntervalKey: null,
+    settingsSubTab: "display",
+    trafficDays: 14,
+    trafficLogExpanded: false,
     data: null,
     quota: null,
     quotaLoading: false,
@@ -1398,7 +1553,7 @@ export function createUsageDashboard(mount, adapter) {
           })
           .join(",")}`;
     const ds = data.drive_sync || {};
-    const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.backoff_until || 0}`;
+    const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.last_attempt_at || 0}:${ds.backoff_until || 0}:${ds.traffic?.totals?.sync_runs || 0}:${ds.traffic?.totals?.bytes_uploaded || 0}`;
     const devSig = `${data.device || "all"}:${(data.devices || []).map((d) => `${d.device_id}:${d.device_name}:${d.records}`).join(",")}`;
     return [
       data.period || "",
@@ -1578,6 +1733,14 @@ export function createUsageDashboard(mount, adapter) {
         footerSpan.textContent = t().footerNote(state.data.files ?? 0, hasActiveQuotaDisplay() ? state.quota : false);
       }
     } else if (state.activeTab === "settings") {
+      if (state.settingsSubTab === "traffic") {
+        if (isPointerDown) {
+          pendingQuotaViewUpdate = true;
+        } else {
+          render();
+        }
+        return;
+      }
       const statusEl = mount.querySelector("#settings-quota-status");
       if (statusEl) {
         const tpl = document.createElement("template");
@@ -1591,6 +1754,18 @@ export function createUsageDashboard(mount, adapter) {
         tpl.innerHTML = renderSettingsDriveStatus().trim();
         const nextEl = tpl.content.firstElementChild;
         if (nextEl) syncStatusEl.replaceWith(nextEl);
+      }
+      const syncBtnEl = mount.querySelector("[data-action='sync-drive']");
+      if (syncBtnEl) {
+        const st = t().settings;
+        syncBtnEl.disabled = Boolean(state.driveSyncLoading);
+        syncBtnEl.classList.toggle("spinning", Boolean(state.driveSyncLoading));
+        syncBtnEl.textContent = state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow;
+      }
+      const trafficPill = mount.querySelector("[data-settings-subtab='traffic'] .settings-subtab-pill");
+      const upBytes = Number((state.driveSync || state.data?.drive_sync)?.traffic?.totals?.bytes_uploaded || 0);
+      if (trafficPill && upBytes > 0) {
+        trafficPill.textContent = formatBytes(upBytes);
       }
     } else if (state.activeTab === "reconcile") {
       if (isPointerDown || reconDragActive) {
@@ -2789,6 +2964,15 @@ export function createUsageDashboard(mount, adapter) {
       return `<div id="settings-quota-status"><span class="settings-status-pill warn">${esc(st.quotaStatusError)}</span></div>`;
     }
     return `<div id="settings-quota-status"></div>`;
+  }
+
+  function formatBytes(n) {
+    const b = Math.max(0, Number(n) || 0);
+    if (b === 0) return "0 B";
+    if (b < 1024) return `${Math.round(b)} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(b >= 100 * 1024 ? 0 : 1)} KB`;
+    if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   function formatSyncAge(ds) {
@@ -6736,10 +6920,382 @@ export function createUsageDashboard(mount, adapter) {
     };
   }
 
+  function renderSettingsTrafficSection() {
+    const tr = t();
+    const st = tr.settings;
+    const tf = tr.traffic;
+    const ds = state.driveSync || state.data?.drive_sync || {};
+    const traffic = ds.traffic || {};
+    const totals = traffic.totals || {};
+    const windows = traffic.windows || {};
+    const storage = traffic.storage || {};
+    const byKind = traffic.by_kind || {};
+    const localShards = Array.isArray(traffic.local_shards) ? traffic.local_shards : [];
+    const dailyAll = Array.isArray(traffic.daily) ? traffic.daily : [];
+    const recentAll = Array.isArray(traffic.recent) ? traffic.recent : [];
+    const peerDevices = Array.isArray(storage.peer_devices) ? storage.peer_devices : [];
+
+    const syncInfo = describeDriveSyncStatus();
+    const syncPillCls = syncInfo.kind === "ok" ? " ok" : syncInfo.kind === "warn" ? " warn" : "";
+    const tipAttr = syncInfo.rawMessage ? ` title="${esc(syncInfo.rawMessage)}"` : "";
+    const syncBtnHtml = adapter.syncDrive
+      ? `<button class="primary-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading ? "disabled" : ""}>${esc(state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow)}</button>`
+      : "";
+
+    const localCloudBytes = Number(storage.local_cloud_bytes || 0);
+    const peerCacheBytes = Number(storage.peer_cache_bytes || 0);
+    const heroHtml = `
+      <div class="card traffic-hero-card">
+        <div class="traffic-hero-top">
+          <div class="traffic-hero-meta">
+            <span class="settings-status-pill${syncPillCls}"${tipAttr}>${esc(syncInfo.badge)}</span>
+            <span>${esc(tf.folderLabel)}：<strong class="mono">${esc(ds.folder_name || state.settings.drive_sync_folder || "AntigravityGeminiUsage")}</strong></span>
+            ${localCloudBytes > 0 ? `<span class="traffic-hero-sep">·</span><span class="num">${esc(tf.cloudLocal(formatBytes(localCloudBytes)))}</span>` : ""}
+            ${peerCacheBytes > 0 ? `<span class="traffic-hero-sep">·</span><span class="num">${esc(tf.peerCache(formatBytes(peerCacheBytes), peerDevices.length))}</span>` : ""}
+          </div>
+          ${syncBtnHtml}
+        </div>
+        ${traffic.seeded_from_last_sync ? `<div class="traffic-hero-note">${esc(tf.seededNote)}</div>` : ""}
+      </div>`;
+
+    const syncRuns = Number(totals.sync_runs || 0);
+    if (syncRuns === 0 && localShards.length === 0) {
+      return `
+        <div class="traffic-stack">
+          ${heroHtml}
+          <div class="card traffic-empty-card">
+            <div class="traffic-empty-title">${esc(tf.emptyTitle)}</div>
+            <div class="traffic-empty-desc">${esc(tf.emptyDesc)}</div>
+            <div class="traffic-empty-actions">
+              ${state.settings.drive_sync_enabled && ds.cli_available ? syncBtnHtml : ""}
+              <button class="more-btn" type="button" data-action="go-sync-settings">${esc(tf.goSyncConfig)}</button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    // 1. 4-Card KPI Grid
+    const wToday = windows.today || {};
+    const w7 = windows.d7 || {};
+    const w30 = windows.d30 || {};
+    const upB = Number(totals.bytes_uploaded || 0);
+    const upRawB = Number(totals.bytes_uploaded_raw || 0);
+    const upSkipB = Number(totals.bytes_skipped_upload || 0);
+    const dnB = Number(totals.bytes_downloaded || 0);
+    const estMoB = Number(windows.est_monthly_up_b || 0);
+    const compSaved = totals.compression_saved_pct;
+    const dedupPct = totals.dedup_skip_pct;
+    const bpr = totals.bytes_per_request;
+    const apiTotal = Number(totals.api_calls || 0);
+    const okRuns = Number(totals.ok_runs || 0);
+    const failRuns = Number(totals.failed_runs || 0);
+    const avgApiPerRun = syncRuns > 0 && apiTotal > 0 ? (apiTotal / syncRuns).toFixed(1).replace(/\.0$/, "") : null;
+
+    const effMain = compSaved != null
+      ? `${compSaved}%`
+      : dedupPct != null
+        ? `${dedupPct}%`
+        : "—";
+    const effSubParts = [];
+    if (upRawB > 0) effSubParts.push(tf.kpiEfficiencyRaw(formatBytes(upRawB), formatBytes(upB)));
+    else if (Number(storage.local_raw_bytes || 0) > 0) effSubParts.push(tf.kpiEfficiencyRaw(formatBytes(storage.local_raw_bytes), formatBytes(localCloudBytes)));
+    if (bpr != null) effSubParts.push(tf.kpiEfficiencyBpr(bpr));
+    const effSub = effSubParts.length ? effSubParts.join(" · ") : tf.kpiEfficiencyPending;
+    const effFoot = (upSkipB > 0 || dedupPct != null)
+      ? tf.kpiEfficiencySkip(formatBytes(upSkipB), dedupPct)
+      : tf.kpiEfficiencyPending;
+
+    const kpiGridHtml = `
+      <div class="traffic-kpi-grid">
+        <div class="card traffic-kpi-card">
+          <div class="traffic-kpi-label">${esc(tf.kpiUploaded)}</div>
+          <div class="traffic-kpi-val accent num">${esc(formatBytes(upB))}</div>
+          <div class="traffic-kpi-sub num">${esc(tf.kpiUploadedSub(formatBytes(wToday.up_b || 0), formatBytes(w7.up_b || 0), formatBytes(w30.up_b || 0)))}</div>
+          <div class="traffic-kpi-foot num">${esc(tf.kpiUploadedFoot(estMoB > 0 ? formatBytes(estMoB) : "", Number(totals.upload_files || 0), syncRuns))}</div>
+        </div>
+        <div class="card traffic-kpi-card">
+          <div class="traffic-kpi-label">${esc(tf.kpiDownloaded)}</div>
+          <div class="traffic-kpi-val num">${esc(formatBytes(dnB))}</div>
+          <div class="traffic-kpi-sub num">${esc(tf.kpiDownloadedSub(Number(totals.download_files || 0), Number(totals.skipped_download_files || 0)))}</div>
+          <div class="traffic-kpi-foot num">${esc(tf.kpiDownloadedFoot(formatBytes(peerCacheBytes), peerDevices.length))}</div>
+        </div>
+        <div class="card traffic-kpi-card">
+          <div class="traffic-kpi-label">${esc(tf.kpiEfficiency)}</div>
+          <div class="traffic-kpi-val green num">${esc(effMain)}</div>
+          <div class="traffic-kpi-sub num">${esc(effSub)}</div>
+          <div class="traffic-kpi-foot num">${esc(effFoot)}</div>
+        </div>
+        <div class="card traffic-kpi-card">
+          <div class="traffic-kpi-label">${esc(tf.kpiApi)}</div>
+          <div class="traffic-kpi-val num">${esc(tf.kpiApiVal(apiTotal))}</div>
+          <div class="traffic-kpi-sub num">${esc(tf.kpiApiSub(okRuns, syncRuns, failRuns))}</div>
+          <div class="traffic-kpi-foot num">${esc(tf.kpiApiFoot(Number(w7.api_calls || 0), avgApiPerRun))}</div>
+        </div>
+      </div>`;
+
+    // 2. Daily Traffic Bar Chart (14d or 30d)
+    const daysCount = state.trafficDays === 30 ? 30 : 14;
+    const dailySlice = dailyAll.slice(-daysCount);
+    const maxDayBytes = dailySlice.reduce((mx, d) => Math.max(mx, Number(d.up_b || 0) + Number(d.dn_b || 0)), 0);
+    const barsHtml = dailySlice.map((d, idx) => {
+      const up = Number(d.up_b || 0);
+      const dn = Number(d.dn_b || 0);
+      const tot = up + dn;
+      if (tot <= 0 || maxDayBytes <= 0) {
+        return `<div class="traffic-bar-col" data-traffic-bar="${idx}"><div class="traffic-bar-zero"></div></div>`;
+      }
+      const totalH = Math.max(4, Math.round((tot / maxDayBytes) * 100));
+      const upH = up > 0 ? Math.max(2, Math.round((up / tot) * totalH)) : 0;
+      const dnH = dn > 0 ? Math.max(2, totalH - upH) : 0;
+      return `
+        <div class="traffic-bar-col" data-traffic-bar="${idx}">
+          <div class="traffic-bar-stack">
+            ${dnH > 0 ? `<div class="traffic-bar-seg dn" style="height:${dnH}%"></div>` : ""}
+            ${upH > 0 ? `<div class="traffic-bar-seg up" style="height:${upH}%"></div>` : ""}
+          </div>
+        </div>`;
+    }).join("");
+    const firstDay = dailySlice[0]?.day?.slice(5) || "";
+    const midDay = dailySlice[Math.floor(dailySlice.length / 2)]?.day?.slice(5) || "";
+    const lastDay = dailySlice[dailySlice.length - 1]?.day?.slice(5) || "";
+
+    const chartCardHtml = `
+      <div class="card settings-card">
+        <div class="traffic-section-head">
+          <div class="traffic-section-title">
+            <span>${esc(tf.chartTitle)}</span>
+            ${maxDayBytes > 0 ? `<span class="traffic-section-meta num">Max ${esc(formatBytes(maxDayBytes))}</span>` : ""}
+          </div>
+          <div class="traffic-section-right">
+            <div class="traffic-legend">
+              <span class="traffic-legend-item"><span class="traffic-dot up"></span>${esc(tf.legendUpload)}</span>
+              <span class="traffic-legend-item"><span class="traffic-dot dn"></span>${esc(tf.legendDownload)}</span>
+            </div>
+            <div class="seg" role="radiogroup">
+              <button class="seg-btn${daysCount === 14 ? " active" : ""}" type="button" data-traffic-days="14">${esc(tf.chartDays(14))}</button>
+              <button class="seg-btn${daysCount === 30 ? " active" : ""}" type="button" data-traffic-days="30">${esc(tf.chartDays(30))}</button>
+            </div>
+          </div>
+        </div>
+        <div class="traffic-chart-body">
+          <div class="traffic-bars-wrap">${barsHtml}</div>
+          <div class="traffic-axis-row num">
+            <span>${esc(firstDay)}</span>
+            <span>${esc(midDay)}</span>
+            <span>${esc(lastDay)}</span>
+          </div>
+        </div>
+      </div>`;
+
+    // 3. Local Shards & Compression Efficiency Card
+    const kindMeta = [
+      { key: "usage", label: tf.kindUsage, cls: "usage", dot: "up" },
+      { key: "quota", label: tf.kindQuota, cls: "quota", dot: "quota" },
+      { key: "manifest", label: tf.kindManifest, cls: "manifest", dot: "manifest" },
+    ];
+    const compDen = kindMeta.reduce((s, km) => s + Number(byKind[km.key]?.gz_bytes || 0), 0);
+    const compSegsHtml = compDen > 0
+      ? kindMeta
+          .filter((km) => Number(byKind[km.key]?.gz_bytes || 0) > 0)
+          .map((km) => {
+            const pct = Math.max(1, (Number(byKind[km.key].gz_bytes) / compDen) * 100);
+            return `<div class="traffic-comp-seg ${km.cls}" style="width:${pct.toFixed(2)}%"></div>`;
+          })
+          .join("")
+      : "";
+    const compLegendHtml = kindMeta
+      .filter((km) => Number(byKind[km.key]?.files || 0) > 0)
+      .map((km) => {
+        const b = byKind[km.key];
+        const gz = Number(b.gz_bytes || 0);
+        const pct = compDen > 0 ? Math.round((gz / compDen) * 100) : 0;
+        return `<span class="traffic-legend-item num"><span class="traffic-dot ${km.dot}"></span>${esc(km.label)} ${gz > 0 ? `${esc(formatBytes(gz))} (${pct}%)` : `${b.files}`}</span>`;
+      })
+      .join("");
+
+    const fmtTsShort = (tsSec) => {
+      if (!tsSec) return "—";
+      const d = new Date(tsSec * 1000);
+      if (Number.isNaN(d.getTime())) return "—";
+      const pad2 = (x) => String(x).padStart(2, "0");
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    };
+
+    const shardRowsHtml = localShards.map((sh) => {
+      const kindLabel = sh.kind === "usage"
+        ? `${tf.kindUsage}${sh.month ? ` ${sh.month}` : ""}`
+        : sh.kind === "quota"
+          ? tf.kindQuota
+          : sh.kind === "manifest"
+            ? tf.kindManifest
+            : tf.kindOther;
+      const badgeCls = sh.kind === "usage" || sh.kind === "quota" || sh.kind === "manifest" ? sh.kind : "usage";
+      const sizeHtml = sh.gz_bytes > 0
+        ? (sh.raw_bytes > sh.gz_bytes
+          ? `<span class="num">${esc(formatBytes(sh.raw_bytes))} → <strong>${esc(formatBytes(sh.gz_bytes))}</strong></span><span class="traffic-save-pill num">-${sh.saved_pct}%</span>`
+          : `<strong class="num">${esc(formatBytes(sh.gz_bytes))}</strong>`)
+        : "—";
+      const cumHtml = sh.upload_count > 0
+        ? `<span class="num">${esc(formatBytes(sh.total_uploaded_bytes))} (${sh.upload_count}×)</span>`
+        : "—";
+      return `
+        <tr>
+          <td><span class="traffic-kind-badge ${badgeCls}">${esc(kindLabel)}</span><span class="mono" style="font-size:11px;color:var(--text-muted)">${esc(sh.name)}</span></td>
+          <td class="r num">${sh.items > 0 ? esc(Number(sh.items).toLocaleString()) : "—"}</td>
+          <td class="r">${sizeHtml}</td>
+          <td class="r num">${sh.bytes_per_item != null ? `${sh.bytes_per_item} B` : "—"}</td>
+          <td class="r">${cumHtml}</td>
+          <td class="r num" style="color:var(--text-muted)">${esc(fmtTsShort(sh.last_uploaded_at))}</td>
+        </tr>`;
+    }).join("");
+
+    const peerStripHtml = peerDevices.length > 0
+      ? `
+        <div class="traffic-peer-strip">
+          <span>${esc(tf.peerStripLabel)}</span>
+          ${peerDevices.map((pd) => `<span class="traffic-peer-chip"><strong>${esc(pd.device_name || pd.device_id)}</strong><span class="num" style="color:var(--text-muted)">${esc(tf.peerChipMeta(pd.files || 0, formatBytes(pd.bytes || 0)))}</span></span>`).join("")}
+        </div>`
+      : "";
+
+    const shardsCardHtml = `
+      <div class="card settings-card">
+        <div class="traffic-section-head">
+          <div class="traffic-section-title">
+            <span>${esc(tf.shardsTitle)}</span>
+            <span class="traffic-section-meta num">${esc(tf.shardsMeta(localShards.length, formatBytes(localCloudBytes)))}</span>
+          </div>
+        </div>
+        ${compSegsHtml ? `<div class="traffic-comp-wrap"><div class="traffic-comp-bar">${compSegsHtml}</div><div class="traffic-comp-legend">${compLegendHtml}</div></div>` : ""}
+        <div class="traffic-table-wrap">
+          <table class="traffic-table">
+            <thead>
+              <tr>
+                <th>${esc(tf.colShard)}</th>
+                <th class="r">${esc(tf.colItems)}</th>
+                <th class="r">${esc(tf.colSize)}</th>
+                <th class="r">${esc(tf.colPerItem)}</th>
+                <th class="r">${esc(tf.colCumUpload)}</th>
+                <th class="r">${esc(tf.colLastUpload)}</th>
+              </tr>
+            </thead>
+            <tbody>${shardRowsHtml}</tbody>
+          </table>
+        </div>
+        ${peerStripHtml}
+      </div>`;
+
+    // 4. Recent Sync Activity Log
+    const visibleLog = state.trafficLogExpanded ? recentAll : recentAll.slice(0, 10);
+    const fmtLogStatus = (ev) => {
+      if (ev.status === "ok") return `<span class="traffic-status-pill ok">${esc(tf.stOk)}</span>`;
+      const label = ev.status === "rate_limited"
+        ? tf.stRate
+        : ev.status === "auth_required"
+          ? tf.stAuth
+          : ev.reason === "network_error"
+            ? tf.stNet
+            : tf.stFail;
+      return `<span class="traffic-status-pill err">${esc(label)}</span>`;
+    };
+    const fmtLogTime = (ev) => {
+      const ts = Number(ev.ts || 0);
+      if (!ts) return "—";
+      const d = new Date(ts * 1000);
+      const pad2 = (x) => String(x).padStart(2, "0");
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    };
+    const logRowsHtml = visibleLog.length
+      ? visibleLog.map((ev) => {
+          const files = Array.isArray(ev.files) ? ev.files : [];
+          let detailHtml = "";
+          if (files.length > 0) {
+            detailHtml = files.map((f) => {
+              const sz = formatBytes(f.b || 0);
+              const tag = f.k === "usage"
+                ? tf.fileUsageTag(f.m, sz)
+                : f.k === "quota"
+                  ? tf.fileQuotaTag(sz)
+                  : tf.fileManifestTag(sz);
+              return `<span class="traffic-file-tag num">${esc(tag)}</span>`;
+            }).join("");
+          } else if (ev.up_n === 0 && ev.up_skip_n > 0) {
+            detailHtml = `<span style="color:var(--text-subtle);font-size:11px">${esc(tf.upSkippedAll(ev.up_skip_n))}</span>`;
+          } else {
+            detailHtml = `<span style="color:var(--text-subtle)">—</span>`;
+          }
+          const durText = ev.dur_ms > 0
+            ? (ev.dur_ms >= 1000 ? `${(ev.dur_ms / 1000).toFixed(1)}s` : `${ev.dur_ms}ms`)
+            : "—";
+          const apiText = ev.api_calls > 0 ? `${ev.api_calls}` : "—";
+          const upCell = ev.up_b > 0
+            ? `<strong class="num">${esc(formatBytes(ev.up_b))}</strong>${ev.up_skip_n > 0 ? ` <span style="color:var(--text-subtle);font-size:10.5px">${esc(tf.upSkipTag(ev.up_skip_n))}</span>` : ""}`
+            : `<span class="num" style="color:var(--text-muted)">0 B</span>`;
+          const dnCell = ev.dn_b > 0
+            ? `<span class="num">${esc(formatBytes(ev.dn_b))}</span>`
+            : `<span class="num" style="color:var(--text-subtle)">0 B</span>`;
+          return `
+            <tr>
+              <td class="num" style="color:var(--text-muted)">${esc(fmtLogTime(ev))}</td>
+              <td>${esc(ev.trigger === "manual" ? tf.trigManual : tf.trigAuto)}</td>
+              <td>${fmtLogStatus(ev)}</td>
+              <td class="r">${upCell}</td>
+              <td class="r">${dnCell}</td>
+              <td class="r num" style="color:var(--text-muted)">${esc(durText)} · ${esc(apiText)}</td>
+              <td><div class="traffic-files-cell">${detailHtml}</div></td>
+            </tr>`;
+        }).join("")
+      : `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px">${esc(tf.logEmpty)}</td></tr>`;
+
+    const logFootHtml = recentAll.length > 10
+      ? `<div class="traffic-log-foot"><button class="more-btn" type="button" data-action="toggle-traffic-log">${esc(state.trafficLogExpanded ? tf.collapseLog : tf.showAllLog(recentAll.length))}</button></div>`
+      : "";
+
+    const logCardHtml = `
+      <div class="card settings-card">
+        <div class="traffic-section-head">
+          <div class="traffic-section-title">
+            <span>${esc(tf.logTitle)}</span>
+            <span class="traffic-section-meta num">${esc(tf.logMeta(recentAll.length))}</span>
+          </div>
+        </div>
+        <div class="traffic-table-wrap">
+          <table class="traffic-table">
+            <thead>
+              <tr>
+                <th>${esc(tf.colTime)}</th>
+                <th>${esc(tf.colTrigger)}</th>
+                <th>${esc(tf.colStatus)}</th>
+                <th class="r">${esc(tf.colUp)}</th>
+                <th class="r">${esc(tf.colDn)}</th>
+                <th class="r">${esc(tf.colCostApi)}</th>
+                <th>${esc(tf.colDetail)}</th>
+              </tr>
+            </thead>
+            <tbody>${logRowsHtml}</tbody>
+          </table>
+        </div>
+        ${logFootHtml}
+      </div>`;
+
+    return `
+      <div class="traffic-stack">
+        ${heroHtml}
+        ${kpiGridHtml}
+        ${chartCardHtml}
+        ${shardsCardHtml}
+        ${logCardHtml}
+      </div>`;
+  }
+
   function renderSettingsSection() {
     const tr = t();
     const st = tr.settings;
     const cfg = state.settings;
+    const subTab = ["display", "sync", "traffic", "charts", "about"].includes(state.settingsSubTab)
+      ? state.settingsSubTab
+      : "display";
+    const ds = state.driveSync || state.data?.drive_sync || {};
+    const cumUpBytes = Number(ds.traffic?.totals?.bytes_uploaded || 0);
 
     let saveBadgeHtml = "";
     if (state.settingsSaveState === "saving") {
@@ -6750,39 +7306,41 @@ export function createUsageDashboard(mount, adapter) {
       saveBadgeHtml = `<span class="saved-badge error" title="${esc(state.settingsSaveError)}">${esc(st.saveError)}</span>`;
     }
 
-    const previewSamples = [
-      { model: "gemini-4-hydrogen", effort: "xhigh" },
-      { model: "gemini-4-neon", effort: "high" },
-      { model: "gemini-4-helium", effort: "medium" },
-      { model: "gemini-4-argon", effort: "low" },
-    ];
-    const previewCellsHtml = previewSamples
-      .map((sample) => `<div class="preview-sample-row">${renderRequestModelCell(sample)}</div>`)
-      .join("");
-
-    const periodicLegendHtml = FEATURED_ELEMENTS
-      .map(
-        (el) => `
-          <div class="periodic-legend-item" title="${esc(`gemini-4-${el.key}`)}">
-            ${renderElementTile(el, { size: "md", title: `#${el.num} ${el.name} (gemini-4-${el.key})` })}
-            <span class="periodic-legend-name">${esc(el.name)}</span>
-          </div>`
-      )
-      .join("");
-
-    return `
-      <section class="settings-page">
-        <div class="settings-header">
-          <div class="settings-header-text">
-            <h2 class="settings-title">${esc(st.title)}</h2>
-            <p class="settings-subtitle">${esc(st.subtitle)}</p>
-          </div>
-          <div class="settings-header-actions">
-            ${saveBadgeHtml}
-            <button class="more-btn" data-action="reset-settings">${esc(st.reset)}</button>
-          </div>
+    const showResetBtn = subTab === "display" || subTab === "sync" || subTab === "charts";
+    const subnavHtml = `
+      <div class="settings-subnav-row">
+        <div class="settings-subnav" role="tablist">
+          <button class="settings-subtab${subTab === "display" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "display"}" data-settings-subtab="display">${esc(st.subTabDisplay)}</button>
+          <button class="settings-subtab${subTab === "sync" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "sync"}" data-settings-subtab="sync">${esc(st.subTabSync)}</button>
+          <button class="settings-subtab${subTab === "traffic" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "traffic"}" data-settings-subtab="traffic">${esc(st.subTabTraffic)}${cumUpBytes > 0 ? `<span class="settings-subtab-pill num">${esc(formatBytes(cumUpBytes))}</span>` : ""}</button>
+          <button class="settings-subtab${subTab === "charts" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "charts"}" data-settings-subtab="charts">${esc(st.subTabCharts)}</button>
+          <button class="settings-subtab${subTab === "about" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "about"}" data-settings-subtab="about">${esc(st.subTabAbout)}</button>
         </div>
+      </div>`;
 
+    let panelHtml = "";
+    if (subTab === "display") {
+      const previewSamples = [
+        { model: "gemini-4-hydrogen", effort: "xhigh" },
+        { model: "gemini-4-neon", effort: "high" },
+        { model: "gemini-4-helium", effort: "medium" },
+        { model: "gemini-4-argon", effort: "low" },
+      ];
+      const previewCellsHtml = previewSamples
+        .map((sample) => `<div class="preview-sample-row">${renderRequestModelCell(sample)}</div>`)
+        .join("");
+
+      const periodicLegendHtml = FEATURED_ELEMENTS
+        .map(
+          (el) => `
+            <div class="periodic-legend-item" title="${esc(`gemini-4-${el.key}`)}">
+              ${renderElementTile(el, { size: "md", title: `#${el.num} ${el.name} (gemini-4-${el.key})` })}
+              <span class="periodic-legend-name">${esc(el.name)}</span>
+            </div>`
+        )
+        .join("");
+
+      panelHtml = `
         <div class="card settings-card">
           <div class="settings-card-head">${esc(st.secDisplay)}</div>
           <div class="settings-row settings-row-stack">
@@ -6880,8 +7438,9 @@ export function createUsageDashboard(mount, adapter) {
               <span class="toggle-knob"></span>
             </button>
           </div>
-        </div>
-
+        </div>`;
+    } else if (subTab === "sync") {
+      panelHtml = `
         <div class="card settings-card">
           <div class="settings-card-head">${esc(st.secSync)}</div>
           <div class="settings-row">
@@ -6972,8 +7531,11 @@ export function createUsageDashboard(mount, adapter) {
                 .join("")}
             </div>
           </div>
-        </div>
-
+        </div>`;
+    } else if (subTab === "traffic") {
+      panelHtml = renderSettingsTrafficSection();
+    } else if (subTab === "charts") {
+      panelHtml = `
         <div class="card settings-card">
           <div class="settings-card-head">${esc(st.secCharts)}</div>
           <div class="settings-row">
@@ -7014,8 +7576,9 @@ export function createUsageDashboard(mount, adapter) {
               <span class="toggle-knob"></span>
             </button>
           </div>
-        </div>
-
+        </div>`;
+    } else {
+      panelHtml = `
         <div class="card settings-card">
           <div class="settings-card-head">${esc(st.secAbout)}</div>
           <div class="settings-about-grid">
@@ -7036,7 +7599,23 @@ export function createUsageDashboard(mount, adapter) {
               <div class="about-item-desc mono">${esc(st.aboutConfigDesc)}</div>
             </div>
           </div>
+        </div>`;
+    }
+
+    return `
+      <section class="settings-page">
+        <div class="settings-header">
+          <div class="settings-header-text">
+            <h2 class="settings-title">${esc(st.title)}</h2>
+            <p class="settings-subtitle">${esc(st.subtitle)}</p>
+          </div>
+          <div class="settings-header-actions">
+            ${saveBadgeHtml}
+            ${showResetBtn ? `<button class="more-btn" data-action="reset-settings">${esc(st.reset)}</button>` : ""}
+          </div>
         </div>
+        ${subnavHtml}
+        ${panelHtml}
       </section>`;
   }
 
@@ -7964,6 +8543,78 @@ export function createUsageDashboard(mount, adapter) {
         }
       });
     });
+
+    mount.querySelectorAll("[data-settings-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.getAttribute("data-settings-subtab");
+        if (["display", "sync", "traffic", "charts", "about"].includes(tab) && tab !== state.settingsSubTab) {
+          flushPendingBlurCommit();
+          hideTooltip();
+          state.settingsSubTab = tab;
+          render();
+        }
+      });
+    });
+
+    const goSyncBtn = mount.querySelector("[data-action='go-sync-settings']");
+    if (goSyncBtn) {
+      goSyncBtn.addEventListener("click", () => {
+        hideTooltip();
+        state.settingsSubTab = "sync";
+        render();
+      });
+    }
+
+    mount.querySelectorAll("[data-traffic-days]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d = Number(btn.getAttribute("data-traffic-days"));
+        if ((d === 14 || d === 30) && d !== state.trafficDays) {
+          hideTooltip();
+          state.trafficDays = d;
+          render();
+        }
+      });
+    });
+
+    const toggleLogBtn = mount.querySelector("[data-action='toggle-traffic-log']");
+    if (toggleLogBtn) {
+      toggleLogBtn.addEventListener("click", () => {
+        state.trafficLogExpanded = !state.trafficLogExpanded;
+        render();
+      });
+    }
+
+    const trafficBars = mount.querySelectorAll("[data-traffic-bar]");
+    if (trafficBars.length) {
+      const ds = state.driveSync || state.data?.drive_sync || {};
+      const dailyAll = Array.isArray(ds.traffic?.daily) ? ds.traffic.daily : [];
+      const daysCount = state.trafficDays === 30 ? 30 : 14;
+      const dailySlice = dailyAll.slice(-daysCount);
+      const tf = t().traffic;
+      trafficBars.forEach((col) => {
+        const idx = Number(col.getAttribute("data-traffic-bar"));
+        const d = dailySlice[idx];
+        if (!d) return;
+        const onMove = (ev) => {
+          const rows = [
+            `<div class="tip-title"><span>${esc(d.day)}</span></div>`,
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:var(--accent)"></span>${esc(tf.tipUpload)}</span><span class="tip-val num">${esc(formatBytes(d.up_b || 0))}${d.up_n > 0 ? ` (${d.up_n})` : ""}</span></div>`,
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:var(--green)"></span>${esc(tf.tipDownload)}</span><span class="tip-val num">${esc(formatBytes(d.dn_b || 0))}${d.dn_n > 0 ? ` (${d.dn_n})` : ""}</span></div>`,
+          ];
+          if ((d.up_skip_b || 0) > 0) {
+            rows.push(`<div class="tip-row"><span class="tip-name">${esc(tf.tipSkipped)}</span><span class="tip-val num">${esc(formatBytes(d.up_skip_b))}</span></div>`);
+          }
+          rows.push(`<div class="tip-row"><span class="tip-name">${esc(tf.tipRuns)}</span><span class="tip-val num">${d.ok_runs || 0} / ${d.runs || 0}</span></div>`);
+          if ((d.api_calls || 0) > 0) {
+            rows.push(`<div class="tip-row"><span class="tip-name">${esc(tf.tipApi)}</span><span class="tip-val num">${d.api_calls}</span></div>`);
+          }
+          showTooltip(rows.join(""), ev.clientX, ev.clientY);
+        };
+        col.addEventListener("mouseenter", onMove);
+        col.addEventListener("mousemove", onMove);
+        col.addEventListener("mouseleave", hideTooltip);
+      });
+    }
 
     mount.querySelectorAll("[data-recon-iv]").forEach((row) => {
       row.addEventListener("click", () => {
