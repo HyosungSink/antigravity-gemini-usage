@@ -4764,10 +4764,7 @@ export function createUsageDashboard(mount, adapter) {
           const label = `${s.group_name} · ${rc.winLabel(s.window)}`;
           const sUnacc = s.calibration_summary?.unaccounted_count ?? s.unaccounted_count ?? 0;
           const unaccDot = sUnacc > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
-          const resetTip = s.current_reset_time && s.current_pct < 99.9
-            ? formatQuotaResetFull(s.current_reset_time)
-            : rc.kpiCurrentSub(s.snapshot_count || 0);
-          return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}" title="${esc(resetTip)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
+          return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
         })
         .join("");
 
