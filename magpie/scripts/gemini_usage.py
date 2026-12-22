@@ -139,6 +139,7 @@ QUOTA_TIMEOUT_SEC = 25
 QUOTA_HISTORY_VERSION = 1
 QUOTA_HEARTBEAT_SEC = 1800
 QUOTA_SETTLE_CONFIRM_SEC = 180
+QUOTA_DELTA_MIN = 0.0005 - 1e-9  # 0.05% with IEEE-754 guard (e.g. 0.8038 - 0.8033 == 0.0004999999999999449)
 RECONCILE_SETTLE_DEFAULT_SEC = 600
 RECONCILE_SETTLE_ALLOWED = (180, 300, 600, 900, 1800)
 DRIVE_SYNC_STATE_VERSION = 1
@@ -1783,7 +1784,7 @@ def _quota_buckets_differ(buckets_a: dict[str, Any], buckets_b: dict[str, Any]) 
         prev_b = buckets_a.get(bk)
         if prev_b is None:
             return True
-        if abs(float(bv["r"]) - float(prev_b["r"])) >= 0.0005:
+        if abs(float(bv["r"]) - float(prev_b["r"])) >= QUOTA_DELTA_MIN:
             return True
         if _reset_time_shifted(str(prev_b.get("rt") or ""), str(bv.get("rt") or "")):
             return True
@@ -3834,10 +3835,10 @@ def build_reconciliation(
                 continue
 
             windows[-1]["pts"].append(curr)
-            if abs(curr["r"] - prev["r"]) >= 0.0005:
+            if abs(curr["r"] - prev["r"]) >= QUOTA_DELTA_MIN:
                 last_change_pt = curr
             drop_frac = plateau_anchor["r"] - curr["r"]
-            if drop_frac >= 0.0005:
+            if drop_frac >= QUOTA_DELTA_MIN:
                 drop_pct = round(drop_frac * 100, 2)
                 matched_recs = _slice_records(g_key, plateau_anchor["ts"], curr["ts"])
                 # Tighten display start to the latest plateau heartbeat still BEFORE the first call
@@ -3905,7 +3906,7 @@ def build_reconciliation(
                         for k_prev in range(len(ann) - 1, -1, -1):
                             prev_a = ann[k_prev]
                             prev_p = prev_a["pt"]
-                            if abs(prev_p["r"] - wp["r"]) >= 0.0005:
+                            if abs(prev_p["r"] - wp["r"]) >= QUOTA_DELTA_MIN:
                                 break
                             if prev_a["in_flight"] or _has_records(g_key, prev_p["ts"], wp["ts"]):
                                 break
@@ -3972,7 +3973,7 @@ def build_reconciliation(
                 sp = start_a["pt"]
                 ep = end_a["pt"]
                 drop_frac_ep = sp["r"] - ep["r"]
-                if drop_frac_ep < 0.0005:
+                if drop_frac_ep < QUOTA_DELTA_MIN:
                     return
                 drop_pct_ep = round(drop_frac_ep * 100, 2)
                 ep_recs = _slice_records(g_key, sp["ts"], ep["ts"])
@@ -3984,7 +3985,7 @@ def build_reconciliation(
                 for k_sub in range(start_idx + 1, end_idx + 1):
                     sub_cur = ann[k_sub]["pt"]
                     delta_r = sub_cur["r"] - sub_anchor["r"]
-                    if abs(delta_r) < 0.0005:
+                    if abs(delta_r) < QUOTA_DELTA_MIN:
                         sub_plateau.append(sub_cur)
                         continue
                     sub_recs = _slice_records(g_key, sub_anchor["ts"], sub_cur["ts"])
@@ -4105,35 +4106,55 @@ def build_reconciliation(
                 start_a = ann[ep_start_idx]
                 cur_a = ann[i_cur]
                 drop_frac_w = start_a["pt"]["r"] - cur_a["pt"]["r"]
-                if drop_frac_w < 0.0005:
-                    # Slide anchor forward only across truly flat zero-call plateaus (never upward on a server rebound)
-                    if abs(drop_frac_w) < 0.0005 and cur_a["is_clean"] and not _has_records(g_key, start_a["pt"]["ts"], cur_a["pt"]["ts"]):
+                if drop_frac_w < QUOTA_DELTA_MIN:
+                    # Slide anchor forward across zero-call clean plateaus or upward server settlements
+                    # (never during an active burst with intervening calls)
+                    if cur_a["is_clean"] and not _has_records(g_key, start_a["pt"]["ts"], cur_a["pt"]["ts"]):
                         ep_start_idx = i_cur
                     i_cur += 1
                     continue
 
                 if cur_a["is_clean"]:
-                    # Peek ahead across zero-call flat plateau to upgrade to confirmed & tighten next start
-                    right_anchor_eff = cur_a["anchor"]
-                    confirm_span: int | None = None
-                    plateau_last = i_cur
+                    # Inspect the contiguous zero-call clean run starting at i_cur to absorb
+                    # server-side idle replica jitter (e.g. 80.39% <-> 80.97% with 0 calls)
+                    # while preserving any genuine later unaccounted drop in the same idle period.
+                    run_end = i_cur
                     j_peek = i_cur + 1
                     while j_peek < len(ann):
                         pk = ann[j_peek]
-                        if abs(pk["pt"]["r"] - cur_a["pt"]["r"]) >= 0.0005:
+                        if pk["in_flight"] or not pk["is_clean"] or _has_records(g_key, cur_a["pt"]["ts"], pk["pt"]["ts"]):
                             break
-                        if pk["in_flight"] or _has_records(g_key, cur_a["pt"]["ts"], pk["pt"]["ts"]):
+                        run_end = j_peek
+                        j_peek += 1
+
+                    r0 = cur_a["pt"]["r"]
+                    plateau_last = i_cur
+                    for k_run in range(i_cur, run_end + 1):
+                        if (r0 - ann[k_run]["pt"]["r"]) < QUOTA_DELTA_MIN:
+                            plateau_last = k_run
+                    target_r = ann[plateau_last]["pt"]["r"]
+                    settle_idx = plateau_last
+                    for k_run in range(i_cur, plateau_last + 1):
+                        if abs(ann[k_run]["pt"]["r"] - target_r) < QUOTA_DELTA_MIN:
+                            settle_idx = k_run
                             break
-                        if pk["anchor"] == "confirmed":
+
+                    settle_a = ann[settle_idx]
+                    right_anchor_eff = settle_a["anchor"]
+                    confirm_span: int | None = None
+                    for k_run in range(settle_idx + 1, plateau_last + 1):
+                        pk = ann[k_run]
+                        if abs(pk["pt"]["r"] - target_r) >= QUOTA_DELTA_MIN:
+                            continue
+                        span_s = round(pk["pt"]["ts"] - settle_a["pt"]["ts"])
+                        if pk["anchor"] == "confirmed" or span_s >= QUOTA_SETTLE_CONFIRM_SEC:
                             right_anchor_eff = "confirmed"
                             if confirm_span is None:
-                                confirm_span = round(pk["pt"]["ts"] - cur_a["pt"]["ts"])
-                        if pk["is_clean"]:
-                            plateau_last = j_peek
-                        j_peek += 1
+                                confirm_span = span_s
+
                     _emit_episode(
                         ep_start_idx,
-                        i_cur,
+                        settle_idx,
                         right_anchor_eff=right_anchor_eff,
                         right_clean_eff=True,
                         is_open_tail=False,
@@ -4148,7 +4169,7 @@ def build_reconciliation(
             if ep_start_idx < len(ann) - 1:
                 start_a = ann[ep_start_idx]
                 last_a = ann[-1]
-                if start_a["pt"]["r"] - last_a["pt"]["r"] >= 0.0005:
+                if start_a["pt"]["r"] - last_a["pt"]["r"] >= QUOTA_DELTA_MIN:
                     _emit_episode(
                         ep_start_idx,
                         len(ann) - 1,
@@ -4300,7 +4321,7 @@ def build_reconciliation(
             sampled_pts: list[dict[str, Any]] = []
             for i, p in enumerate(chart_pts_src):
                 anc = pt_anchor_by_id.get(id(p), "active")
-                if i == 0 or i == len(chart_pts_src) - 1 or abs(p["r"] - chart_pts_src[i - 1]["r"]) >= 0.0005 or anc in ("confirmed", "quiet", "reset") or i % step == 0:
+                if i == 0 or i == len(chart_pts_src) - 1 or abs(p["r"] - chart_pts_src[i - 1]["r"]) >= QUOTA_DELTA_MIN or anc in ("confirmed", "quiet", "reset") or i % step == 0:
                     sampled_pts.append(p)
             chart_pts = sampled_pts[-300:]
         else:

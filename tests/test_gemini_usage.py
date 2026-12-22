@@ -2906,6 +2906,61 @@ class UsageTests(unittest.TestCase):
                     finally:
                         proc.terminate()
                         proc.wait(timeout=5)
+
+                # 6. Idle replica oscillation (80.97% <-> 80.39% with 0 calls) & IEEE-754 exact 0.05% drop (0.8038 -> 0.8033)
+                #    MUST keep 5h and weekly time boundaries 100% aligned with zero false drops!
+                mk_dual = lambda ts, r5, rw: {
+                    "v": 1,
+                    "ts": ts,
+                    "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": "mac-r5",
+                    "device_name": "Mac-R5",
+                    "buckets": {
+                        "gemini:5h": {"g": "Gemini", "w": "5h", "r": r5, "rt": "2026-12-23T06:00:00Z"},
+                        "gemini:weekly": {"g": "Gemini", "w": "weekly", "r": rw, "rt": "2026-12-28T06:00:00Z"},
+                    },
+                }
+                osc_snaps = [
+                    mk_dual(t0, 0.9900, 0.8200),
+                    mk_dual(t0 + 900, 0.9759, 0.8039),   # first clean snap after burst 1 (jittered low!)
+                    mk_dual(t0 + 1200, 0.9763, 0.8097),  # settles up to true baseline
+                    mk_dual(t0 + 1500, 0.9763, 0.8097),  # confirmed flat
+                    mk_dual(t0 + 2100, 0.9759, 0.8039),  # transient idle replica dip (0 calls)
+                    mk_dual(t0 + 2400, 0.9763, 0.8097),  # returns to true baseline
+                    mk_dual(t0 + 3600, 0.9763, 0.8097),  # last clean snap right before burst 2
+                    mk_dual(t0 + 5400, 0.9525, 0.8038),  # first clean snap after burst 2
+                    mk_dual(t0 + 5700, 0.9506, 0.8033),  # 0-call drop: 0.8038 - 0.8033 = exact 0.05% (IEEE-754 0.0004999999999999449)!
+                ]
+                osc_recs = [
+                    mk_rec(t0 + 100, 2000, 30.0, "o1"),   # burst 1
+                    mk_rec(t0 + 3800, 2000, 10.0, "o2"),  # burst 2
+                ]
+                recon_osc = module.build_reconciliation(
+                    osc_recs, osc_snaps, [], None, "mac-r5", "Mac-R5", settle_sec=600
+                )
+                s5 = next(s for s in recon_osc["series"] if s["key"] == "gemini:5h")
+                sw = next(s for s in recon_osc["series"] if s["key"] == "gemini:weekly")
+                self.assertEqual(len(s5["episodes"]), 3)
+                self.assertEqual(len(sw["episodes"]), 3)
+                # Burst 2 and trailing unaccounted drop share exact matching time boundaries & grades between 5h and weekly!
+                self.assertEqual(
+                    [(ep["start_ts"], ep["end_ts"], ep["calibration"]) for ep in s5["episodes"][:2]],
+                    [(ep["start_ts"], ep["end_ts"], ep["calibration"]) for ep in sw["episodes"][:2]],
+                )
+                # Burst 1 on weekly settled at t0+1200 (80.97%, absorbing the 80.39% jitter at t0+900)
+                ep_b1_w = sw["episodes"][2]
+                self.assertEqual(ep_b1_w["end_ts"], round(t0 + 1200, 3))
+                self.assertAlmostEqual(ep_b1_w["to_pct_exact"], 80.97, places=2)
+                self.assertAlmostEqual(ep_b1_w["drop_pct"], 1.03, places=2)
+                # Burst 2 on weekly is 80.97% -> 80.38% (-0.59%, ~$16.95/1%), NOT stuck at 80.39%!
+                ep_b2_w = sw["episodes"][1]
+                self.assertAlmostEqual(ep_b2_w["from_pct_exact"], 80.97, places=2)
+                self.assertAlmostEqual(ep_b2_w["to_pct_exact"], 80.38, places=2)
+                self.assertAlmostEqual(ep_b2_w["drop_pct"], 0.59, places=2)
+                # Trailing 0.8038 -> 0.8033 (-0.05%) unaccounted drop is preserved identically!
+                ep_unacc_w = sw["episodes"][0]
+                self.assertEqual(ep_unacc_w["calibration"], "unaccounted")
+                self.assertAlmostEqual(ep_unacc_w["drop_pct"], 0.05, places=2)
             finally:
                 module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = orig_retry_delays
                 module._QUOTA_MEM_CACHE = (None, None)
