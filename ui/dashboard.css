@@ -3166,6 +3166,14 @@ table.req-table tr.detail-row td {
   animation: spin 0.8s linear infinite;
 }
 
+.recon-top-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
 .recon-devices-row {
   display: flex;
   align-items: center;
@@ -3226,12 +3234,9 @@ table.req-table tr.detail-row td {
   border-color: rgba(251, 191, 36, 0.28);
 }
 
-.recon-series-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+.recon-series-seg {
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .recon-tab-pct {

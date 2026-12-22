@@ -4762,6 +4762,7 @@ export function createUsageDashboard(mount, adapter) {
       ? `<div class="recon-sync-callout"${syncInfo.rawMessage ? ` title="${esc(syncInfo.rawMessage)}"` : ""}>${esc(syncInfo.text)}</div>`
       : "";
 
+    let seriesSegHtml = "";
     let bodyHtml = "";
     if (!active) {
       bodyHtml = `
@@ -4779,6 +4780,7 @@ export function createUsageDashboard(mount, adapter) {
           return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
         })
         .join("");
+      seriesSegHtml = `<div class="seg recon-series-seg" role="tablist">${seriesTabsHtml}</div>`;
 
       const cal = active.calibration_summary || {};
       const settleSec = Number(active.settle_sec || cal.settle_sec || state.settings.reconcile_settle_sec || 600);
@@ -4996,9 +4998,6 @@ export function createUsageDashboard(mount, adapter) {
       const hasFullQuotaCurve = Boolean(effCpp && Number(effCpp) > 0);
 
       bodyHtml = `
-        <div class="recon-series-bar">
-          <div class="seg" role="tablist">${seriesTabsHtml}</div>
-        </div>
         <div class="recon-summary-line">
           <span class="recon-sum-item">
             <span class="recon-sum-label">${esc(rc.kpiTrackedDrop)}</span>
@@ -5051,7 +5050,10 @@ export function createUsageDashboard(mount, adapter) {
               ${syncBtnHtml}
             </div>
           </div>
-          <div class="recon-devices-row">${devicesChipsHtml}</div>
+          <div class="recon-top-foot">
+            <div class="recon-devices-row">${devicesChipsHtml}</div>
+            ${seriesSegHtml}
+          </div>
           ${alertHtml}
         </div>
         ${bodyHtml}
