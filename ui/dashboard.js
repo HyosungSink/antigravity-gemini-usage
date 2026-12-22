@@ -476,13 +476,20 @@ const I18N = {
       driveSyncNow: "立即同步",
       driveSyncing: "同步中…",
       driveStatusOk: (tStr, peers) => `已同步${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · 发现 ${peers} 台其他设备` : " · 仅本机"}`,
-      driveStatusIdle: "尚未同步，点击「立即同步」初始化云盘目录",
+      driveStatusIdle: "尚未同步，点击「同步云盘」初始化云盘目录",
       driveStatusDisabled: "云盘同步已关闭",
       driveStatusCliMissing: "未检测到官方 gdrive CLI，请先在插件市场添加官方 Google Drive 插件",
-      driveStatusAuth: "当前后台子进程未检测到独立 gdrive 凭据：可让 Antigravity 对话助手执行同步（复用已登录的官方插件），或在终端运行一次 gdrive auth login",
+      driveStatusAuth: "后台子进程尚无独立 gdrive 凭据：可在终端运行一次 gdrive auth login，完成后点击右上角「同步云盘」立即生效（也可让 Antigravity 对话助手直接同步）",
       driveStatusPerm: "需要确认 Google Drive 写入权限后再同步",
-      driveStatusRate: (sec) => `Google Drive API 触发限流，已保留本地缓存（约 ${Math.max(1, Math.ceil(sec / 60))} 分钟后自动重试）`,
+      driveStatusRate: (sec) => `Google Drive 共享项目 API 暂时触发限流，已保留本地缓存（约 ${Math.max(1, Math.ceil(sec / 60))} 分钟后自动重试，也可稍后手动点「同步云盘」）`,
       driveStatusError: (msg) => `同步失败：${msg || "请稍后重试"}`,
+      driveBadgeIdle: "待同步",
+      driveBadgeDisabled: "已关闭",
+      driveBadgeCliMissing: "未安装 gdrive",
+      driveBadgeAuth: "需要授权",
+      driveBadgePerm: "需要写入权限",
+      driveBadgeRate: "云盘限流中",
+      driveBadgeError: "同步失败",
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
       defaultAdditiveLabel: "累加指标默认曲线",
@@ -786,13 +793,20 @@ const I18N = {
       driveSyncNow: "Sync now",
       driveSyncing: "Syncing…",
       driveStatusOk: (tStr, peers) => `Synced${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · ${peers} peer${peers > 1 ? "s" : ""}` : " · local only"}`,
-      driveStatusIdle: "Not synced yet — click Sync now to initialize Drive folder",
+      driveStatusIdle: "Not synced yet — click Sync Drive to initialize Drive folder",
       driveStatusDisabled: "Drive sync is turned off",
       driveStatusCliMissing: "Official gdrive CLI not found — add the official Google Drive plugin first",
-      driveStatusAuth: "Background subprocess has no standalone gdrive credentials: trigger sync via the Antigravity agent (uses the signed-in Google Drive plugin), or run `gdrive auth login` once",
+      driveStatusAuth: "Background subprocess has no standalone gdrive credentials: run `gdrive auth login` once in Terminal, then click Sync Drive (or ask the Antigravity agent to sync)",
       driveStatusPerm: "Google Drive write permission is required before syncing",
-      driveStatusRate: (sec) => `Google Drive API rate-limited; cached peers preserved (retrying in ~${Math.max(1, Math.ceil(sec / 60))}m)`,
+      driveStatusRate: (sec) => `Google Drive shared API temporarily rate-limited; cached peers preserved (retrying in ~${Math.max(1, Math.ceil(sec / 60))}m)`,
       driveStatusError: (msg) => `Sync failed: ${msg || "please retry"}`,
+      driveBadgeIdle: "Not synced",
+      driveBadgeDisabled: "Disabled",
+      driveBadgeCliMissing: "gdrive missing",
+      driveBadgeAuth: "Auth required",
+      driveBadgePerm: "Permission required",
+      driveBadgeRate: "Rate-limited",
+      driveBadgeError: "Sync failed",
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
       defaultAdditiveLabel: "Default additive curve",
@@ -2571,31 +2585,32 @@ export function createUsageDashboard(mount, adapter) {
     const st = t().settings;
     const ds = state.driveSync || state.data?.drive_sync;
     if (state.driveSyncLoading) {
-      return { kind: "info", text: st.driveSyncing };
+      return { kind: "info", badge: st.driveSyncing, text: st.driveSyncing };
     }
     if (!state.settings.drive_sync_enabled) {
-      return { kind: "muted", text: st.driveStatusDisabled };
+      return { kind: "muted", badge: st.driveBadgeDisabled, text: st.driveStatusDisabled };
     }
     if (!ds || !ds.cli_available || ds.status === "cli_missing") {
-      return { kind: "warn", text: st.driveStatusCliMissing };
+      return { kind: "warn", badge: st.driveBadgeCliMissing, text: st.driveStatusCliMissing };
     }
     if (ds.status === "ok") {
       const peers = Number(ds.stats?.peers ?? Math.max(0, (state.data?.devices?.length || 1) - 1));
-      return { kind: "ok", text: st.driveStatusOk(formatSyncAge(ds), peers) };
+      const msg = st.driveStatusOk(formatSyncAge(ds), peers);
+      return { kind: "ok", badge: msg, text: msg };
     }
     if (ds.status === "auth_required") {
-      return { kind: "warn", text: st.driveStatusAuth };
+      return { kind: "warn", badge: st.driveBadgeAuth, text: st.driveStatusAuth };
     }
     if (ds.status === "permission_required") {
-      return { kind: "warn", text: st.driveStatusPerm };
+      return { kind: "warn", badge: st.driveBadgePerm, text: st.driveStatusPerm };
     }
     if (ds.status === "rate_limited") {
-      return { kind: "warn", text: st.driveStatusRate(ds.backoff_remaining_sec || 300) };
+      return { kind: "warn", badge: st.driveBadgeRate, text: st.driveStatusRate(ds.backoff_remaining_sec || 300) };
     }
     if (ds.status === "error") {
-      return { kind: "warn", text: st.driveStatusError(ds.message || ds.reason) };
+      return { kind: "warn", badge: st.driveBadgeError, text: st.driveStatusError(ds.message || ds.reason) };
     }
-    return { kind: "muted", text: st.driveStatusIdle };
+    return { kind: "muted", badge: st.driveBadgeIdle, text: st.driveStatusIdle };
   }
 
   function renderSettingsDriveStatus() {
@@ -4696,7 +4711,7 @@ export function createUsageDashboard(mount, adapter) {
             <div class="recon-top-text">
               <div class="recon-title-row">
                 <h2 class="settings-title">${esc(rc.title)}</h2>
-                <span class="settings-status-pill${syncPillCls}">${esc(syncInfo.text)}</span>
+                <span class="settings-status-pill${syncPillCls}">${esc(syncInfo.badge)}</span>
               </div>
               <p class="settings-subtitle">${esc(rc.subtitle)}</p>
             </div>
@@ -6096,7 +6111,15 @@ export function createUsageDashboard(mount, adapter) {
     }
 
     mount.querySelectorAll("[data-action='refresh']").forEach((btn) => {
-      btn.addEventListener("click", () => refresh());
+      btn.addEventListener("click", () => {
+        void refresh();
+        if (state.activeTab === "reconcile" && state.settings.drive_sync_enabled && adapter.syncDrive) {
+          const ds = state.driveSync || state.data?.drive_sync;
+          if (ds && (ds.status === "auth_required" || ds.status === "permission_required" || ds.status === "error")) {
+            void triggerDriveSync({ force: true });
+          }
+        }
+      });
     });
 
     const themeBtn = mount.querySelector("[data-action='theme']");
