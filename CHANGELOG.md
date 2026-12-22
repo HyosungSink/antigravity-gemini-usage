@@ -1,19 +1,79 @@
-# Changelog
+# 更新日志（Changelog）
 
-All notable changes to this project will be documented in this file.
+本文件记录 `antigravity-gemini-usage` 自首个提交以来的完整演进历程，按时间倒序组织并保留对应提交哈希以便追溯。
 
-## [1.1.0] - 2026-12-22
+---
 
-### Added
-- **Multi-Device Quota Reconciliation (`额度对账`)**: Track server quota snapshots via official `agy usage --json` in a local ledger (`quota-history.jsonl`), align merged multi-device usage intervals against quota drops/resets, and calibrate implied cost & tokens per 1% quota with a dual-axis Canvas chart and expandable ledger.
-- **Conflict-Free Google Drive Metadata Sync**: Sync per-device monthly shards (`usage_<dev>_YYYY-MM.jsonl.gz`, `quota_<dev>.jsonl.gz`, `device_<dev>.json`) via official `gdrive` CLI using v2 millisecond-precision delta columnar JSON + gzip-9 (~17 B/req, 12-hex `blake2b` anonymized conversation IDs, zero prompt/content/credentials uploaded).
-- **Persistent Device Identity**: Automatically persists a stable machine ID in `~/.config/antigravity-gemini-usage/device-id` to prevent identity drift across macOS hostname/VPN/dock changes or settings resets.
-- **1-Hour Rolling Window & Multi-Device Filter**: Added `1h` period preset and topbar device selector (`All devices` / `This device` / individual peers).
-- **Periodic Table Model Icons & Settings Page**: Dedicated Settings tab with persistent local preferences (`settings.json`), element tiles with atomic numbers, semantic color-coding (effort, cache hit, TTFT, duration), custom rows-per-page input (`1–500`, default `15`), and keyboard arrow pagination (`←` / `→`).
-- **Repository Standardization & Docs**: Added `docs/multi-device-sync.md`, `docs/architecture.md`, `LICENSE`, `package.json`, `.editorconfig`, and `scripts/sync_installed_plugin.mjs`.
+## [1.1.0] - 2026-12-20 ~ 2026-12-22
 
-### Fixed & Hardened
-- **SQLite WAL Read-Only Safety**: Safe fallback to `?mode=ro&immutable=1` strictly when `-shm` is absent and `-wal` is absent/empty, with post-read re-verification and Windows-safe `Path.as_uri()` URIs.
-- **Steady-State Speed Telemetry**: Separated protobuf `thinking_tokens` vs `answer_tokens`, excluded pure tool-only and short-tail decode calls from steady-state speed averages/charts while keeping end-to-end speed in Requests.
-- **Reconciliation Accuracy**: Fixed cross-window reset detection (including post-reset heavier drops and tiny `99.7% → 100%` resets), aligned calls by completion time, excluded unpriced intervals from `$/1%` denominator, and unified historical snapshot device names.
-- **Rate-Limit, Process & Security Guards**: Added POSIX `fcntl.flock` cross-process locks, detached process-group cleanup on `SIGTERM` (zero orphan `agy`/`gdrive` children), fail-fast backoff on Drive 403, `--max 0` full Drive listing, folder-switch state isolation, stale `.cache-*.tmp` orphan cleanup, and strict CSRF / `POST`-only hardening on Magpie `/api/quota` and `/api/sync`.
+### 2026-12-22 · 多设备云盘同步、额度对账、第 4 轮审计与项目规范化
+- **多设备额度台账与「额度对账」视图**（`0f7fb33`、`8237415`、`fedc31c`、`2ecc7e6`）
+  - 新增本地额度历史台账 `quota-history.jsonl` 与顶部「额度对账」独立标签页，提供双轴 Canvas 曲线（剩余额度 % + 区间估算费用）、逐区间展开明细、疑似未同步设备告警及每 `1%` 额度折算校准；
+  - 新增顶部多设备筛选器（全部设备 / 仅本机 / 单台设备），优化导航栏响应式单行布局，去除重复告警文案与对账头部冗余副标题。
+- **Google Drive 毫秒无损元数据分片同步与个人 GCP 统一路径**（`0f7fb33`、`a1943d6`、`074d6d9`、`99ef7be`、`22b86c6`）
+  - 通过官方 `gdrive` CLI 按设备与月份分片双向同步计量元数据（零对话正文、零写冲突）；
+  - 升级至 v2 毫秒级列式差分 JSON + `gzip-9` 压缩（12 位 `blake2b` 匿名化会话哈希，云端体积缩减约 75%，约 `17 B/请求` 且全字段零精度损失）；
+  - 全入口统一优先解析独立 `gdrive` 二进制并显式跳过 Antigravity 宿主共享项目代理（`plugin_cli_shims`），确保 Antigravity UI、Magpie 与 CLI 均走个人 GCP 项目配额；
+  - 加固频控与并发保护：修复跨重置后失败反复调用 `agy`、新增 POSIX `fcntl.flock` 跨进程文件锁、自动同步遇 403 快速退避、去除设备清单易变计数以减少写请求。
+- **第 4 轮全面审计修复**（`b204e5f`）
+  - 修复跨窗口重置漏判（含重置后消耗更大及 `99.7% → 100%` 微小重置），对账改按完成时间对齐并从 `$/1%` 分母排除未计价区间；
+  - 本机 `device-id` 独立持久化至 `~/.config/antigravity-gemini-usage/device-id`，跨主机名/VPN/扩展坞变动及重置设置不漂移；
+  - 修复切换 Drive 目录失败时复用旧 `folder_id`、升级 `gdrive readonly ls --max 0` 全量列举；
+  - 为 `agy` / `gdrive` 子进程启用独立进程组与 `SIGTERM` 联动终止，杜绝孤儿进程；
+  - 加固 Magpie `/api/quota` 与 `/api/sync` 为 `POST` + JSON + CSRF 校验；修复关闭自动刷新后同步结果未重载、非 JSON CLI 忽略 `--device`、前端搜索漏 `device_name`、过期 `.cache-*.tmp` 孤儿清理与 Windows SQLite URI 兼容性。
+- **仓库结构规范化与完整文档体系**（`2e22afb`）
+  - 新增 [多设备同步与个人 GCP OAuth 配置指南](docs/multi-device-sync.md)、[仓库结构与架构说明](docs/architecture.md)、`LICENSE`、根目录 `package.json`、`.editorconfig` 与 `scripts/sync_installed_plugin.mjs`；更新 `README.md`、`magpie/README.md` 与 `magpie/package.json`。
+
+### 2026-12-21 · 服务端额度油箱、概览 Bento 视觉重构与近 1 小时窗口
+- **服务端剩余额度异步展示**（`a78df04`、`c418f4d`、`08f3f0e`、`6aa81a5`、`fd3ccbc`）
+  - 通过独立后台进程调用官方 `agy usage --json` 异步查询并展示 Gemini 与 Claude/GPT 5 小时/周剩余额度与重置倒计时（5 分钟冷却、零凭据接触、不阻塞本地首屏）；
+  - 迭代为汽车仪表盘油箱图标（按剩余比例着色）并整合进「估算费用」卡片下方。
+- **概览 Bento 卡片重构与图表能力扩展**（`7a40e52`、`cddf86f`、`d0d6c79`、`1ef4827`、`b2cba8e`、`740e84d`、`3052f5c`、`2e7082e`、`523464f`、`1d5eb5e`、`b3552ed`、`1e634f6`、`a410bab`、`78f5e5d`、`6e8571b`、`450f299`、`b11f67c`）
+  - 概览左卡整合分模型缓存命中率与输出速度并支持点击筛选，中卡升级为自适应放大的 Token 构成交互环形图，右卡紧缩 12 周热力图消除留白与日期裁剪；
+  - 分析图表新增「缓存命中率」（支持 90–100% 分段高区展开）与「首字/总耗时」双轴对照模式；
+  - 新增「近 1 小时（`1h`）」滚动时间范围（覆盖 CLI、MCP、Magpie 与 UI）；
+  - 全尺寸元素图标统一展示原子序数，并合并 `worker` / `orchestrator` / `trial` 别名至基础 Hydrogen / Argon 模型。
+
+### 2026-12-21 · 智能静默自动刷新与思考 Token 拆分稳态测速
+- **智能静默自动刷新**（`3d6a935`）
+  - 默认每 10 秒（支持关闭 / 5s / 10s / 30s）及切回前台时静默同步，数据未变跳过 DOM 重绘，页面隐藏、正在输入或停留在设置页时自动暂停。
+- **稳态测速与图表纵轴优化**（`4e44d78`、`edc016f`）
+  - 解析本地 protobuf 中的 `thinking_tokens` / `answer_tokens` 拆分，无思考摘要时仅用正文 Token 计算稳态解码速度，并加入短尾解码（`<1s`、TTFT 占比 `>90%` 或思考摘要后 `<1.5s`）保护；
+  - 收紧图表 Y 轴自动刻度步长，消除顶部过度留白。
+
+### 2026-12-21 · 元素周期表图标、独立设置页、服务端分页与第 3 轮审计
+- **元素图标、独立设置页与推理档位着色**（`d428362`、`6700977`、`86aa258`、`2fe2133`、`6b0ca2e`）
+  - 请求明细新增周期表元素图标（支持元素图标 / 图标+名称 / 经典圆点三种样式）与 5 级推理档位语义着色；
+  - 新增独立「设置」页并将配置持久化至 `~/.config/antigravity-gemini-usage/settings.json`（不依赖 Magpie 亦可独立运行）；
+  - 将 MCP 设置工具精简命名为 `save_settings` 以满足 Antigravity 64 字符工具名上限；映射 `flash-worker` / `orchestrator` 底层模型与计价。
+- **请求明细服务端分页**（`e9b4a63`、`23c1206`）
+  - 改为服务端滑窗分页，支持 `←` / `→` 方向键快速翻页、页码跳转与自由输入每页显示条数（`1–500`，默认 `15`）。
+- **第 3 轮审计修复**（`c12c55f`）
+  - 修复分页窗口对齐、MCP Schema、本地服务 Host/CSRF 安全校验，并按官方文档补入 `gemini-4-helium` 1M 全上下文统一定价。
+
+### 2026-12-21 · 第 1–2 轮深度审计、WAL 只读安全与明细语义着色
+- **第 1 轮审计修复**（`a57cf3d`）
+  - 加固 Antigravity SQLite WAL 只读安全性：干净关闭无 `-wal/-shm` 时经安全检查再回退 `immutable=1` 只读 `pread()`，绝不破坏宿主数据库与缓存；
+  - 纳入 `SYSTEM / CHECKPOINT` 上下文压缩调用计费，补齐 `>200K` 长上下文阶梯计价；修复前后端多处解析与边界缺陷。
+- **视觉紧凑化、语义着色与纯工具测速口径**（`537bb7a`、`718bb87`、`4517858`、`68755a3`、`7793d6f`、`834f75c`）
+  - 压缩概览卡片纵向高度、简化输入列标题、为首字耗时与缓存命中率增加语义着色；
+  - 纯工具调用保留明细端到端吞吐同时排除于均速与速度图表外，附界面口径说明并修复展开行排版重叠。
+- **第 2 轮审计修复**（`03334d7`）
+  - 带短思考摘要的工具调用归为端到端测速、增强跨会话确定性去重、自动清理旧版磁盘缓存、切换周期后自动清除无数据选中模型。
+
+### 2026-12-20 ~ 2026-12-21 · 仪表盘重构、逐请求 Canvas 曲线与毫秒级缓存
+- **视觉重构、自定义日期与启动加速**（`074dcd8`）
+  - 全面重构 Antigravity 与 Magpie 仪表盘 UI，移除 Agent 拆分维度，支持自定义起止日期；引入常驻异步 Python Worker、请求合并与磁盘增量缓存大幅提升启动速度。
+- **逐请求高精度 Canvas 曲线与空闲压缩**（`5f3f706`、`bc82416`）
+  - 升级为逐请求绘点（区分累加指标累计/单次走势与瞬时指标）、列式差分编码、HiDPI 双层 Canvas 与 `O(log N)` 悬停追踪；支持「压缩空闲」折叠无请求长空白区间。
+- **多页拆分、12 周热力图与解析加速**（`d01d45d`、`746ec92`、`f3f5335`、`62bfd62`、`c798153`、`3a94207`）
+  - 以嵌入式 12 周热力图替代请求数卡片，将「概览」与「请求明细」拆分为独立标签页；
+  - 修复活跃 WAL 耗时丢失、回滚 `step_index` 复用冲突、缓存自失效（热查询降至 `<5ms`）及筛选历史模型时明细表为空的问题（改为服务端预筛选）。
+
+---
+
+## [1.0.0] - 2026-12-20
+
+### 初始发布（`4c6f130`）
+- 首次发布同时支持 **Antigravity 原生插件（MCP App + `/antigravity-local-usage` Skill）** 与 **Magpie 页面插件** 的本地 Gemini 用量统计工具；
+- 支持只读解析本地 `transcript_full.jsonl` 与 `conversations/<id>.db`，提供 Side question 去重、Token/缓存命中率/输出速度/首字耗时统计、按模型与每日拆分及本地公开价目费用估算。
