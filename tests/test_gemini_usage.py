@@ -2576,6 +2576,348 @@ class UsageTests(unittest.TestCase):
                     else:
                         os.environ[k] = old
 
+    def test_round5_audit_rebound_calibration_agy_native_peer_quota_and_eof_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            fake_home = root / "home"
+            local_bin = fake_home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "HOME",
+                    "PATH",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "ANTIGRAVITY_USAGE_CACHE_DIR",
+                    "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                    "ANTIGRAVITY_AGY_BIN",
+                    "ANTIGRAVITY_GDRIVE_BIN",
+                    "ANTIGRAVITY_GDRIVE_NO_RETRY",
+                    "ANTIGRAVITY_DEVICE_ID",
+                    "ANTIGRAVITY_DEVICE_NAME",
+                )
+            }
+            orig_retry_delays = module.DRIVE_SYNC_NETWORK_RETRY_DELAYS
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-r5"
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Mac-R5"
+                os.environ.pop("ANTIGRAVITY_AGY_BIN", None)
+                module._QUOTA_MEM_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                # 1. [P1-5] Magpie wrapper `agy` auto-prefers sibling `agy.native` with clean env;
+                #    and outdated `agy` ("unexpected argument usage") maps to unavailable/cli_outdated.
+                parsed_old = module._parse_agy_usage_output("", 'Error: unexpected argument "usage".', 1)
+                self.assertEqual(parsed_old["status"], "unavailable")
+                self.assertEqual(parsed_old["reason"], "cli_outdated")
+
+                wrapper_agy = local_bin / "agy"
+                wrapper_agy.write_text(
+                    "#!/bin/sh\n# Magpie wrapper\nexec magpie agy run \"$@\"\n",
+                    encoding="utf-8",
+                )
+                wrapper_agy.chmod(0o755)
+                native_agy = local_bin / "agy.native"
+                native_agy.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, sys\n"
+                    "if os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY'):\n"
+                    "    sys.stderr.write('error: usage is not available with a Gemini API key\\n')\n"
+                    "    sys.exit(1)\n"
+                    "print(json.dumps({'status': 'SUCCESS', 'command': {'data': {'groups': [{'name': 'Gemini', 'buckets': [{'id': 'g5h', 'window': '5h', 'remaining_fraction': 0.91, 'reset_time': '2026-12-23T05:00:00Z'}]}]}}}))\n",
+                    encoding="utf-8",
+                )
+                native_agy.chmod(0o755)
+                os.environ["PATH"] = f"{local_bin}{os.pathsep}{old_env.get('PATH') or ''}"
+                os.environ["GEMINI_API_KEY"] = "fake-api-key-should-be-stripped"
+                os.environ["GOOGLE_API_KEY"] = "fake-google-key-should-be-stripped"
+
+                found_agy = module._find_agy_binary()
+                self.assertEqual(found_agy, str(native_agy))
+                q_res = module.fetch_server_quota(force=True)
+                self.assertEqual(q_res["status"], "ok")
+                self.assertAlmostEqual(q_res["groups"][0]["buckets"][0]["remaining_fraction"], 0.91, places=3)
+
+                # 2. [P1-5] Overview peer quota fallback when local agy is unavailable (<=24h peer snapshot)
+                now_ts = time.time()
+                peer_q_snaps = [
+                    {
+                        "v": 1,
+                        "ts": round(now_ts - 180, 3),
+                        "iso": datetime.fromtimestamp(now_ts - 180, timezone.utc).isoformat(timespec="seconds"),
+                        "device_id": "peer-mac",
+                        "device_name": "OldPeerName",
+                        "buckets": {
+                            "gemini:5h": {"g": "Gemini", "w": "5h", "r": 0.88, "rt": "2026-12-23T06:00:00Z"},
+                            "gemini:weekly": {"g": "Gemini", "w": "weekly", "r": 0.77, "rt": "2026-12-28T06:00:00Z"},
+                        },
+                    }
+                ]
+                unavail_local = {"status": "unavailable", "reason": "not_supported_auth", "last_attempt_at": now_ts, "ttl_sec": 1800, "needs_refresh": False}
+                fb_q = module._build_peer_quota_fallback(
+                    peer_q_snaps,
+                    unavail_local,
+                    device_names={"peer-mac": "Mac-Pro-Renamed"},
+                    now_ts=now_ts,
+                )
+                self.assertIsNotNone(fb_q)
+                assert fb_q is not None
+                self.assertEqual(fb_q["status"], "ok")
+                self.assertEqual(fb_q["source"], "peer_sync")
+                self.assertEqual(fb_q["peer_device_name"], "Mac-Pro-Renamed")
+                self.assertEqual(fb_q["local_status"], "unavailable")
+                self.assertEqual(fb_q["local_reason"], "not_supported_auth")
+                self.assertEqual(len(fb_q["groups"][0]["buckets"]), 2)
+                # Local ok quota MUST NOT be overridden by peer fallback
+                self.assertEqual(module._build_peer_quota_fallback(peer_q_snaps, q_res, now_ts=now_ts)["source"], "agy_cli")
+                # Peer snapshot > 24h old MUST NOT be used as fallback
+                stale_peer = [{**peer_q_snaps[0], "ts": now_ts - 90000}]
+                self.assertEqual(module._build_peer_quota_fallback(stale_peer, unavail_local, now_ts=now_ts)["status"], "unavailable")
+
+                # 3. [P1-1] + [P1-4] + [P2-1] + [P3-1] + [P3-3] + [P3-4]
+                #    Rebound sub_intervals, last_change_pt tail, episode-level KPIs & unaccounted_episodes_total,
+                #    synthetic 100% reset origin in points, quiet_spans preceding idle check, 3s dedup preserving rt shift,
+                #    and manifest device_names override.
+                t0 = now_ts - 7200
+                mk_snap = lambda ts, r, rt="2026-12-23T06:00:00Z", dev="mac-r5", devn="Mac-R5": {
+                    "v": 1,
+                    "ts": ts,
+                    "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": dev,
+                    "device_name": devn,
+                    "buckets": {"gemini:weekly": {"g": "Gemini", "w": "weekly", "r": r, "rt": rt}},
+                }
+                mk_rec = lambda ts, dur_ms, cost, rid, dev="mac-r5", devn="StaleDevName": {
+                    "time": datetime.fromtimestamp(ts, timezone.utc),
+                    "ts": ts,
+                    "day": datetime.fromtimestamp(ts, timezone.utc).date().isoformat(),
+                    "agent": "Antigravity",
+                    "kind": "app",
+                    "conversation": f"c-{rid}",
+                    "step": 1,
+                    "model": "gemini-4-neon",
+                    "raw_model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "input": 50_000,
+                    "output": 5_000,
+                    "cache_read": 200_000,
+                    "cache_write": 0,
+                    "cost": cost,
+                    "ttft_ms": 500,
+                    "duration_ms": dur_ms,
+                    "speed": 100.0,
+                    "response": rid,
+                    "device_id": dev,
+                    "device_name": devn,
+                }
+                rb_snaps = [
+                    mk_snap(t0, 0.8278),
+                    mk_snap(t0 + 300, 0.8192),  # dip (has call)
+                    mk_snap(t0 + 600, 0.8243),  # +0.51% server rebound
+                    mk_snap(t0 + 900, 0.8228),  # drop with 0 calls mid-burst (billing lag!)
+                    mk_snap(t0 + 1200, 0.8211), # further drop (has call)
+                    mk_snap(t0 + 1900, 0.8211), # quiet settle anchor
+                ]
+                rb_recs = [
+                    mk_rec(t0 + 100, 3000, 12.0, "a1", dev="peer-mac", devn="StalePeerName"),
+                    mk_rec(t0 + 450, 3000, 5.0, "a1b", dev="mac-r5", devn="Mac-R5"),  # keeps t0+900 within settle_sec (<600s) while t0+600..t0+900 has 0 calls!
+                    mk_rec(t0 + 1000, 3000, 8.0, "a2", dev="mac-r5", devn="Mac-R5"),
+                    mk_rec(t0 + 2100, 3000, 3.5, "a3", dev="mac-r5", devn="Mac-R5"),  # call AFTER last_change_pt (t0+1200)
+                ]
+                recon_r5 = module.build_reconciliation(
+                    rb_recs,
+                    rb_snaps,
+                    [],
+                    None,
+                    "mac-r5",
+                    "Mac-R5",
+                    device_names={"mac-r5": "Mac-R5", "peer-mac": "Mac-Pro-Renamed"},
+                    settle_sec=600,
+                )
+                s_w = recon_r5["series"][0]
+                cal_w = s_w["calibration_summary"]
+                self.assertEqual(recon_r5["unaccounted_episodes_total"], 0)
+                self.assertEqual(cal_w["unaccounted_count"], 0)
+                self.assertAlmostEqual(cal_w["total_drop_pct"], 0.67, places=2)  # 82.78 - 82.11
+                self.assertAlmostEqual(cal_w["total_cost"], 25.0, places=2)
+                self.assertEqual(cal_w["total_requests"], 3)
+                # since_last_change tracks t0+1200 (82.11%), NOT frozen t0+300 (81.92%)!
+                self.assertEqual(s_w["since_last_change"]["since_ts"], round(t0 + 1200, 3))
+                self.assertEqual(s_w["since_last_change"]["requests"], 1)
+                self.assertAlmostEqual(s_w["since_last_change"]["cost"], 3.5, places=2)
+                # Expanded sub_intervals contains ALL 4 transitions including the +0.51% rebound!
+                ep_main = s_w["episodes"][0]
+                self.assertEqual(ep_main["sub_count"], 4)
+                self.assertEqual([sv["kind"] for sv in ep_main["sub_intervals"]], ["drop", "rebound", "drop", "drop"])
+                self.assertAlmostEqual(ep_main["sub_intervals"][1]["drop_pct"], -0.51, places=2)
+                self.assertEqual(ep_main["sub_intervals"][1]["status"], "rebound")
+                # Manifest device_names overrides stale shard device name!
+                dev_names_in_ep = {d["device_name"] for d in ep_main["devices"]}
+                self.assertIn("Mac-Pro-Renamed", dev_names_in_ep)
+                self.assertNotIn("StalePeerName", dev_names_in_ep)
+
+                # Test _decode_usage_shard_v2 prefer_device_name override
+                v2_raw = module._encode_usage_shard_v2([rb_recs[0]], "peer-mac", "StalePeerName")
+                v2_dec = module._decode_usage_shard_v2(json.loads(v2_raw.decode("utf-8")), "peer-mac", "Fallback", prefer_device_name="Mac-Pro-Renamed")
+                self.assertEqual(v2_dec[0]["device_name"], "Mac-Pro-Renamed")
+
+                # Test synthetic 100% reset_origin in points & 3s dedup preserving shifted rt
+                rt_mid_ts = t0 + 1000
+                rt_mid_iso = datetime.fromtimestamp(rt_mid_ts, timezone.utc).isoformat(timespec="seconds")
+                rt_next_iso = datetime.fromtimestamp(rt_mid_ts + 18000, timezone.utc).isoformat(timespec="seconds")
+                reset_snaps = [
+                    mk_snap(t0 + 500, 0.90, rt=rt_mid_iso),
+                    mk_snap(t0 + 1500, 0.96, rt=rt_next_iso),  # reset happened at t0+1000, then dropped 4%
+                    mk_snap(t0 + 1502, 0.96, rt=datetime.fromtimestamp(rt_mid_ts + 36000, timezone.utc).isoformat(timespec="seconds")),  # <=3s apart, same r, shifted rt -> MUST NOT dedup!
+                ]
+                recon_rst = module.build_reconciliation([], reset_snaps, [], None, "mac-r5", "Mac-R5", settle_sec=600)
+                self.assertEqual(recon_rst["snapshots_total"], 3)
+                pts_rst = recon_rst["series"][0]["points"]
+                self.assertTrue(any(p[1] == 100.0 and p[3] == "reset" and p[4] == 0.0 for p in pts_rst))
+
+                # Test quiet_spans short-span preceding-idle check (no calls during 300s span, prior call >600s ago -> quiet!)
+                short_snaps = [mk_snap(t0 + 2000, 0.95), mk_snap(t0 + 2300, 0.95)]
+                prior_rec = [mk_rec(t0 + 500, 1000, 1.0, "p1")]
+                recon_qs = module.build_reconciliation(prior_rec, short_snaps, [], None, "mac-r5", "Mac-R5", settle_sec=600)
+                self.assertEqual(len(recon_qs["series"][0]["quiet_spans"]), 1)
+
+                # Test >300 points clips cost_curve and quiet_spans to chart_pts[0].ts
+                many_snaps = [mk_snap(t0 + i * 60, round(max(0.1, 1.0 - i * 0.001), 4)) for i in range(340)]
+                many_recs = [mk_rec(t0 + i * 60 + 10, 1000, 0.5, f"m{i}") for i in range(340)]
+                recon_clip = module.build_reconciliation(many_recs, many_snaps, [], None, "mac-r5", "Mac-R5", settle_sec=600)
+                s_clip = recon_clip["series"][0]
+                self.assertLessEqual(len(s_clip["points"]), 300)
+                first_pt_ms = s_clip["points"][0][0]
+                self.assertTrue(all(cp[0] >= first_pt_ms for cp in s_clip["cost_curve"]))
+                self.assertTrue(all(qs[0] >= first_pt_ms for qs in s_clip["quiet_spans"]))
+
+                # 4. [P2-6] + [P1-2] Drive EOF classification, automatic retry, error preservation, and 30m manifest heartbeat
+                self.assertEqual(
+                    module._classify_gdrive_error("", 'downloading: Get "https://www.googleapis.com/drive/v3/files/abc": EOF', 1)[0],
+                    "network_transient",
+                )
+                drive_store = root / "drive_r5"
+                drive_store.mkdir()
+                eof_counter = root / "eof_count.txt"
+                eof_counter.write_text("0", encoding="utf-8")
+                fake_gdrive = root / "fake_gdrive_r5.py"
+                fake_gdrive.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, shutil, sys\n"
+                    "from pathlib import Path\n"
+                    f"store = Path({str(drive_store)!r})\n"
+                    f"cnt_f = Path({str(eof_counter)!r})\n"
+                    "meta_f = store / 'meta.json'\n"
+                    "blobs = store / 'blobs'; blobs.mkdir(exist_ok=True)\n"
+                    "args = sys.argv[1:]\n"
+                    "rem = int(cnt_f.read_text(encoding='utf-8').strip())\n"
+                    "if rem > 0 and args[:2] == ['readonly', 'ls']:\n"
+                    "    cnt_f.write_text(str(rem - 1), encoding='utf-8')\n"
+                    "    sys.stderr.write('Error: Get \"https://www.googleapis.com/drive/v3/files\": EOF\\n')\n"
+                    "    sys.exit(1)\n"
+                    "meta = json.loads(meta_f.read_text(encoding='utf-8')) if meta_f.exists() else {'seq': 0, 'items': {}}\n"
+                    "def save(): meta_f.write_text(json.dumps(meta), encoding='utf-8')\n"
+                    "def nid(): meta['seq'] += 1; return f'f_{meta[\"seq\"]}'\n"
+                    "if args[:2] == ['readonly', 'search']:\n"
+                    "    name = args[args.index('--name-exact') + 1]\n"
+                    "    print(json.dumps([v for v in meta['items'].values() if v['name'] == name and v['mimeType'] == 'application/vnd.google-apps.folder'])); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'mkdir']:\n"
+                    "    fid = nid(); it = {'id': fid, 'name': args[2], 'mimeType': 'application/vnd.google-apps.folder', 'parent': '', 'modifiedTime': '2026-12-22T10:00:00Z'}\n"
+                    "    meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'ls']:\n"
+                    "    print(json.dumps([v for v in meta['items'].values() if v.get('parent') == args[2]])); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'upload']:\n"
+                    "    src = Path(args[2]); fid = nid(); shutil.copyfile(src, blobs / fid)\n"
+                    "    it = {'id': fid, 'name': src.name, 'mimeType': 'application/octet-stream', 'parent': args[args.index('--parent') + 1], 'modifiedTime': '2026-12-22T10:01:00Z'}\n"
+                    "    meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'update']:\n"
+                    "    fid = args[2]; shutil.copyfile(Path(args[3]), blobs / fid)\n"
+                    "    meta['items'][fid]['modifiedTime'] = '2026-12-22T10:35:00Z'\n"
+                    "    save(); print(json.dumps(meta['items'][fid])); sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                fake_gdrive.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gdrive)
+                os.environ.pop("ANTIGRAVITY_GDRIVE_NO_RETRY", None)
+                module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = (0.01, 0.01)
+
+                store = module.UsageStore(async_save=False)
+                # Initial sync creates folder (skips ls on brand-new empty folder)
+                st_init = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_init["status"], "ok")
+                saved_folder_id = st_init["folder_id"]
+
+                # Next sync hits 1 transient EOF on cached-folder ls -> auto-retries and succeeds!
+                eof_counter.write_text("1", encoding="utf-8")
+                st_ok = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_ok["status"], "ok")
+                self.assertEqual(eof_counter.read_text(encoding="utf-8").strip(), "0")
+                self.assertEqual(st_ok["folder_id"], saved_folder_id)
+
+                # Persistent EOF exhausts retries -> returns status="error", reason="network_error" AND preserves folder_id!
+                eof_counter.write_text("10", encoding="utf-8")
+                st_net_err = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_net_err["status"], "error")
+                self.assertEqual(st_net_err["reason"], "network_error")
+                self.assertEqual(st_net_err["folder_id"], saved_folder_id)
+
+                # Reset EOF counter -> immediate sync skips manifest, aged manifest (>30m) refreshes heartbeat!
+                eof_counter.write_text("0", encoding="utf-8")
+                st_skip = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_skip["status"], "ok")
+                self.assertEqual(st_skip["stats"]["uploaded"], 0)
+                raw_st = module._read_raw_drive_sync_state()
+                assert raw_st is not None
+                raw_st["manifest_uploaded_at"] = time.time() - (module.DRIVE_SYNC_MANIFEST_HEARTBEAT_SEC + 60)
+                module._write_drive_sync_state(raw_st)
+                st_hb = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_hb["status"], "ok")
+                self.assertEqual(st_hb["stats"]["uploaded"], 1)  # device_<id>.json refreshed!
+
+                # 5. [P1-3] MCP save_settings schema includes reconcile_settle_sec
+                mcp_script = Path(__file__).resolve().parent.parent / "scripts" / "gemini_usage_mcp.mjs"
+                with subprocess.Popen(
+                    ["node", str(mcp_script)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    try:
+                        assert proc.stdin and proc.stdout
+                        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+                        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
+                        proc.stdin.flush()
+                        _ = proc.stdout.readline()
+                        tools_resp = json.loads(proc.stdout.readline())
+                        save_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "save_settings")
+                        self.assertIn("reconcile_settle_sec", save_tool["inputSchema"]["properties"])
+                        self.assertEqual(save_tool["inputSchema"]["properties"]["reconcile_settle_sec"]["enum"], [180, 300, 600, 900, 1800])
+                    finally:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+            finally:
+                module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = orig_retry_delays
+                module._QUOTA_MEM_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
+
 
 if __name__ == "__main__":
     unittest.main()

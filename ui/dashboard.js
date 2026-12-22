@@ -305,6 +305,8 @@ const I18N = {
       quotaJustNow: "刚刚",
       quotaRefreshTip: (timeStr, stale) =>
         `通过官方 agy usage --json 查询服务端额度${timeStr ? ` · 上次更新 ${timeStr}` : ""}${stale ? "（缓存）" : ""} · 点击立即刷新`,
+      quotaPeerRefreshTip: (peer, timeStr) =>
+        `服务端额度来自同步设备「${peer}」${timeStr ? ` · 快照时间 ${timeStr}` : ""}（本机未接入 agy 订阅额度）· 点击尝试刷新`,
       quotaWin5h: "5h",
       quotaWinWeekly: "周",
       quotaBucketTip: (group, winName, pctText, resetText) =>
@@ -420,8 +422,14 @@ const I18N = {
       }
       return `说明：无思考摘要时仅按正文 Token 测速；纯工具与短尾解码请求仅在「请求明细」保留端到端速度，不计入均速、模型榜与速度曲线${suffix}`;
     },
-    footerNote: (files, hasQuota = false) =>
-      `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算${hasQuota ? "（服务端额度经由官方 agy CLI 异步缓存查询）" : "（未查询服务端额度）"} · 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`,
+    footerNote: (files, quotaInfo = false) => {
+      const qNote = quotaInfo && typeof quotaInfo === "object" && quotaInfo.source === "peer_sync"
+        ? `（服务端额度来自同步设备 ${quotaInfo.peer_device_name || "同步设备"} 的云端快照）`
+        : quotaInfo
+          ? "（服务端额度经由官方 agy CLI 异步缓存查询）"
+          : "（未查询服务端额度）";
+      return `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算${qNote} · 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`;
+    },
     dedupNote: (n) => `已去重 ${n} 条 Side question 请求`,
     totalLabel: "合计",
     secUnit: "秒",
@@ -466,6 +474,8 @@ const I18N = {
       quotaStatusOutdated: "当前 agy CLI 版本不支持 usage 子命令，请运行 agy update 升级至 v1.5.22+",
       quotaStatusAuth: "当前登录方式不支持服务端额度查询（如纯 API Key），已自动隐藏",
       quotaStatusError: "上次查询失败，将在下次间隔自动重试",
+      quotaStatusPeer: (peer, tStr, localHint) =>
+        `本机未直连订阅额度${localHint ? `（${localHint}）` : ""}，概览当前展示来自同步设备「${peer}」的云端快照${tStr ? ` · ${tStr}` : ""}`,
       secSync: "多设备与 Google Drive 同步",
       deviceNameLabel: "本机设备名称",
       deviceNameDesc: "用于在多设备汇总与额度对账中区分不同机器（留空则自动使用主机名）",
@@ -491,6 +501,7 @@ const I18N = {
       driveStatusAuth: "尚未完成个人 Google Cloud OAuth 授权：请按文档用个人桌面 OAuth 客户端在终端运行一次 gdrive auth login，完成后点击「同步云盘」生效",
       driveStatusPerm: "需要确认 Google Drive 写入权限后再同步",
       driveStatusRate: (sec) => `Google Drive API 暂时触发限流，已保留本地缓存（约 ${Math.max(1, Math.ceil(sec / 60))} 分钟后自动重试，也可稍后手动点「同步云盘」）`,
+      driveStatusNetError: "与 Google Drive 的网络连接瞬时中断，已自动重试并保留本地缓存；可稍后重试或点击「同步云盘」",
       driveStatusError: (msg) => `同步失败：${msg || "请稍后重试"}`,
       driveBadgeIdle: "待同步",
       driveBadgeDisabled: "已关闭",
@@ -498,6 +509,7 @@ const I18N = {
       driveBadgeAuth: "需要授权",
       driveBadgePerm: "需要写入权限",
       driveBadgeRate: "云盘限流中",
+      driveBadgeNetError: "网络瞬时中断",
       driveBadgeError: "同步失败",
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
@@ -575,6 +587,11 @@ const I18N = {
       anchorLabel: (a) => (a === "confirmed" ? "双重沉降锚点" : a === "quiet" ? "空白沉降锚点" : a === "reset" ? "窗口重置起点" : "活跃过程点"),
       boundaryLeft: "左端边界",
       boundaryRight: "右端边界",
+      boundarySep: "：",
+      boundaryDesc: (anchor, idle) => `${anchor}（${idle}）`,
+      reboundTag: "服务端回退",
+      tipCursorQuote: "当前时刻参考额度",
+      tipNearestSnap: "最近采样点",
       idleDuration: (s) => (s == null ? "无前置调用" : s < 60 ? `静默 ${Math.round(s)}s` : s < 3600 ? `静默 ${Math.round(s / 60)}m` : `静默 ${(s / 3600).toFixed(1).replace(/\.0$/, "")}h`),
       pendingPeersWarn: (peers) => `注意：同伴设备 ${peers.join("、")} 最近同步早于本段结束时间，若该期间其在离线使用，请在同步后复核`,
       subIntervalsTitle: (n) => `段内折叠的原始过程快照（${n} 段）`,
@@ -657,6 +674,8 @@ const I18N = {
       quotaJustNow: "now",
       quotaRefreshTip: (timeStr, stale) =>
         `Server quota via official agy usage --json${timeStr ? ` · Updated ${timeStr}` : ""}${stale ? " (cached)" : ""} · Click to refresh`,
+      quotaPeerRefreshTip: (peer, timeStr) =>
+        `Server quota synced from ${peer}${timeStr ? ` · Snapshot ${timeStr}` : ""} (local agy quota unavailable) · Click to refresh`,
       quotaWin5h: "5h",
       quotaWinWeekly: "7d",
       quotaBucketTip: (group, winName, pctText, resetText) =>
@@ -772,8 +791,14 @@ const I18N = {
       }
       return `Note: Silent-thinking turns use answer tokens only; tool-only and short-tail decode calls keep E2E speed in Requests only and are excluded from speed stats${suffix}`;
     },
-    footerNote: (files, hasQuota = false) =>
-      `Read-only from ${files} local transcripts · Cost is estimated${hasQuota ? " (server quota cached asynchronously via official agy CLI)" : " (server quota not queried)"} · Tool-only & short-tail calls keep E2E speed in Requests only`,
+    footerNote: (files, quotaInfo = false) => {
+      const qNote = quotaInfo && typeof quotaInfo === "object" && quotaInfo.source === "peer_sync"
+        ? ` (server quota from synced device ${quotaInfo.peer_device_name || "peer"})`
+        : quotaInfo
+          ? " (server quota cached asynchronously via official agy CLI)"
+          : " (server quota not queried)";
+      return `Read-only from ${files} local transcripts · Cost is estimated${qNote} · Tool-only & short-tail calls keep E2E speed in Requests only`;
+    },
     dedupNote: (n) => `${n} duplicate Side question calls removed`,
     totalLabel: "Total",
     secUnit: "s",
@@ -818,6 +843,8 @@ const I18N = {
       quotaStatusOutdated: "agy CLI is outdated — run `agy update` to v1.5.22+ to enable",
       quotaStatusAuth: "Current sign-in method does not expose quota (e.g. raw API key) — hidden automatically",
       quotaStatusError: "Last quota check failed; will retry automatically",
+      quotaStatusPeer: (peer, tStr, localHint) =>
+        `Local agy quota unavailable${localHint ? ` (${localHint})` : ""}; Overview shows synced snapshot from "${peer}"${tStr ? ` · ${tStr}` : ""}`,
       secSync: "Multi-Device & Google Drive Sync",
       deviceNameLabel: "This device name",
       deviceNameDesc: "Label shown across multi-device summaries and quota reconciliation (blank = hostname)",
@@ -843,6 +870,7 @@ const I18N = {
       driveStatusAuth: "Personal Google Cloud OAuth not configured yet: run `gdrive auth login` once in Terminal with your Desktop OAuth client (see docs/multi-device-sync.md), then click Sync Drive",
       driveStatusPerm: "Google Drive write permission is required before syncing",
       driveStatusRate: (sec) => `Google Drive API temporarily rate-limited; cached peers preserved (retrying in ~${Math.max(1, Math.ceil(sec / 60))}m)`,
+      driveStatusNetError: "Transient network drop to Google Drive (auto-retried; local cache preserved). Please retry shortly or click Sync Drive.",
       driveStatusError: (msg) => `Sync failed: ${msg || "please retry"}`,
       driveBadgeIdle: "Not synced",
       driveBadgeDisabled: "Disabled",
@@ -850,6 +878,7 @@ const I18N = {
       driveBadgeAuth: "Auth required",
       driveBadgePerm: "Permission required",
       driveBadgeRate: "Rate-limited",
+      driveBadgeNetError: "Network dropped",
       driveBadgeError: "Sync failed",
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
@@ -927,6 +956,11 @@ const I18N = {
       anchorLabel: (a) => (a === "confirmed" ? "Double-settled anchor" : a === "quiet" ? "Quiet anchor" : a === "reset" ? "Window reset" : "Active sample"),
       boundaryLeft: "Start boundary",
       boundaryRight: "End boundary",
+      boundarySep: ": ",
+      boundaryDesc: (anchor, idle) => `${anchor} (${idle})`,
+      reboundTag: "Server rebound",
+      tipCursorQuote: "Interpolated quota",
+      tipNearestSnap: "Nearest snapshot",
       idleDuration: (s) => (s == null ? "No prior calls" : s < 60 ? `${Math.round(s)}s idle` : s < 3600 ? `${Math.round(s / 60)}m idle` : `${(s / 3600).toFixed(1).replace(/\.0$/, "")}h idle`),
       pendingPeersWarn: (peers) => `Note: peer device(s) ${peers.join(", ")} last synced before this segment ended; sync them to confirm global idle gaps`,
       subIntervalsTitle: (n) => `Folded raw snapshots inside this segment (${n})`,
@@ -1321,6 +1355,7 @@ export function createUsageDashboard(mount, adapter) {
   let autoRefreshTimer = null;
   let multiDeviceTimer = null;
   let silentRefreshInFlight = false;
+  let pendingForceReload = false;
   let lastDataFingerprint = "";
   let lastFetchCompletedAt = 0;
   let tooltipEl = null;
@@ -1331,6 +1366,8 @@ export function createUsageDashboard(mount, adapter) {
   let reconHoverRafId = 0;
   let isPointerDown = false;
   let pendingBlurCommit = null;
+  let darkMediaQuery = null;
+  let onDarkMediaChange = null;
 
   function computeDataFingerprint(data) {
     if (!data) return "";
@@ -1347,7 +1384,14 @@ export function createUsageDashboard(mount, adapter) {
       ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}:${ser.dur?.[sCount - 1] ?? 0}:${ser.ch?.[sCount - 1] ?? ""}`
       : "0";
     const recon = data.reconciliation || {};
-    const reconSig = `${recon.snapshots_total ?? 0}:${recon.unaccounted_total ?? 0}:${(recon.series || []).map((s) => `${s.key}:${s.current_pct}:${s.interval_count}:${s.reconciled_cost}`).join(",")}`;
+    const reconSig = `${recon.settle_sec ?? 0}:${recon.snapshots_total ?? 0}:${recon.unaccounted_total ?? 0}:${recon.unaccounted_episodes_total ?? 0}:${(recon.series || [])
+      .map((s) => {
+        const cal = s.calibration_summary || {};
+        const topEp = Array.isArray(s.episodes) && s.episodes.length ? s.episodes[0] : null;
+        const tail = s.since_last_change || {};
+        return `${s.key}:${s.last_ts ?? 0}:${s.current_pct}:${s.interval_count}:${s.reconciled_cost}:${(s.episodes || []).length}:${cal.mode || ""}:${cal.calibrated_count ?? 0}:${cal.unaccounted_count ?? 0}:${cal.total_drop_pct ?? 0}:${cal.total_cost ?? 0}:${cal.calibrated_avg_cost_per_pct ?? ""}:${topEp ? `${topEp.start_ts}-${topEp.end_ts}-${topEp.calibration}-${topEp.sub_count}` : ""}:${tail.since_ts ?? 0}:${tail.requests ?? 0}`;
+      })
+      .join(",")}`;
     const ds = data.drive_sync || {};
     const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.backoff_until || 0}`;
     const devSig = `${data.device || "all"}:${(data.devices || []).map((d) => `${d.device_id}:${d.device_name}:${d.records}`).join(",")}`;
@@ -1403,7 +1447,8 @@ export function createUsageDashboard(mount, adapter) {
     if (!forceReload && typeof document !== "undefined" && document.hidden) return false;
     if (!forceReload && state.activeTab === "settings") return false;
     if (state.loading || silentRefreshInFlight || searchTimer || pageFetchTimer) return false;
-    if (state.settingsSaveState === "saving" || isPointerDown || isEditableFocused()) return false;
+    if (state.settingsSaveState === "saving") return false;
+    if (!forceReload && (isPointerDown || isEditableFocused())) return false;
     return true;
   }
 
@@ -1432,9 +1477,18 @@ export function createUsageDashboard(mount, adapter) {
   function adoptCachedQuota(quota) {
     if (!quota || typeof quota !== "object") return false;
     const cur = state.quota;
+    // Never let a synced peer fallback overwrite an active local agy_cli snapshot
+    if (cur && cur.status === "ok" && cur.source !== "peer_sync" && quota.source === "peer_sync") {
+      return false;
+    }
     const curTs = Number(cur?.last_attempt_at || cur?.fetched_at || 0);
     const nextTs = Number(quota.last_attempt_at || quota.fetched_at || 0);
-    if (!cur || nextTs > curTs || (nextTs === curTs && cur.status !== quota.status)) {
+    if (
+      !cur ||
+      nextTs > curTs ||
+      (nextTs === curTs && (cur.status !== quota.status || cur.source !== quota.source)) ||
+      (cur.status !== "ok" && quota.status === "ok")
+    ) {
       state.quota = quota;
       return true;
     }
@@ -1467,9 +1521,11 @@ export function createUsageDashboard(mount, adapter) {
     const nowSec = Date.now() / 1000;
     const attemptTs = Number(q.last_attempt_at || q.fetched_at || 0);
     const cfgTtl = Number(state.settings.quota_refresh_sec || 300);
-    const ttlSec = q.status === "ok" && !q.stale ? cfgTtl : Number(q.ttl_sec || cfgTtl);
-    // Always refresh if a reset boundary has already passed since last fetch
-    if (hasPassedQuotaReset(q) && (attemptTs <= 0 || nowSec - attemptTs >= 30)) {
+    const isPeerFallback = q.source === "peer_sync";
+    const localUnavail = q.status === "unavailable" || (isPeerFallback && q.local_status === "unavailable");
+    const ttlSec = q.status === "ok" && !q.stale && !isPeerFallback ? cfgTtl : Number(q.ttl_sec || cfgTtl);
+    // Always refresh if a reset boundary has already passed since last fetch (only when local CLI works)
+    if (!localUnavail && hasPassedQuotaReset(q) && (attemptTs <= 0 || nowSec - attemptTs >= 30)) {
       return true;
     }
     // Strictly respect configured cooldown (default 5m) so we never over-poll
@@ -1477,8 +1533,8 @@ export function createUsageDashboard(mount, adapter) {
       quotaBootSynced = true;
       return false;
     }
-    // Never keep retrying missing/outdated CLI while open
-    if (q.status === "unavailable") {
+    // Never keep retrying missing/outdated/API-key local CLI while open
+    if (localUnavail) {
       return !quotaBootSynced;
     }
     // Multi-device aware: once cooldown elapses while page is open, check again even if
@@ -1513,7 +1569,7 @@ export function createUsageDashboard(mount, adapter) {
       }
       const footerSpan = mount.querySelector(".foot > span:first-child");
       if (footerSpan) {
-        footerSpan.textContent = t().footerNote(state.data.files ?? 0, hasActiveQuotaDisplay());
+        footerSpan.textContent = t().footerNote(state.data.files ?? 0, hasActiveQuotaDisplay() ? state.quota : false);
       }
     } else if (state.activeTab === "settings") {
       const statusEl = mount.querySelector("#settings-quota-status");
@@ -1556,7 +1612,27 @@ export function createUsageDashboard(mount, adapter) {
       const res = await adapter.fetchQuota({ force, activitySig });
       if (seq !== quotaFetchSeq) return;
       if (res && typeof res === "object") {
-        state.quota = res;
+        // Preserve synced peer fallback gauges in Overview when local agy CLI is unavailable
+        if (
+          res.status !== "ok" &&
+          state.quota &&
+          state.quota.status === "ok" &&
+          state.quota.source === "peer_sync" &&
+          Array.isArray(state.quota.groups) &&
+          state.quota.groups.length > 0
+        ) {
+          state.quota = {
+            ...state.quota,
+            local_status: res.status || "unavailable",
+            local_reason: res.reason || "",
+            local_message: res.message || "",
+            last_attempt_at: res.last_attempt_at || Date.now() / 1000,
+            ttl_sec: res.ttl_sec || state.quota.ttl_sec || 1800,
+            needs_refresh: false,
+          };
+        } else {
+          state.quota = res;
+        }
         const nextFp = quotaBucketFingerprint(res);
         if (res.status === "ok" && (force || nextFp !== prevFp || state.activeTab === "reconcile")) {
           shouldReloadReport = true;
@@ -1671,7 +1747,8 @@ export function createUsageDashboard(mount, adapter) {
     if (typeof document !== "undefined" && document.hidden) return;
     const nowSec = Date.now() / 1000;
     let nextDelaySec = Infinity;
-    if (state.settings.show_server_quota && adapter.fetchQuota && state.quota?.status !== "unavailable") {
+    const localQuotaUnavail = state.quota?.status === "unavailable" || (state.quota?.source === "peer_sync" && state.quota?.local_status === "unavailable");
+    if (state.settings.show_server_quota && adapter.fetchQuota && !localQuotaUnavail) {
       const qTtl = Number(state.settings.quota_refresh_sec || 300);
       const qAttempt = Number(state.quota?.last_attempt_at || state.quota?.fetched_at || 0);
       const qRem = qAttempt > 0 ? Math.max(15, qTtl - (nowSec - qAttempt) + 2) : 15;
@@ -1777,8 +1854,9 @@ export function createUsageDashboard(mount, adapter) {
 
     const seq = ++saveSeq;
     try {
-      // Send full optimistic snapshot on non-reset saves so concurrent edits never lose earlier fields
-      const saved = await adapter.saveSettings(reset ? { reset: true } : { ...optimistic });
+      // Send full optimistic snapshot on non-reset saves (omitting read-only device_id) so concurrent edits never lose earlier fields
+      const { device_id: _omitDevId, ...savePayload } = optimistic;
+      const saved = await adapter.saveSettings(reset ? { reset: true } : savePayload);
       if (seq !== saveSeq) return;
       let changedFromOptimistic = false;
       if (saved && typeof saved === "object") {
@@ -1810,13 +1888,13 @@ export function createUsageDashboard(mount, adapter) {
 
   if (typeof window !== "undefined" && window.matchMedia) {
     try {
-      const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      const onSchemeChange = () => {
+      darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+      onDarkMediaChange = () => {
         if (!state.data) return;
         if (state.activeTab === "overview") renderChartCanvas();
         else if (state.activeTab === "reconcile") renderReconcileChartCanvas();
       };
-      if (mq.addEventListener) mq.addEventListener("change", onSchemeChange);
+      if (darkMediaQuery.addEventListener) darkMediaQuery.addEventListener("change", onDarkMediaChange);
     } catch {}
   }
 
@@ -2097,7 +2175,11 @@ export function createUsageDashboard(mount, adapter) {
   async function refresh({ keepScroll = true, silent = false, forceReload = false } = {}) {
     if (silent) {
       if (!canRunSilentRefresh({ forceReload })) {
-        if (!forceReload) scheduleAutoRefresh();
+        if (forceReload) {
+          pendingForceReload = true;
+        } else {
+          scheduleAutoRefresh();
+        }
         return;
       }
       silentRefreshInFlight = true;
@@ -2107,6 +2189,7 @@ export function createUsageDashboard(mount, adapter) {
       clearTimeout(pageFetchTimer);
       pageFetchTimer = null;
       silentRefreshInFlight = false;
+      pendingForceReload = false;
       state.loading = true;
       state.error = null;
       updateLoadingIndicator();
@@ -2211,6 +2294,10 @@ export function createUsageDashboard(mount, adapter) {
     } finally {
       if (silent && seq === fetchSeq) {
         silentRefreshInFlight = false;
+      }
+      if (pendingForceReload && !state.loading && !silentRefreshInFlight && seq === fetchSeq) {
+        pendingForceReload = false;
+        void refresh({ keepScroll: true, silent: true, forceReload: true });
       }
     }
   }
@@ -2546,19 +2633,27 @@ export function createUsageDashboard(mount, adapter) {
     const showQuotaArea = showQuotaSetting && !isUnavailable && (hasGroups || hasSummary || state.quotaLoading);
 
     let refreshBtnHtml = "";
+    const isPeerQuota = Boolean(q && q.status === "ok" && q.source === "peer_sync");
     if (showQuotaSetting && !isUnavailable && (hasGroups || hasSummary || state.quotaLoading || (q && q.status === "error"))) {
       const updatedStr = q?.fetched_at_iso ? formatUpdatedTime(q.fetched_at_iso) : "";
       const isStale = Boolean(q && q.stale && q.last_error);
       let btnLabel = "";
       if (state.quotaLoading) {
         btnLabel = tr.kpi.quotaRefreshing;
+      } else if (isPeerQuota) {
+        const peerShort = String(q.peer_device_name || "peer").slice(0, 10);
+        const ageShort = formatQuotaAgeShort(q);
+        btnLabel = ageShort ? `${peerShort} · ${ageShort}` : peerShort;
       } else if (isStale) {
         btnLabel = tr.kpi.quotaCached;
       } else if (hasGroups || hasSummary) {
         btnLabel = formatQuotaAgeShort(q);
       }
+      const btnTip = isPeerQuota
+        ? tr.kpi.quotaPeerRefreshTip(q.peer_device_name || "peer", updatedStr)
+        : tr.kpi.quotaRefreshTip(updatedStr, isStale);
       refreshBtnHtml = `
-        <button class="quota-refresh-btn${state.quotaLoading ? " spinning" : ""}${isStale ? " stale" : ""}" type="button" data-action="refresh-quota" aria-label="${esc(tr.kpi.quotaRefreshTip(updatedStr, isStale))}" title="${esc(tr.kpi.quotaRefreshTip(updatedStr, isStale))}">
+        <button class="quota-refresh-btn${state.quotaLoading ? " spinning" : ""}${isStale || isPeerQuota ? " stale" : ""}" type="button" data-action="refresh-quota" aria-label="${esc(btnTip)}" title="${esc(btnTip)}">
           ${btnLabel ? `<span>${esc(btnLabel)}</span>` : ""}
           ${ICONS.refreshSm}
         </button>`;
@@ -2655,6 +2750,16 @@ export function createUsageDashboard(mount, adapter) {
     }
     if (q && q.status === "ok") {
       const tStr = q.fetched_at_iso ? formatUpdatedTime(q.fetched_at_iso) : "";
+      if (q.source === "peer_sync") {
+        const localHint = q.local_reason === "cli_missing"
+          ? st.quotaStatusMissing
+          : q.local_reason === "cli_outdated"
+            ? st.quotaStatusOutdated
+            : q.local_reason === "not_supported_auth"
+              ? (state.lang === "zh" ? "如纯 API Key" : "e.g. API key mode")
+              : "";
+        return `<div id="settings-quota-status"><span class="settings-status-pill ok">${esc(st.quotaStatusPeer(q.peer_device_name || "peer", tStr, localHint))}</span></div>`;
+      }
       return `<div id="settings-quota-status"><span class="settings-status-pill ok">${esc(st.quotaStatusOk(tStr))}</span></div>`;
     }
     if (q && q.status === "unavailable") {
@@ -2713,7 +2818,15 @@ export function createUsageDashboard(mount, adapter) {
       return { kind: "warn", badge: st.driveBadgeRate, text: st.driveStatusRate(ds.backoff_remaining_sec || 300) };
     }
     if (ds.status === "error") {
-      return { kind: "warn", badge: st.driveBadgeError, text: st.driveStatusError(ds.message || ds.reason) };
+      if (ds.reason === "network_error") {
+        return {
+          kind: "warn",
+          badge: st.driveBadgeNetError,
+          text: st.driveStatusNetError,
+          rawMessage: ds.message || "",
+        };
+      }
+      return { kind: "warn", badge: st.driveBadgeError, text: st.driveStatusError(ds.message || ds.reason), rawMessage: ds.message || "" };
     }
     return { kind: "muted", badge: st.driveBadgeIdle, text: st.driveStatusIdle };
   }
@@ -2721,7 +2834,8 @@ export function createUsageDashboard(mount, adapter) {
   function renderSettingsDriveStatus() {
     const info = describeDriveSyncStatus();
     const cls = info.kind === "ok" ? " ok" : info.kind === "warn" ? " warn" : "";
-    return `<div id="settings-drive-status"><span class="settings-status-pill${cls}">${esc(info.text)}</span></div>`;
+    const tipAttr = info.rawMessage ? ` title="${esc(info.rawMessage)}"` : "";
+    return `<div id="settings-drive-status"><span class="settings-status-pill${cls}"${tipAttr}>${esc(info.text)}</span></div>`;
   }
 
   function describeDonutSlice(cx, cy, rOuter, rInner, startDeg, endDeg) {
@@ -4581,6 +4695,14 @@ export function createUsageDashboard(mount, adapter) {
     return series[0];
   }
 
+  function formatReconPctPair(iv) {
+    const useExact = Math.abs(Number(iv.drop_pct || 0)) < 2.0 || iv.from_pct === iv.to_pct;
+    const f = useExact && iv.from_pct_exact != null ? iv.from_pct_exact : iv.from_pct;
+    const tVal = useExact && iv.to_pct_exact != null ? iv.to_pct_exact : iv.to_pct;
+    const fmt = (v) => (useExact ? Number(v).toFixed(2).replace(/\.00$/, "") : Number(v).toFixed(1));
+    return `${fmt(f)}% → ${fmt(tVal)}%`;
+  }
+
   function renderReconcileSection(data) {
     const tr = t();
     const rc = tr.reconcile;
@@ -4619,7 +4741,7 @@ export function createUsageDashboard(mount, adapter) {
       : "";
 
     const alertHtml = showSyncAlert
-      ? `<div class="recon-sync-callout">${esc(syncInfo.text)}</div>`
+      ? `<div class="recon-sync-callout"${syncInfo.rawMessage ? ` title="${esc(syncInfo.rawMessage)}"` : ""}>${esc(syncInfo.text)}</div>`
       : "";
 
     let bodyHtml = "";
@@ -4634,7 +4756,8 @@ export function createUsageDashboard(mount, adapter) {
         .map((s) => {
           const isAct = s.key === active.key;
           const label = `${s.group_name} · ${rc.winLabel(s.window)}`;
-          const unaccDot = s.unaccounted_count > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
+          const sUnacc = s.calibration_summary?.unaccounted_count ?? s.unaccounted_count ?? 0;
+          const unaccDot = sUnacc > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
           return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
         })
         .join("");
@@ -4648,9 +4771,21 @@ export function createUsageDashboard(mount, adapter) {
       const settleSec = Number(active.settle_sec || cal.settle_sec || state.settings.reconcile_settle_sec || 600);
       const settleMin = Math.max(1, Math.round(settleSec / 60));
       const calMode = cal.mode || (active.avg_cost_per_pct != null ? "provisional" : "empty");
-      const effCpp = calMode === "calibrated" ? cal.calibrated_avg_cost_per_pct : active.avg_cost_per_pct;
-      const effFullCost = calMode === "calibrated" ? cal.calibrated_est_full_window_cost : active.est_full_window_cost;
-      const effTpp = calMode === "calibrated" ? cal.calibrated_avg_tokens_per_pct : active.avg_tokens_per_pct;
+      const epTotalDrop = cal.total_drop_pct ?? active.total_drop_pct ?? 0;
+      const epMatchedDrop = cal.matched_drop_pct ?? active.matched_drop_pct ?? 0;
+      const epUnaccDrop = cal.unaccounted_drop_pct ?? active.unaccounted_drop_pct ?? 0;
+      const epTotalCost = cal.total_cost ?? active.reconciled_cost ?? 0;
+      const epTotalReqs = cal.total_requests ?? active.reconciled_requests ?? 0;
+      const epTotalTok = cal.total_tokens ?? active.reconciled_tokens ?? 0;
+      const effCpp = calMode === "calibrated"
+        ? cal.calibrated_avg_cost_per_pct
+        : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
+      const effFullCost = calMode === "calibrated"
+        ? cal.calibrated_est_full_window_cost
+        : (cal.provisional_est_full_window_cost ?? active.est_full_window_cost);
+      const effTpp = calMode === "calibrated"
+        ? cal.calibrated_avg_tokens_per_pct
+        : (cal.provisional_avg_tokens_per_pct ?? active.avg_tokens_per_pct);
       const rangeStr = cal.cost_per_pct_min != null && cal.cost_per_pct_max != null
         ? `${money(cal.cost_per_pct_min, true)}–${money(cal.cost_per_pct_max, true)}`
         : "";
@@ -4668,14 +4803,6 @@ export function createUsageDashboard(mount, adapter) {
       const tailBannerHtml = tail && tail.requests > 0
         ? `<div class="recon-tail-note">${esc(rc.tailNote(tail.requests, compact(tail.tokens || 0), money(tail.cost || 0)))}</div>`
         : "";
-
-      const formatPctPair = (iv) => {
-        const useExact = Number(iv.drop_pct || 0) < 2.0 || iv.from_pct === iv.to_pct;
-        const f = useExact && iv.from_pct_exact != null ? iv.from_pct_exact : iv.from_pct;
-        const tVal = useExact && iv.to_pct_exact != null ? iv.to_pct_exact : iv.to_pct;
-        const fmt = (v) => (useExact ? Number(v).toFixed(2).replace(/\.00$/, "") : Number(v).toFixed(1));
-        return `${fmt(f)}% → ${fmt(tVal)}%`;
-      };
 
       const renderCalStatusPill = (ep) => {
         const grade = ep.calibration || (ep.status === "unaccounted" ? "unaccounted" : "matched");
@@ -4765,9 +4892,9 @@ export function createUsageDashboard(mount, adapter) {
 
               const boundaryHtml = iv.left_anchor
                 ? `<div class="recon-boundary-strip">
-                     <span class="recon-boundary-chip"><strong>${esc(rc.boundaryLeft)}</strong>：${esc(rc.anchorLabel(iv.left_anchor))}（${esc(rc.idleDuration(iv.left_idle_sec))}）</span>
+                     <span class="recon-boundary-chip"><strong>${esc(rc.boundaryLeft)}</strong>${esc(rc.boundarySep)}${esc(rc.boundaryDesc(rc.anchorLabel(iv.left_anchor), rc.idleDuration(iv.left_idle_sec)))}</span>
                      <span class="recon-boundary-arrow">→</span>
-                     <span class="recon-boundary-chip"><strong>${esc(rc.boundaryRight)}</strong>：${esc(rc.anchorLabel(iv.right_anchor))}（${esc(rc.idleDuration(iv.right_idle_sec))}）</span>
+                     <span class="recon-boundary-chip"><strong>${esc(rc.boundaryRight)}</strong>${esc(rc.boundarySep)}${esc(rc.boundaryDesc(rc.anchorLabel(iv.right_anchor), rc.idleDuration(iv.right_idle_sec)))}</span>
                    </div>`
                 : "";
               const peerWarnHtml = (iv.pending_peers || []).length
@@ -4777,7 +4904,7 @@ export function createUsageDashboard(mount, adapter) {
               const subs = iv.sub_intervals || [];
               const subTableHtml = subs.length > 0
                 ? `<div class="recon-sub-wrap">
-                     <div class="detail-item-label">${esc(rc.subIntervalsTitle(subs.length))}</div>
+                     <div class="detail-item-label">${esc(rc.subIntervalsTitle(iv.sub_count || subs.length))}</div>
                      <table class="recon-sub-table">
                        <thead>
                          <tr>
@@ -4791,15 +4918,22 @@ export function createUsageDashboard(mount, adapter) {
                        </thead>
                        <tbody>
                          ${subs
-                           .map((sv) => `
-                             <tr${sv.status === "unaccounted" ? ' class="is-unacc"' : ""}>
+                           .map((sv) => {
+                             const isReb = sv.kind === "rebound" || sv.status === "rebound" || Number(sv.drop_pct || 0) < 0;
+                             const rowCls = isReb ? ' class="is-rebound"' : sv.status === "unaccounted" ? ' class="is-unacc"' : "";
+                             const deltaText = isReb
+                               ? `<strong class="recon-delta-rebound">(+${Math.abs(Number(sv.drop_pct || 0)).toFixed(2).replace(/\.?0+$/, "")}%)</strong><span class="recon-rebound-tag">${esc(rc.reboundTag)}</span>`
+                               : `<strong>(-${sv.drop_pct}%)</strong>`;
+                             return `
+                             <tr${rowCls}>
                                <td class="left num">${esc(formatReconSpan(sv.start_iso, sv.end_iso))}</td>
-                               <td class="left num">${esc(formatPctPair(sv))} <strong>(-${sv.drop_pct}%)</strong></td>
+                               <td class="left num">${esc(formatReconPctPair(sv))} ${deltaText}</td>
                                <td class="num">${sv.requests > 0 ? `${sv.requests} · ${esc(compact(sv.tokens))}` : "0"}</td>
                                <td class="num">${sv.cost > 0 ? esc(money(sv.cost)) : "—"}</td>
-                               <td class="num muted-cell">${sv.cost_per_pct != null ? `~${esc(money(sv.cost_per_pct))}` : "—"}</td>
+                               <td class="num muted-cell">${!isReb && sv.cost_per_pct != null ? `~${esc(money(sv.cost_per_pct))}` : "—"}</td>
                                <td class="right muted-cell">${esc(sv.sampled_by || "—")}</td>
-                             </tr>`)
+                             </tr>`;
+                           })
                            .join("")}
                        </tbody>
                      </table>
@@ -4830,7 +4964,7 @@ export function createUsageDashboard(mount, adapter) {
             return `
               <tr class="recon-row${isUnacc ? " is-unacc" : ""}${isActiveEp ? " is-active-ep" : ""}${isExp ? " expanded" : ""}" data-recon-iv="${esc(ivKey)}">
                 <td class="left num">${esc(timeTxt)}${subBadge}</td>
-                <td class="left num"><span class="recon-delta-drop">${esc(formatPctPair(iv))} <strong>(-${iv.drop_pct}%)</strong></span></td>
+                <td class="left num"><span class="recon-delta-drop">${esc(formatReconPctPair(iv))} <strong>(-${iv.drop_pct}%)</strong></span></td>
                 <td class="left"><div class="recon-cell-chips">${devsSummary}</div></td>
                 <td class="left"><div class="recon-cell-chips">${modelsSummary}</div></td>
                 <td class="num">${iv.requests > 0 ? `${iv.requests} · ${esc(compact(iv.tokens))}` : "0"}</td>
@@ -4862,7 +4996,7 @@ export function createUsageDashboard(mount, adapter) {
       }
 
       const hasQuietSpans = Array.isArray(active.quiet_spans) && active.quiet_spans.length > 0;
-      const hasUnaccEp = (cal.unaccounted_count || 0) > 0 || active.unaccounted_count > 0;
+      const hasUnaccEp = (cal.unaccounted_count ?? active.unaccounted_count ?? 0) > 0;
 
       bodyHtml = `
         <div class="recon-series-bar">
@@ -4877,13 +5011,13 @@ export function createUsageDashboard(mount, adapter) {
           </div>
           <div class="card recon-kpi-card">
             <div class="kpi-label">${esc(rc.kpiTrackedDrop)}</div>
-            <div class="kpi-value">-${active.total_drop_pct}%</div>
-            <div class="kpi-sub${active.unaccounted_drop_pct > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(active.matched_drop_pct, active.unaccounted_drop_pct, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</div>
+            <div class="kpi-value">-${epTotalDrop}%</div>
+            <div class="kpi-sub${epUnaccDrop > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(epMatchedDrop, epUnaccDrop, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</div>
           </div>
           <div class="card recon-kpi-card">
             <div class="kpi-label">${esc(rc.kpiReconciled)}</div>
-            <div class="kpi-value money">${esc(money(active.reconciled_cost || 0))}</div>
-            <div class="kpi-sub">${esc(rc.kpiReconciledSub(active.reconciled_requests || 0, compact(active.reconciled_tokens || 0)))}</div>
+            <div class="kpi-value money">${esc(money(epTotalCost))}</div>
+            <div class="kpi-sub">${esc(rc.kpiReconciledSub(epTotalReqs, compact(epTotalTok)))}</div>
           </div>
           <div class="card recon-kpi-card" title="${esc(rc.kpiPerPctTip)}">
             <div class="kpi-label">${esc(rc.kpiPerPct)}</div>
@@ -5101,7 +5235,12 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // 4. Reset vertical markers
+    // 4. Reset vertical markers + 5. Cost curve + 6. Quota curve (clipped to plot area)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     for (const rv of resets) {
       const rx = xOf(Number(rv.end_ts) * 1000);
       if (rx < padL || rx > W - padR) continue;
@@ -5179,7 +5318,10 @@ export function createUsageDashboard(mount, adapter) {
       ctx.lineCap = "round";
       ctx.stroke();
     }
+    ctx.restore();
+
     for (const p of pxPts) {
+      if (p.x < padL - 2 || p.x > W - padR + 2) continue;
       const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
       if (isCleanAnchor) {
         ctx.beginPath();
@@ -5235,7 +5377,28 @@ export function createUsageDashboard(mount, adapter) {
       return null;
     };
 
-    // Interactive hover tooltip (RAF-throttled)
+    // Helper: evaluate quota % linearly along pxPts at timestamp tsMs
+    const evalQuotaAt = (tsMs) => {
+      if (!pxPts.length) return null;
+      if (tsMs <= pxPts[0].ts) return pxPts[0].pct;
+      if (tsMs >= pxPts[pxPts.length - 1].ts) return pxPts[pxPts.length - 1].pct;
+      let lo = 0;
+      let hi = pxPts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pxPts[mid].ts < tsMs) lo = mid + 1;
+        else hi = mid;
+      }
+      const p1 = pxPts[lo];
+      if (lo === 0 || Math.abs(p1.ts - tsMs) < 1) return p1.pct;
+      const p0 = pxPts[lo - 1];
+      const dt = p1.ts - p0.ts;
+      if (dt <= 0) return p1.pct;
+      const f = Math.max(0, Math.min(1, (tsMs - p0.ts) / dt));
+      return p0.pct + (p1.pct - p0.pct) * f;
+    };
+
+    // Interactive hover tooltip (RAF-throttled; snaps to nearby snapshot or glides smoothly along cost curve)
     const drawReconHover = (clientX, clientY) => {
       const box = overlay.getBoundingClientRect();
       const mx = clientX - box.left;
@@ -5254,8 +5417,16 @@ export function createUsageDashboard(mount, adapter) {
           nearest = p;
         }
       }
+      const cursorTs = domainStart + ((mx - padL) / plotW) * spanMs;
+      const snapToPoint = bestDist <= 18 || !costAxis || !costSegments.length;
+      const hoverX = snapToPoint ? nearest.x : mx;
+      const hoverTs = snapToPoint ? nearest.ts : cursorTs;
+      const hoverPct = snapToPoint ? nearest.pct : (evalQuotaAt(cursorTs) ?? nearest.pct);
+      const hoverY = snapToPoint ? nearest.y : yPct(hoverPct);
       const hoveredEp = epBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
-      const cumCostVal = nearest.winCost != null ? nearest.winCost : evalCostAt(nearest.ts);
+      const cumCostVal = snapToPoint
+        ? (nearest.winCost != null ? nearest.winCost : evalCostAt(nearest.ts))
+        : evalCostAt(cursorTs);
 
       octx.clearRect(0, 0, W, H);
       if (hoveredEp) {
@@ -5265,15 +5436,15 @@ export function createUsageDashboard(mount, adapter) {
       octx.strokeStyle = dark ? "rgba(148,163,184,0.38)" : "rgba(100,116,139,0.38)";
       octx.lineWidth = 1;
       octx.beginPath();
-      octx.moveTo(nearest.x, padT);
-      octx.lineTo(nearest.x, baseY);
+      octx.moveTo(hoverX, padT);
+      octx.lineTo(hoverX, baseY);
       octx.stroke();
 
-      // Highlight equivalent cost dot at nearest.x
+      // Highlight equivalent cost dot along cost curve
       if (costAxis && cumCostVal != null) {
         const cy = yCost(cumCostVal);
         octx.beginPath();
-        octx.arc(nearest.x, cy, 4.5, 0, Math.PI * 2);
+        octx.arc(hoverX, cy, 4.5, 0, Math.PI * 2);
         octx.fillStyle = costLineColor;
         octx.fill();
         octx.strokeStyle = dark ? "#151822" : "#ffffff";
@@ -5283,7 +5454,7 @@ export function createUsageDashboard(mount, adapter) {
 
       // Highlight quota dot
       octx.beginPath();
-      octx.arc(nearest.x, nearest.y, 5, 0, Math.PI * 2);
+      octx.arc(hoverX, hoverY, snapToPoint ? 5 : 4, 0, Math.PI * 2);
       octx.fillStyle = lineColor;
       octx.fill();
       octx.strokeStyle = dark ? "#151822" : "#ffffff";
@@ -5291,12 +5462,19 @@ export function createUsageDashboard(mount, adapter) {
       octx.stroke();
 
       const rc = t().reconcile;
-      let html = `<div class="tip-title"><span>${esc(formatFullTipTime(nearest.ts))}</span><span class="tip-val">${nearest.pct}%</span></div>`;
-      html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipAnchor)}</span><span class="tip-val">${esc(rc.anchorLabel(nearest.anchor))}</span></div>`;
+      const pctTitleStr = snapToPoint
+        ? `${nearest.pct}%`
+        : `${Number(hoverPct.toFixed(2))}%`;
+      let html = `<div class="tip-title"><span>${esc(formatFullTipTime(hoverTs))}</span><span class="tip-val">${pctTitleStr}</span></div>`;
+      if (snapToPoint) {
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipAnchor)}</span><span class="tip-val">${esc(rc.anchorLabel(nearest.anchor))}</span></div>`;
+      } else {
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipNearestSnap)}</span><span class="tip-val">${nearest.pct}% (${esc(formatFullTipTime(nearest.ts))})</span></div>`;
+      }
       if (cumCostVal != null) {
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipCumCost)}</span><span class="tip-val">${esc(money(cumCostVal))}</span></div>`;
       }
-      if (nearest.dev) {
+      if (snapToPoint && nearest.dev) {
         html += `<div class="tip-row"><span class="tip-name">${esc(t().detail.device)}</span><span class="tip-val">${esc(nearest.dev)}</span></div>`;
       }
       if (hoveredEp) {
@@ -5310,7 +5488,7 @@ export function createUsageDashboard(mount, adapter) {
                   : rc.statusMatched;
         html += `<div class="tip-sep"></div>`;
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.colStatus)}</span><span class="tip-val">${esc(gradeLabel)}</span></div>`;
-        html += `<div class="tip-row"><span class="tip-name">${esc(rc.colChange)}</span><span class="tip-val">-${iv.drop_pct}% (${iv.from_pct}% → ${iv.to_pct}%)</span></div>`;
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.colChange)}</span><span class="tip-val">-${iv.drop_pct}% (${esc(formatReconPctPair(iv))})</span></div>`;
         if (grade !== "unaccounted") {
           html += `<div class="tip-row"><span class="tip-name">${esc(rc.colUsage)}</span><span class="tip-val">${iv.requests} · ${esc(compact(iv.tokens))}</span></div>`;
           html += `<div class="tip-row"><span class="tip-name">${esc(rc.colCost)}</span><span class="tip-val">${esc(money(iv.cost))}${iv.cost_per_pct != null ? ` (~${esc(money(iv.cost_per_pct))}/1%)` : ""}</span></div>`;
@@ -5717,7 +5895,7 @@ export function createUsageDashboard(mount, adapter) {
     const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
     const devices = data.devices || [];
     const hasMultiDevices = devices.length > 1;
-    const unaccTotal = (data.reconciliation && data.reconciliation.unaccounted_total) || 0;
+    const unaccTotal = (data.reconciliation && (data.reconciliation.unaccounted_episodes_total ?? data.reconciliation.unaccounted_total)) || 0;
 
     const pageBodyHtml = state.activeTab === "settings"
       ? renderSettingsSection()
@@ -5786,7 +5964,7 @@ export function createUsageDashboard(mount, adapter) {
         ${renderCustomRangeBar(data)}
         ${pageBodyHtml}
         <footer class="foot">
-          <span>${esc(tr.footerNote(data.files ?? 0, hasActiveQuotaDisplay()))}</span>
+          <span>${esc(tr.footerNote(data.files ?? 0, hasActiveQuotaDisplay() ? state.quota : false))}</span>
           ${dedupHtml}
         </footer>
       </div>`;
@@ -6599,6 +6777,9 @@ export function createUsageDashboard(mount, adapter) {
     if (hoverRafId) cancelAnimationFrame(hoverRafId);
     if (reconHoverRafId) cancelAnimationFrame(reconHoverRafId);
     if (resizeObserver) resizeObserver.disconnect();
+    if (darkMediaQuery && onDarkMediaChange && darkMediaQuery.removeEventListener) {
+      try { darkMediaQuery.removeEventListener("change", onDarkMediaChange); } catch {}
+    }
     mount.removeEventListener("pointerdown", onMountPointerDown, true);
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);

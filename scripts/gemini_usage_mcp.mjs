@@ -469,9 +469,11 @@ function reportMarkdown(data) {
     data.quota.status === "ok" &&
     ((Array.isArray(data.quota.groups) && data.quota.groups.length > 0) || data.quota.summary_text)
   );
-  const quotaNote = hasLiveQuota
-    ? "服务端剩余额度经由官方 agy CLI 异步缓存查询。"
-    : "Google 服务端剩余额度没有被查询。";
+  const quotaNote = hasLiveQuota && data.quota.source === "peer_sync"
+    ? `服务端剩余额度来自同步设备 ${data.quota.peer_device_name || "同步设备"} 的云端快照。`
+    : (hasLiveQuota
+      ? "服务端剩余额度经由官方 agy CLI 异步缓存查询。"
+      : "Google 服务端剩余额度没有被查询。");
   const multiNote = isMulti ? `（已合并 ${devices.length} 台同步设备）` : "";
   lines.push("", `> 费用是本地估算${multiNote}，${quotaNote}`);
   if (data.side_question_duplicates) {
@@ -558,6 +560,7 @@ const appSettingsTool = {
       drive_sync_enabled: { type: "boolean" },
       drive_sync_folder: { type: "string", maxLength: 64 },
       drive_sync_interval_sec: { type: "integer", enum: [0, 300, 600, 1800] },
+      reconcile_settle_sec: { type: "integer", enum: [180, 300, 600, 900, 1800] },
       reset: { type: "boolean" },
     },
   },
@@ -673,6 +676,23 @@ async function handle(message) {
           structured = { ...data, requests: (data.requests || []).slice(0, 50) };
           payload.structuredContent = structured;
           encoded = `${JSON.stringify(result(message.id, payload))}\n`;
+          if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
+            const compactRecon = data.reconciliation && Array.isArray(data.reconciliation.series)
+              ? {
+                  ...data.reconciliation,
+                  series: data.reconciliation.series.map((s) => ({
+                    ...s,
+                    episodes: Array.isArray(s.episodes)
+                      ? s.episodes.slice(0, 40).map(({ sub_intervals: _dropSubs, ...rest }) => rest)
+                      : s.episodes,
+                    intervals: Array.isArray(s.intervals) ? s.intervals.slice(0, 20) : s.intervals,
+                  })),
+                }
+              : data.reconciliation;
+            structured = { ...data, requests: (data.requests || []).slice(0, 15), reconciliation: compactRecon };
+            payload.structuredContent = structured;
+            encoded = `${JSON.stringify(result(message.id, payload))}\n`;
+          }
           if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES || mdBytes > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
             delete payload.structuredContent;
             encoded = `${JSON.stringify(result(message.id, payload))}\n`;
