@@ -608,7 +608,7 @@ class UsageTests(unittest.TestCase):
             self.assertAlmostEqual(r_tool["speed"], 100.0, places=1)
             self.assertTrue(r_tool["speed_e2e"])
 
-            # 2. CHECKPOINT (step_type=23): model normalized from sfield 21 -> gemini-4-neon, >200K tiered cost!
+            # 2. CHECKPOINT (step_type=23): model normalized from sfield 21 -> gemini-4-neon, flat base cost (no >200K surcharge)
             r_ck = recs[1]
             self.assertEqual(r_ck["step"], 20)
             self.assertEqual(r_ck["model"], "gemini-4-neon")
@@ -616,8 +616,8 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(r_ck["ttft_ms"], 5000)
             self.assertAlmostEqual(r_ck["speed"], 200.0, places=1)
             self.assertFalse(r_ck["speed_e2e"])
-            # >200K long-context rates for gemini-4-neon: in=6.0, out=22.5, cr=0.30
-            expected_ck_cost = (5000 * 6.0 + 3000 * 22.5 + 250000 * 0.30) / 1_000_000
+            # Flat base rates for gemini-4-neon: in=3.0, out=15.0, cr=0.15
+            expected_ck_cost = (5000 * 3.0 + 3000 * 15.0 + 250000 * 0.15) / 1_000_000
             self.assertAlmostEqual(r_ck["cost"], expected_ck_cost, places=6)
 
             # 3. Both rolled-back step=30 calls preserved AND inherited gemini-4-neon from neighbor
@@ -636,12 +636,12 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(agg["series"]["sp"], [0, 200, 0, 0])
 
     def test_tiered_pricing_argon_trial_markdown_unpriced_and_global_fork_dedup(self):
-        # Standard <=200K vs Long >200K pricing
+        # Flat base pricing across both <=200K and >200K context (no >200K public API surcharge)
         std_cost = module.record_cost("gemini-4-argon-trial", 100_000, 10_000, 100_000, 0)
         long_cost = module.record_cost("gemini-4-argon-trial", 100_001, 10_000, 100_000, 0)
         self.assertIsNotNone(std_cost)
         self.assertAlmostEqual(std_cost, (100_000 * 4.0 + 10_000 * 20.0 + 100_000 * 0.2) / 1_000_000, places=6)
-        self.assertAlmostEqual(long_cost, (100_001 * 8.0 + 10_000 * 30.0 + 100_000 * 0.4) / 1_000_000, places=6)
+        self.assertAlmostEqual(long_cost, (100_001 * 4.0 + 10_000 * 20.0 + 100_000 * 0.2) / 1_000_000, places=6)
 
         # Global cross-conversation response_id dedup even with empty annotation links
         now = datetime.now().astimezone()

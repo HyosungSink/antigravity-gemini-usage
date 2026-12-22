@@ -35,9 +35,8 @@ from urllib.parse import quote
 import uuid
 
 
-LONG_CONTEXT_THRESHOLD = 200_000
+# Flat base rates across full context window (Antigravity subscription metering does not apply public API >200K 2x surcharge)
 PRICES: dict[str, dict[str, float]] = {
-    # Flat pricing across full 1M context window per official Google AI Studio / Vertex AI docs (no >200K surcharge)
     "gemini-4-helium": {
         "input": 1.5,
         "output": 7.5,
@@ -49,50 +48,30 @@ PRICES: dict[str, dict[str, float]] = {
         "output": 7.5,
         "cache_read": 0.075,
         "cache_write": 1.5,
-        "input_long": 3.0,
-        "output_long": 11.25,
-        "cache_read_long": 0.15,
-        "cache_write_long": 3.0,
     },
     "gemini-4-neon": {
         "input": 3.0,
         "output": 15.0,
         "cache_read": 0.15,
         "cache_write": 3.0,
-        "input_long": 6.0,
-        "output_long": 22.5,
-        "cache_read_long": 0.30,
-        "cache_write_long": 6.0,
     },
     "gemini-4-carbon": {
         "input": 4.0,
         "output": 20.0,
         "cache_read": 0.2,
         "cache_write": 4.0,
-        "input_long": 8.0,
-        "output_long": 30.0,
-        "cache_read_long": 0.4,
-        "cache_write_long": 8.0,
     },
     "gemini-4-argon": {
         "input": 4.0,
         "output": 20.0,
         "cache_read": 0.2,
         "cache_write": 4.0,
-        "input_long": 8.0,
-        "output_long": 30.0,
-        "cache_read_long": 0.4,
-        "cache_write_long": 8.0,
     },
     "gemini-4-argon-trial": {
         "input": 4.0,
         "output": 20.0,
         "cache_read": 0.2,
         "cache_write": 4.0,
-        "input_long": 8.0,
-        "output_long": 30.0,
-        "cache_read_long": 0.4,
-        "cache_write_long": 8.0,
     },
 }
 # Underlying model pricing aliases (preserve served model names while pricing by base model)
@@ -134,7 +113,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync)-.+\.tmp$")
-CACHE_VERSION = 11
+CACHE_VERSION = 12
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -841,16 +820,11 @@ def record_cost(model: str, inp: int, out: int, cache_read: int, cache_write: in
     price = PRICES.get(model) or PRICES.get(normalize_model(model))
     if not price:
         return None
-    is_long = (inp + cache_read + cache_write) > LONG_CONTEXT_THRESHOLD
-    in_rate = price["input_long"] if is_long and "input_long" in price else price["input"]
-    out_rate = price["output_long"] if is_long and "output_long" in price else price["output"]
-    cr_rate = price["cache_read_long"] if is_long and "cache_read_long" in price else price["cache_read"]
-    cw_rate = price["cache_write_long"] if is_long and "cache_write_long" in price else price["cache_write"]
     return (
-        inp * in_rate
-        + out * out_rate
-        + cache_read * cr_rate
-        + cache_write * cw_rate
+        inp * price["input"]
+        + out * price["output"]
+        + cache_read * price["cache_read"]
+        + cache_write * price["cache_write"]
     ) / 1_000_000
 
 

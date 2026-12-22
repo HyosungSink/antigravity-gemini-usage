@@ -524,7 +524,7 @@ const I18N = {
       aboutSpeedTitle: "输出速度口径",
       aboutSpeedDesc: "稳态回复按解码阶段计算 tok/s，无思考摘要时仅计正文 Token 避免静默思考虚高；纯工具调用与短尾解码（解码 < 1s、首字占比 > 90% 或短思考摘要 < 1.5s）在明细保留端到端速度，不计入均速与速度图表。",
       aboutCostTitle: "费用估算口径",
-      aboutCostDesc: "按公开价目与 >200K 长上下文阶梯价本地估算，包含缓存读写与系统压缩调用。",
+      aboutCostDesc: "按基础单价本地估算（不叠加公开 API 的 >200K 长上下文翻倍阶梯），包含缓存读写与系统压缩调用。",
       aboutConfigTitle: "配置文件位置",
       aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
     },
@@ -902,7 +902,7 @@ const I18N = {
       aboutSpeedTitle: "Speed methodology",
       aboutSpeedDesc: "Steady-state replies measure decode-phase tok/s using answer tokens only when thinking is silent; tool-only and short-tail calls (<1s decode, >90% TTFT, or <1.5s after a thinking summary) keep E2E speed in Requests only and are excluded from speed aggregates.",
       aboutCostTitle: "Cost estimation",
-      aboutCostDesc: "Estimated locally with list prices and >200K tiered pricing, including cache tokens and system compaction calls.",
+      aboutCostDesc: "Estimated locally with flat base rates (no >200K public API tier surcharge), including cache tokens and system compaction calls.",
       aboutConfigTitle: "Settings file",
       aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
     },
@@ -5153,14 +5153,16 @@ export function createUsageDashboard(mount, adapter) {
         fullQuotaLineRaw.push({ ts: sMs, fullQuota: cumFull });
       }
       fullQuotaLineRaw.push({ ts: eMs, fullQuota: cumFull });
-      fullQuotaSegPtsRaw.push({
-        ts: Math.round((sMs + eMs) / 2),
-        endTs: eMs,
-        fullQuota: segFull,
-        isCal,
-        isSmall,
-        ep,
-      });
+      if (Number(ep.drop_pct || 0) >= 0.25) {
+        fullQuotaSegPtsRaw.push({
+          ts: Math.round((sMs + eMs) / 2),
+          endTs: eMs,
+          fullQuota: segFull,
+          isCal,
+          isSmall,
+          ep,
+        });
+      }
     }
 
     // Build cost-implied estimated remaining quota % values per window: est(t) = clamp(0, 100, q0[w] - cost(t) / effCpp)
