@@ -29,10 +29,11 @@ Choose the period from the user's wording:
 
 Optional filters & multi-device commands:
 
-- `--source all|app|cli`, `--device all|local|<device_id>`, `--model <served-model>`, `--q <search-term>`, `--limit <n>`, `--offset <n>`, and `--json`
+- `--source all|app|cli`, `--device all|local|<device_id>`, `--model <served-model>`, `--q <search-term>`, `--limit <n>`, `--offset <n>`, `--json`, `--no-reconcile`, and `--include-intervals`
 - `--quota [--force]` to sample server-side remaining quota via the official `agy usage --json` CLI and append changes to the local quota ledger
 - `--sync-drive [--force]` to sync conflict-free per-device metering shards & quota history over Google Drive using the official `gdrive` plugin CLI (metering metadata only — never uploads prompt or response text)
-- `--reconcile [--json]` to print multi-device quota reconciliation intervals, per-device attribution, and implied `$/1%` quota calibration
+- `--sync-status` to inspect cached Google Drive sync state, CLI availability, and peer shard status without triggering network I/O
+- `--reconcile [--json]` to print multi-device quota reconciliation intervals, per-device attribution, and implied `$/1%` quota calibration (always includes full `intervals` and `episodes`)
 
 Present the command output in the current conversation. The report includes a summary, model totals, daily totals, and recent requests (including context compaction `CHECKPOINT` calls). Keep the report's note that the cost is a local estimate (using flat base rates without >200K API tier surcharges) and that Google server-side remaining quota is not queried unless `--quota` / interactive quota display is used. Decode speed excludes silent pre-TTFT thinking tokens when no thinking summary is streamed; tool-only buffered calls and short-tail decode calls (<1s decode, >90% TTFT ratio, or <1.5s after a thinking summary) keep end-to-end throughput in request details only and are excluded from aggregate average speed and speed charts.
 

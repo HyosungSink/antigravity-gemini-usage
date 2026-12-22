@@ -84,6 +84,7 @@ async function build() {
   // 3. Synchronize shared Python usage reporter
   const srcPy = path.join(ROOT, "skills", "antigravity-local-usage", "scripts", "gemini_usage.py");
   const dstPy = path.join(ROOT, "magpie", "scripts", "gemini_usage.py");
+  mkdirSync(path.dirname(dstPy), { recursive: true });
   copyFileSync(srcPy, dstPy);
 
   console.log(

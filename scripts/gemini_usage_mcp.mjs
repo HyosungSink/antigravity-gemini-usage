@@ -33,6 +33,8 @@ function escHtml(value) {
 let workerProc = null;
 let workerSeq = 0;
 let warmupStarted = false;
+let shuttingDown = false;
+let cacheEpoch = 0;
 let quotaProc = null;
 let quotaInflight = null;
 let quotaInflightForced = false;
@@ -45,6 +47,12 @@ const microCache = new Map();
 const CACHE_TTL_MS = 1200;
 const MAX_CACHE_ENTRIES = 24;
 const TRAJECTORY_PAYLOAD_LIMIT_BYTES = 750 * 1024;
+
+function invalidateQueryCache() {
+  cacheEpoch += 1;
+  microCache.clear();
+  inflight.clear();
+}
 
 function getMicroCache(key) {
   const entry = microCache.get(key);
@@ -78,6 +86,11 @@ function stopWorker(targetProc = workerProc) {
   if (workerProc === targetProc) {
     workerProc = null;
   }
+  if (shuttingDown) {
+    const err = new Error("usage server is shutting down");
+    err.isShutdownError = true;
+    rejectPendingFor(targetProc, err);
+  }
 }
 
 function rejectPendingFor(targetProc, err) {
@@ -91,6 +104,11 @@ function rejectPendingFor(targetProc, err) {
 }
 
 function ensureWorker() {
+  if (shuttingDown) {
+    const err = new Error("usage server is shutting down");
+    err.isShutdownError = true;
+    throw err;
+  }
   if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
     return workerProc;
   }
@@ -134,7 +152,7 @@ function ensureWorker() {
     rejectPendingFor(proc, err);
   });
 
-  proc.on("exit", (code) => {
+  proc.on("close", (code) => {
     if (workerProc === proc) workerProc = null;
     rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
   });
@@ -178,7 +196,7 @@ async function sendWorkerWithRetry(req) {
   try {
     return await sendWorkerRequest(req);
   } catch (err) {
-    if (err?.isWorkerAppError) throw err;
+    if (shuttingDown || err?.isWorkerAppError || err?.isShutdownError) throw err;
     if (shouldRecycleWorker(err)) {
       stopWorker(err.workerProc);
     }
@@ -186,7 +204,7 @@ async function sendWorkerWithRetry(req) {
   }
 }
 
-async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, bypassCache = false } = {}) {
+async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -197,7 +215,8 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const fitFlag = ensurePageFit ? 1 : 0;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
+  const reconFlag = includeReconcile ? 1 : 0;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${reconFlag}:${selectedModel}:${selectedQ}`;
 
   if (!bypassCache) {
     const cached = getMicroCache(key);
@@ -206,6 +225,7 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
     if (existing) return existing;
   }
 
+  const reqEpoch = cacheEpoch;
   const run = (async () => {
     const req = {
       cmd: "query",
@@ -217,12 +237,15 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
       limit: selectedLimit,
       offset: selectedOffset || undefined,
       ensure_page_fit: ensurePageFit || undefined,
+      include_reconcile: Boolean(includeReconcile),
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
     try {
       const data = await sendWorkerWithRetry(req);
-      setMicroCache(key, data);
+      if (reqEpoch === cacheEpoch) {
+        setMicroCache(key, data);
+      }
       return data;
     } finally {
       if (inflight.get(key) === run) {
@@ -257,6 +280,9 @@ function stopQuotaProc(targetProc = quotaProc) {
 }
 
 function queryQuota({ force = false, activitySig = "" } = {}) {
+  if (shuttingDown) {
+    return Promise.reject(new Error("usage server is shutting down"));
+  }
   const forced = Boolean(force);
   if (quotaInflight && (!forced || quotaInflightForced)) {
     return quotaInflight;
@@ -264,22 +290,21 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   if (forced && quotaProc) {
     stopQuotaProc();
   }
+  const args = [REPORTER, "--quota"];
+  if (forced) args.push("--force");
+  if (activitySig) args.push("--activity-sig", String(activitySig));
+  let proc;
+  try {
+    proc = spawn("python3", args, {
+      cwd: ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  quotaProc = proc;
   const run = new Promise((resolve, reject) => {
-    const args = [REPORTER, "--quota"];
-    if (forced) args.push("--force");
-    if (activitySig) args.push("--activity-sig", String(activitySig));
-    let proc;
-    try {
-      proc = spawn("python3", args, {
-        cwd: ROOT,
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-      });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-    quotaProc = proc;
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -294,14 +319,14 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
       }
       if (err) reject(err);
       else {
-        microCache.clear();
+        invalidateQueryCache();
         resolve(val);
       }
     };
     const timer = setTimeout(() => {
       stopQuotaProc(proc);
       finish(new Error("quota query timed out"));
-    }, 30000);
+    }, 60000);
     proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
     proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
     proc.on("error", (err) => finish(err));
@@ -329,6 +354,9 @@ function stopSyncProc(targetProc = syncProc) {
 }
 
 function runDriveSync({ force = false } = {}) {
+  if (shuttingDown) {
+    return Promise.reject(new Error("usage server is shutting down"));
+  }
   const forced = Boolean(force);
   if (syncInflight && (!forced || syncInflightForced)) {
     return syncInflight;
@@ -336,21 +364,20 @@ function runDriveSync({ force = false } = {}) {
   if (forced && syncProc) {
     stopSyncProc();
   }
+  const args = [REPORTER, "--sync-drive"];
+  if (forced) args.push("--force");
+  let proc;
+  try {
+    proc = spawn("python3", args, {
+      cwd: ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  syncProc = proc;
   const run = new Promise((resolve, reject) => {
-    const args = [REPORTER, "--sync-drive"];
-    if (forced) args.push("--force");
-    let proc;
-    try {
-      proc = spawn("python3", args, {
-        cwd: ROOT,
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-      });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-    syncProc = proc;
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -365,14 +392,14 @@ function runDriveSync({ force = false } = {}) {
       }
       if (err) reject(err);
       else {
-        microCache.clear();
+        invalidateQueryCache();
         resolve(val);
       }
     };
     const timer = setTimeout(() => {
       stopSyncProc(proc);
       finish(new Error("drive sync timed out"));
-    }, 60000);
+    }, 120000);
     proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
     proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
     proc.on("error", (err) => finish(err));
@@ -392,9 +419,12 @@ function runDriveSync({ force = false } = {}) {
 }
 
 function triggerWarmup() {
-  if (warmupStarted) return;
+  if (warmupStarted || shuttingDown) return;
   warmupStarted = true;
-  setImmediate(() => { void queryUsage({ period: "default", source: "all", limit: 250, ensurePageFit: true }).catch(() => {}); });
+  setImmediate(() => {
+    if (shuttingDown) return;
+    void queryUsage({ period: "default", source: "all", limit: 250, ensurePageFit: true, includeReconcile: false }).catch(() => {});
+  });
 }
 
 // --- Cached self-contained HTML loader (<1ms on resources/read) ---
@@ -458,11 +488,16 @@ function reportMarkdown(data) {
     "| 模型 | 请求 | Token | 缓存命中率 | 估算费用 |",
     "| --- | ---: | ---: | ---: | ---: |",
   ];
-  for (const item of data.models || []) {
-    const costStr = item.cost_known > 0
-      ? `${money(item.cost)}${item.cost_unknown ? "+" : ""}`
-      : "—";
-    lines.push(`| ${item.model} | ${item.requests} | ${compact(item.tokens)} | ${percent(item.cache_hit)} | ${costStr} |`);
+  const models = Array.isArray(data.models) ? data.models : [];
+  if (models.length) {
+    for (const item of models) {
+      const costStr = item.cost_known > 0
+        ? `${money(item.cost)}${item.cost_unknown ? "+" : ""}`
+        : "—";
+      lines.push(`| ${item.model} | ${item.requests} | ${compact(item.tokens)} | ${percent(item.cache_hit)} | ${costStr} |`);
+    }
+  } else {
+    lines.push("| 没有记录 | 0 | 0 | 0.00% | $0.000 |");
   }
   const hasLiveQuota = Boolean(
     data.quota &&
@@ -533,6 +568,7 @@ const appDataTool = {
       q: { type: "string", description: "Optional search query for the requests table" },
       limit: { type: "integer", minimum: 1, maximum: 2000, default: 250 },
       offset: { type: "integer", minimum: 0, default: 0 },
+      include_reconcile: { type: "boolean", default: false, description: "Include multi-device quota reconciliation payload (needed only on the Reconcile tab)" },
     },
   },
   _meta: {
@@ -662,6 +698,7 @@ async function handle(message) {
           device: args.device || "all",
           limit: 250,
           ensurePageFit: true,
+          includeReconcile: false,
         });
         const mdText = reportMarkdown(data);
         const mdBytes = Buffer.byteLength(mdText, "utf8");
@@ -680,12 +717,15 @@ async function handle(message) {
             const compactRecon = data.reconciliation && Array.isArray(data.reconciliation.series)
               ? {
                   ...data.reconciliation,
-                  series: data.reconciliation.series.map((s) => ({
+                  series: data.reconciliation.series.map(({ intervals: _dropIv, ...s }) => ({
                     ...s,
                     episodes: Array.isArray(s.episodes)
-                      ? s.episodes.slice(0, 40).map(({ sub_intervals: _dropSubs, ...rest }) => rest)
+                      ? s.episodes.slice(0, 40).map(({ sub_intervals: _dropSubs, ...rest }) => ({
+                          ...rest,
+                          sub_count: 0,
+                          sub_intervals: [],
+                        }))
                       : s.episodes,
-                    intervals: Array.isArray(s.intervals) ? s.intervals.slice(0, 20) : s.intervals,
                   })),
                 }
               : data.reconciliation;
@@ -712,6 +752,7 @@ async function handle(message) {
           q: args.q || "",
           limit: args.limit || 250,
           offset: args.offset || 0,
+          includeReconcile: Boolean(args.include_reconcile),
           bypassCache: true,
         });
         send(result(message.id, {
@@ -726,7 +767,7 @@ async function handle(message) {
           settings: args,
           reset: Boolean(args.reset),
         });
-        microCache.clear();
+        invalidateQueryCache();
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify(saved) }],
           structuredContent: saved,
@@ -775,10 +816,17 @@ input.on("line", (line) => {
     process.stderr.write(`${e?.stack || e}\n`);
   }
 });
-input.on("close", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); });
-process.on("SIGTERM", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); process.exit(0); });
-process.on("SIGINT", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); process.exit(0); });
-process.on("exit", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); });
+function shutdownAll() {
+  shuttingDown = true;
+  stopWorker();
+  stopQuotaProc();
+  stopSyncProc();
+}
+
+input.on("close", shutdownAll);
+process.on("SIGTERM", () => { shutdownAll(); process.exit(0); });
+process.on("SIGINT", () => { shutdownAll(); process.exit(0); });
+process.on("exit", shutdownAll);
 
 // Eagerly preload HTML and warm Python worker right at process start (parallel with MCP handshake)
 loadAppHtml();

@@ -41,7 +41,7 @@
 ## 第二步：在第一台机器上安装并授权
 
 ### 1. 安装两个插件
-- 安装本插件（[README.md](../README.md#安装)）；
+- 安装本插件（[README.md](../README.md#快速安装)）；
 - 在 Antigravity 插件市场（Plugins Manager）安装官方 **Google Drive** 插件（确保本地存在 `~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive` 可执行文件）。
 
 ### 2. 在本机终端执行个人 OAuth 授权
@@ -123,7 +123,7 @@ GDRIVE=~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive
 ```text
 Google Drive / AntigravityGeminiUsage/
 ├── device_<device_id>.json                   # 设备清单（设备名、平台、已同步月份，~260 B）
-├── quota_<device_id>.jsonl.gz                # 服务端额度变化台账（gzip-9，仅变动/重置/30m 心跳）
+├── quota_<device_id>.jsonl.gz                # 服务端额度变化台账（gzip-9，含变动/重置/沉降确认/30m 心跳）
 ├── usage_<device_id>_2026-11.jsonl.gz        # 历史月份分片（无新请求时永久跳过上传）
 └── usage_<device_id>_2026-12.jsonl.gz        # 当月分片（SHA-256 未变化时跳过上传）
 ```

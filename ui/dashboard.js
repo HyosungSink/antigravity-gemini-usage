@@ -157,23 +157,9 @@ function writeLocalSettings(settings) {
   } catch {}
 }
 
-const MODEL_ELEMENT_OVERRIDES = {
-  "gemini-flash-worker-agy": { element: "hydrogen", variantTag: "worker" },
-  "gemini-pro-orchestrator-g1-pro": { element: "argon", variantTag: "orch" },
-};
-
 function parseModelElement(modelName) {
   const raw = String(modelName || "").trim().toLowerCase();
   if (!raw) return null;
-  const override = MODEL_ELEMENT_OVERRIDES[raw];
-  if (override && PERIODIC_ELEMENTS[override.element]) {
-    return {
-      ...PERIODIC_ELEMENTS[override.element],
-      isTrial: false,
-      variantTag: override.variantTag || "",
-      model: modelName,
-    };
-  }
   const tokens = raw.split(/[-_\s()]+/).filter(Boolean);
   const variantTag = tokens.includes("trial")
     ? "trial"
@@ -199,9 +185,6 @@ function parseModelElement(modelName) {
 function shortModelLabel(modelName) {
   const raw = String(modelName || "").trim();
   if (!raw) return "—";
-  const low = raw.toLowerCase();
-  if (low === "gemini-flash-worker-agy") return "flash-worker";
-  if (low === "gemini-pro-orchestrator-g1-pro") return "orchestrator";
   const el = parseModelElement(raw);
   if (el) {
     return el.variantTag ? `${el.name} ${el.variantTag}` : el.name;
@@ -222,14 +205,7 @@ const FIXED_COLORS = {
   "gemini-4-helium": "#7c3aed",
   "gemini-4-carbon": "#2563eb",
   "gemini-4-argon": "#ea580c",
-  "gemini-4-argon-trial": "#f59e0b",
   "gemini-4-titanium": "#475569",
-  "gemini-flash-worker-agy": "#0891b2",
-  "gemini-pro-orchestrator-g1-pro": "#6366f1",
-  "Antigravity": "#4f46e5",
-  "Antigravity Insiders": "#7c3aed",
-  "Antigravity CLI": "#0d9488",
-  "Antigravity ACP": "#ea580c",
 };
 
 const PALETTE = [
@@ -279,26 +255,13 @@ const I18N = {
       cache: "缓存",
       cacheReadShort: "读取",
       cacheWriteShort: "写入",
-      sessions: (n) => `${n} 个会话`,
       activeDays: (n) => `活跃 ${n} 天`,
       unpriced: (n) => `${n} 次调用未计价`,
       allPriced: "按公开价目本地估算",
       cacheDetail: (r, d) => `命中 ${r} / 输入 ${d}`,
-      cacheModelTip: (model, hitPct, r, d) =>
-        `${model} · 缓存命中率 ${hitPct} · 命中 ${r} / 输入 ${d} · 点击查看该模型缓存命中率曲线`,
       modelComboTip: (model, hitPct, r, d, speedStr, cnt, ttft) =>
         `${model} · 缓存命中率 ${hitPct}（命中 ${r} / 输入 ${d}）${speedStr ? ` · 输出速度 ${speedStr}（${cnt} 次计时${ttft ? `，首字平均 ${ttft}` : ""}，不含纯工具/短尾）` : ""} · 点击查看曲线`,
       tokenTotalSub: "总计",
-      timedCount: (n) => `${n} 次计时`,
-      timedShort: (n) => `${n} 次`,
-      avgTtft: (s) => `首字平均 ${s}`,
-      ttftShort: (s) => `首字 ${s}`,
-      speedModelTip: (model, speed, cnt, ttft) =>
-        `${model} · ${speed} · ${cnt} 次计时${ttft ? ` · 首字平均 ${ttft}` : ""} · 点击查看该模型速度曲线`,
-      tokPerSec: "token/秒",
-      speedScopeTag: "不含纯工具/短尾",
-      speedScopeTip: "常规稳态回复按解码阶段计算（无思考摘要时仅计正文 Token）；纯工具调用与短尾解码请求在「请求明细」中保留端到端速度，不计入均速、模型榜与速度图表",
-      quotaTag: "额度",
       quotaRefreshing: "刷新中…",
       quotaLoadingHint: "正在后台查询服务端额度…",
       quotaCached: "缓存",
@@ -341,7 +304,6 @@ const I18N = {
     avgRef: (v) => `均值 ${v}`,
     avgRefTtft: (v) => `首字均值 ${v}`,
     avgRefDur: (v) => `总耗时均值 ${v}`,
-    tipCumulative: "累计",
     tipThisCall: "本次请求",
     tipCallIndex: (i) => `第 ${i} 次请求`,
     tipTokens: "本次 Token",
@@ -350,15 +312,11 @@ const I18N = {
     tipDuration: "总耗时",
     tipDecode: "解码耗时",
     heatmapTitle: "近 12 周热力图",
-    heatmapSub: (days) => `活跃 ${days} 天`,
-    heatmapHint: "点击日期查看当日",
     unpricedTag: "未计价",
     less: "少",
     more: "多",
     weekdays: ["周一", "", "周三", "", "周五", "", "周日"],
-    months: ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
     searchPlaceholder: "搜索模型、强度或会话 ID…",
-    clearFilter: "清除筛选",
     cols: {
       time: "时间",
       agent: "Agent",
@@ -386,7 +344,6 @@ const I18N = {
       outputSplitVal: (think, ans) => `思考 ${think} · 正文 ${ans}`,
       decodeTime: "解码耗时",
     },
-    loadMore: (rem) => `显示更多（还有 ${rem} 条）`,
     pageRange: (from, to, total) => `第 ${from}–${to} 条 · 共 ${total} 条`,
     pageSizePrefix: "每页",
     pageSizeSuffix: "条",
@@ -431,8 +388,6 @@ const I18N = {
       return `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算${qNote} · 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`;
     },
     dedupNote: (n) => `已去重 ${n} 条 Side question 请求`,
-    totalLabel: "合计",
-    secUnit: "秒",
     retry: "重试",
     themeToggle: "切换明暗主题",
     settings: {
@@ -530,16 +485,12 @@ const I18N = {
     },
     reconcile: {
       title: "多设备额度对账",
-      subtitle: "将所有已同步设备的调用记录按时间对齐到每次服务端额度变化区间，还原各设备贡献与每 1% 额度的真实消耗",
       syncNow: "同步云盘",
       syncing: "同步中…",
       sampleQuota: "采样额度",
       sampling: "采样中…",
       localTag: "本机",
-      devicesCount: (n) => `${n} 台设备`,
       recordsShort: (n) => `${n} 次调用`,
-      kpiCurrent: "当前剩余额度",
-      kpiCurrentSub: (n) => `已记录 ${n} 个额度快照`,
       kpiTrackedDrop: "已追踪扣减",
       kpiTrackedSub: (matched, unacc, calDrop = 0, calCount = 0) => {
         if (unacc > 0) return `已对账 ${matched}% · 未匹配 ${unacc}%`;
@@ -548,13 +499,7 @@ const I18N = {
       },
       kpiReconciled: "对账区间消耗",
       kpiReconciledSub: (reqs, tok) => `${reqs} 次请求 · ${tok} Token`,
-      kpiPerPct: "每 1% 参考折算",
-      kpiPerPctSub: (fullCost, tokPerPct, rangeStr = "") => `满窗估算 ≈ ${fullCost}${rangeStr ? ` · 区间 ${rangeStr}` : tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
-      kpiPerPctCaveatCal: (n) => `基于 ${n} 段空白夹逼校准 · 非线性/非精准值`,
-      kpiPerPctCaveatProv: (m) => `暂按未沉降段估算 · 非精准值（静默满 ${m}m 自动校准）`,
       kpiPerPctTip: "不同模型、缓存命中率与服务端计费规则下，每 1% 额度未必等价于固定 API 美元费用；此处仅作参考量级，不代表精准折算。",
-      kpiPerPctEmpty: "待采集下次下降",
-      kpiPerPctEmptySub: "至少观察到 1 次额度下降后自动校准",
       chartTitle: "额度变化与等价满窗额度",
       chartLegendQuota: "剩余额度 %",
       chartLegendEstQuota: (cppStr) => `费用反推估算 %${cppStr ? `（~${cppStr}/1%）` : ""}`,
@@ -592,14 +537,12 @@ const I18N = {
       statusTipPartial: "仅一端处于静默空白期（如开始采样时正在对话或中途遇到窗口重置），可能残留少量边界延时",
       statusTipActive: (m) => `当前活跃对话段尚未进入静默空白期；全设备暂停满 ${m} 分钟后将自动闭合为校准段`,
       smallDropTip: "本段扣减幅度 < 0.5%，受百分比小数四舍五入影响，每 1% 参考折算波动较大",
-      nonExactNote: "仅供参考 · 非精准等价",
       anchorLabel: (a) => (a === "confirmed" ? "双重沉降锚点" : a === "quiet" ? "空白沉降锚点" : a === "reset" ? "窗口重置起点" : "活跃过程点"),
       boundaryLeft: "左端边界",
       boundaryRight: "右端边界",
       boundarySep: "：",
       boundaryDesc: (anchor, idle) => `${anchor}（${idle}）`,
       reboundTag: "服务端回退",
-      tipCursorQuote: "当前时刻参考额度",
       tipNearestSnap: "最近采样点",
       idleDuration: (s) => (s == null ? "无前置调用" : s < 60 ? `静默 ${Math.round(s)}s` : s < 3600 ? `静默 ${Math.round(s / 60)}m` : `静默 ${(s / 3600).toFixed(1).replace(/\.0$/, "")}h`),
       pendingPeersWarn: (peers) => `注意：同伴设备 ${peers.join("、")} 最近同步早于本段结束时间，若该期间其在离线使用，请在同步后复核`,
@@ -661,26 +604,13 @@ const I18N = {
       cache: "Cache",
       cacheReadShort: "Read",
       cacheWriteShort: "Write",
-      sessions: (n) => `${n} sessions`,
       activeDays: (n) => `${n} active days`,
       unpriced: (n) => `${n} unpriced calls`,
       allPriced: "Local list-price estimate",
       cacheDetail: (r, d) => `${r} hit / ${d} input`,
-      cacheModelTip: (model, hitPct, r, d) =>
-        `${model} · Cache hit ${hitPct} · ${r} hit / ${d} input · Click to filter cache hit chart`,
       modelComboTip: (model, hitPct, r, d, speedStr, cnt, ttft) =>
         `${model} · Cache hit ${hitPct} (${r} / ${d})${speedStr ? ` · Speed ${speedStr} (${cnt} timed${ttft ? `, avg TTFT ${ttft}` : ""}, excl. tool/short)` : ""} · Click to inspect`,
       tokenTotalSub: "Total",
-      timedCount: (n) => `${n} timed`,
-      timedShort: (n) => `${n}×`,
-      avgTtft: (s) => `avg TTFT ${s}`,
-      ttftShort: (s) => `TTFT ${s}`,
-      speedModelTip: (model, speed, cnt, ttft) =>
-        `${model} · ${speed} · ${cnt} timed${ttft ? ` · avg TTFT ${ttft}` : ""} · Click to filter speed chart`,
-      tokPerSec: "tok/s",
-      speedScopeTag: "Excl. tool/short",
-      speedScopeTip: "Steady-state replies measure decode-phase tok/s (answer tokens only when thinking is silent); tool-only and short-tail calls keep E2E speed in Requests only and are excluded from speed aggregates",
-      quotaTag: "Quota",
       quotaRefreshing: "Refreshing…",
       quotaLoadingHint: "Checking server quota via agy CLI in background…",
       quotaCached: "cached",
@@ -723,7 +653,6 @@ const I18N = {
     avgRef: (v) => `Avg ${v}`,
     avgRefTtft: (v) => `Avg TTFT ${v}`,
     avgRefDur: (v) => `Avg Dur ${v}`,
-    tipCumulative: "Cumulative",
     tipThisCall: "This request",
     tipCallIndex: (i) => `Request #${i}`,
     tipTokens: "Request tokens",
@@ -732,15 +661,11 @@ const I18N = {
     tipDuration: "Duration",
     tipDecode: "Decode",
     heatmapTitle: "12W Activity",
-    heatmapSub: (days) => `${days} active days`,
-    heatmapHint: "Click day to inspect",
     unpricedTag: "unpriced",
     less: "Less",
     more: "More",
     weekdays: ["Mon", "", "Wed", "", "Fri", "", "Sun"],
-    months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     searchPlaceholder: "Filter model, effort, or session…",
-    clearFilter: "Clear",
     cols: {
       time: "Time",
       agent: "Agent",
@@ -768,7 +693,6 @@ const I18N = {
       outputSplitVal: (think, ans) => `Thinking ${think} · Answer ${ans}`,
       decodeTime: "Decode Time",
     },
-    loadMore: (rem) => `Load more (${rem} remaining)`,
     pageRange: (from, to, total) => `${from}–${to} of ${total}`,
     pageSizePrefix: "",
     pageSizeSuffix: "/ page",
@@ -813,8 +737,6 @@ const I18N = {
       return `Read-only from ${files} local transcripts · Cost is estimated${qNote} · Tool-only & short-tail calls keep E2E speed in Requests only`;
     },
     dedupNote: (n) => `${n} duplicate Side question calls removed`,
-    totalLabel: "Total",
-    secUnit: "s",
     retry: "Retry",
     themeToggle: "Toggle light/dark theme",
     settings: {
@@ -912,16 +834,12 @@ const I18N = {
     },
     reconcile: {
       title: "Multi-Device Quota Reconciliation",
-      subtitle: "Aligns merged multi-device usage against every server quota drop interval to attribute per-device share and real cost per 1% quota",
       syncNow: "Sync Drive",
       syncing: "Syncing…",
       sampleQuota: "Sample Quota",
       sampling: "Sampling…",
       localTag: "This device",
-      devicesCount: (n) => `${n} devices`,
       recordsShort: (n) => `${n} calls`,
-      kpiCurrent: "Current Remaining",
-      kpiCurrentSub: (n) => `${n} quota snapshots recorded`,
       kpiTrackedDrop: "Tracked Consumption",
       kpiTrackedSub: (matched, unacc, calDrop = 0, calCount = 0) => {
         if (unacc > 0) return `${matched}% matched · ${unacc}% unaccounted`;
@@ -930,13 +848,7 @@ const I18N = {
       },
       kpiReconciled: "Reconciled Usage",
       kpiReconciledSub: (reqs, tok) => `${reqs} reqs · ${tok} tokens`,
-      kpiPerPct: "Ref. Cost / 1%",
-      kpiPerPctSub: (fullCost, tokPerPct, rangeStr = "") => `Full window ≈ ${fullCost}${rangeStr ? ` · range ${rangeStr}` : tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
-      kpiPerPctCaveatCal: (n) => `${n} idle-bracketed segment${n > 1 ? "s" : ""} · non-linear / approximate`,
-      kpiPerPctCaveatProv: (m) => `Provisional (unsettled) · approximate (calibrates after ${m}m idle)`,
       kpiPerPctTip: "Each 1% of quota is not guaranteed to map linearly to a fixed API dollar amount across models, cache ratios, or server metering rules; treat this as an approximate reference only.",
-      kpiPerPctEmpty: "Awaiting next drop",
-      kpiPerPctEmptySub: "Calibrates automatically after the first tracked drop",
       chartTitle: "Quota Trajectory & Implied Dollar Budget",
       chartLegendQuota: "Remaining %",
       chartLegendEstQuota: (cppStr) => `Cost-Implied %${cppStr ? ` (~${cppStr}/1%)` : ""}`,
@@ -974,14 +886,12 @@ const I18N = {
       statusTipPartial: "Only one boundary was quiet (e.g. tracking started mid-burst or hit a window reset); slight boundary lag may remain",
       statusTipActive: (m) => `Ongoing active session not yet settled; closes into a calibrated segment after ${m}m of all-device idle time`,
       smallDropTip: "Delta < 0.5% — rounding quantization makes per-1% ratios noisy",
-      nonExactNote: "Approx. · non-linear",
       anchorLabel: (a) => (a === "confirmed" ? "Double-settled anchor" : a === "quiet" ? "Quiet anchor" : a === "reset" ? "Window reset" : "Active sample"),
       boundaryLeft: "Start boundary",
       boundaryRight: "End boundary",
       boundarySep: ": ",
       boundaryDesc: (anchor, idle) => `${anchor} (${idle})`,
       reboundTag: "Server rebound",
-      tipCursorQuote: "Interpolated quota",
       tipNearestSnap: "Nearest snapshot",
       idleDuration: (s) => (s == null ? "No prior calls" : s < 60 ? `${Math.round(s)}s idle` : s < 3600 ? `${Math.round(s / 60)}m idle` : `${(s / 3600).toFixed(1).replace(/\.0$/, "")}h idle`),
       pendingPeersWarn: (peers) => `Note: peer device(s) ${peers.join(", ")} last synced before this segment ended; sync them to confirm global idle gaps`,
@@ -1283,6 +1193,31 @@ function formatAxisTime(ms, spanMs) {
   return `${mo}/${da}`;
 }
 
+function formatAxisTickLabels(tickTimes, spanMs) {
+  const fmt = (ms, mode) => {
+    const d = new Date(ms);
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    if (mode === "hms") return `${hh}:${mm}:${ss}`;
+    if (mode === "mdhm") return `${mo}/${da} ${hh}:${mm}`;
+    if (mode === "mdhms") return `${mo}/${da} ${hh}:${mm}:${ss}`;
+    return formatAxisTime(ms, spanMs);
+  };
+  let labels = tickTimes.map((ms) => fmt(ms, "auto"));
+  const hasDup = (arr) => arr.some((v, i) => i > 0 && v === arr[i - 1]);
+  if (hasDup(labels)) {
+    const mode = spanMs <= 26 * 3600 * 1000 ? "hms" : "mdhm";
+    labels = tickTimes.map((ms) => fmt(ms, mode));
+    if (hasDup(labels)) {
+      labels = tickTimes.map((ms) => fmt(ms, "mdhms"));
+    }
+  }
+  return labels;
+}
+
 function formatFullTipTime(ms) {
   const d = new Date(ms);
   const mo = String(d.getMonth() + 1).padStart(2, "0");
@@ -1394,10 +1329,49 @@ export function createUsageDashboard(mount, adapter) {
   let reconHoverRafId = 0;
   let reconBrushRafId = 0;
   let reconActiveDragCleanup = null;
+  let reconDragActive = false;
+  let pendingQuotaViewUpdate = false;
+  let lastValidReconcile = null;
   let isPointerDown = false;
   let pendingBlurCommit = null;
   let darkMediaQuery = null;
   let onDarkMediaChange = null;
+
+  function cancelPendingChartWork({ abortDrag = false } = {}) {
+    if (abortDrag && reconActiveDragCleanup) {
+      const fn = reconActiveDragCleanup;
+      reconActiveDragCleanup = null;
+      fn(true);
+    }
+    clearTimeout(chartRenderTimer);
+    chartRenderTimer = null;
+    if (hoverRafId) {
+      cancelAnimationFrame(hoverRafId);
+      hoverRafId = 0;
+    }
+    if (reconHoverRafId) {
+      cancelAnimationFrame(reconHoverRafId);
+      reconHoverRafId = 0;
+    }
+    if (reconBrushRafId) {
+      cancelAnimationFrame(reconBrushRafId);
+      reconBrushRafId = 0;
+    }
+  }
+
+  function drainDeferredUpdates() {
+    if (isPointerDown || reconDragActive || isEditableFocused()) return;
+    if (pendingForceReload && !state.loading && !silentRefreshInFlight && state.settingsSaveState !== "saving") {
+      pendingForceReload = false;
+      pendingQuotaViewUpdate = false;
+      void refresh({ keepScroll: true, silent: true, forceReload: true });
+      return;
+    }
+    if (pendingQuotaViewUpdate) {
+      pendingQuotaViewUpdate = false;
+      updateQuotaViewsInPlace();
+    }
+  }
 
   function computeDataFingerprint(data) {
     if (!data) return "";
@@ -1414,14 +1388,15 @@ export function createUsageDashboard(mount, adapter) {
       ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}:${ser.dur?.[sCount - 1] ?? 0}:${ser.ch?.[sCount - 1] ?? ""}`
       : "0";
     const recon = data.reconciliation || {};
-    const reconSig = `${recon.settle_sec ?? 0}:${recon.snapshots_total ?? 0}:${recon.unaccounted_total ?? 0}:${recon.unaccounted_episodes_total ?? 0}:${(recon.series || [])
-      .map((s) => {
-        const cal = s.calibration_summary || {};
-        const topEp = Array.isArray(s.episodes) && s.episodes.length ? s.episodes[0] : null;
-        const tail = s.since_last_change || {};
-        return `${s.key}:${s.last_ts ?? 0}:${s.current_pct}:${s.interval_count}:${s.reconciled_cost}:${(s.episodes || []).length}:${cal.mode || ""}:${cal.calibrated_count ?? 0}:${cal.unaccounted_count ?? 0}:${cal.total_drop_pct ?? 0}:${cal.total_cost ?? 0}:${cal.calibrated_avg_cost_per_pct ?? ""}:${topEp ? `${topEp.start_ts}-${topEp.end_ts}-${topEp.calibration}-${topEp.sub_count}` : ""}:${tail.since_ts ?? 0}:${tail.requests ?? 0}`;
-      })
-      .join(",")}`;
+    const reconSig = recon.omitted
+      ? "omitted"
+      : `${recon.settle_sec ?? 0}:${recon.snapshots_total ?? 0}:${recon.unaccounted_total ?? 0}:${recon.unaccounted_episodes_total ?? 0}:${(recon.series || [])
+          .map((s) => {
+            const cal = s.calibration_summary || {};
+            const topEp = Array.isArray(s.episodes) && s.episodes.length ? s.episodes[0] : null;
+            return `${s.key}:${s.last_ts ?? 0}:${s.current_pct}:${s.interval_count}:${s.reconciled_cost}:${(s.episodes || []).length}:${cal.mode || ""}:${cal.calibrated_count ?? 0}:${cal.unaccounted_count ?? 0}:${cal.total_drop_pct ?? 0}:${cal.total_cost ?? 0}:${cal.calibrated_avg_cost_per_pct ?? ""}:${topEp ? `${topEp.start_ts}-${topEp.end_ts}-${topEp.calibration}-${topEp.sub_count}` : ""}`;
+          })
+          .join(",")}`;
     const ds = data.drive_sync || {};
     const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.backoff_until || 0}`;
     const devSig = `${data.device || "all"}:${(data.devices || []).map((d) => `${d.device_id}:${d.device_name}:${d.records}`).join(",")}`;
@@ -1478,7 +1453,7 @@ export function createUsageDashboard(mount, adapter) {
     if (!forceReload && state.activeTab === "settings") return false;
     if (state.loading || silentRefreshInFlight || searchTimer || pageFetchTimer) return false;
     if (state.settingsSaveState === "saving") return false;
-    if (!forceReload && (isPointerDown || isEditableFocused())) return false;
+    if (isPointerDown || reconDragActive || isEditableFocused()) return false;
     return true;
   }
 
@@ -1499,9 +1474,10 @@ export function createUsageDashboard(mount, adapter) {
 
   function flushPendingBlurCommit() {
     if (!pendingBlurCommit) return;
-    const fn = pendingBlurCommit;
+    const item = pendingBlurCommit;
     pendingBlurCommit = null;
-    fn();
+    if (typeof item === "function") item();
+    else if (item && typeof item.run === "function") item.run();
   }
 
   function adoptCachedQuota(quota) {
@@ -1617,7 +1593,11 @@ export function createUsageDashboard(mount, adapter) {
         if (nextEl) syncStatusEl.replaceWith(nextEl);
       }
     } else if (state.activeTab === "reconcile") {
-      render();
+      if (isPointerDown || reconDragActive) {
+        pendingQuotaViewUpdate = true;
+      } else {
+        render();
+      }
     }
   }
 
@@ -1841,9 +1821,13 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   async function updateSettings(patch, { reset = false } = {}) {
+    let effectivePatch = patch || {};
+    if (!reset && pendingBlurCommit && pendingBlurCommit.patch) {
+      effectivePatch = { ...pendingBlurCommit.patch, ...effectivePatch };
+    }
     pendingBlurCommit = null;
     const prev = state.settings;
-    const optimistic = reset ? { ...DEFAULT_SETTINGS } : sanitizeSettings(patch, prev);
+    const optimistic = reset ? { ...DEFAULT_SETTINGS } : sanitizeSettings(effectivePatch, prev);
     const rowsChanged = optimistic.rows_per_page !== prev.rows_per_page;
     const needsDataReload = Boolean(
       reset ||
@@ -1858,10 +1842,10 @@ export function createUsageDashboard(mount, adapter) {
       state.page = 1;
       state.expandedKey = null;
     }
-    if (reset || patch.default_x_scale !== undefined) {
+    if (reset || effectivePatch.default_x_scale !== undefined) {
       state.xScale = state.settings.default_x_scale;
     }
-    if (reset || patch.default_additive_mode !== undefined) {
+    if (reset || effectivePatch.default_additive_mode !== undefined) {
       state.additiveMode = state.settings.default_additive_mode;
     }
     if (state.data) {
@@ -1900,7 +1884,10 @@ export function createUsageDashboard(mount, adapter) {
         render();
       }
       if (needsDataReload && state.data) {
+        pendingForceReload = false;
         void refresh({ keepScroll: true, silent: true, forceReload: true });
+      } else {
+        drainDeferredUpdates();
       }
       savedBadgeTimer = setTimeout(() => {
         if (seq === saveSeq && state.settingsSaveState === "saved") {
@@ -1913,6 +1900,7 @@ export function createUsageDashboard(mount, adapter) {
       state.settingsSaveState = "error";
       state.settingsSaveError = err?.message || String(err);
       if (state.activeTab === "settings") render();
+      drainDeferredUpdates();
     }
   }
 
@@ -2240,8 +2228,13 @@ export function createUsageDashboard(mount, adapter) {
         offset: state.fetchOffset,
         model: wantFilter.model,
         q: wantFilter.q,
+        includeReconcile: state.activeTab === "reconcile",
+        bypassCache: Boolean(forceReload || !silent),
       });
       if (seq !== fetchSeq) return;
+      if (data.reconciliation && !data.reconciliation.omitted) {
+        lastValidReconcile = data.reconciliation;
+      }
       const hadError = Boolean(state.error);
       const nextFp = computeDataFingerprint(data);
       const unchanged = silent && !hadError && Boolean(state.data) && nextFp === lastDataFingerprint;
@@ -2337,6 +2330,9 @@ export function createUsageDashboard(mount, adapter) {
     fetchSeq++;
     silentRefreshInFlight = false;
     state.data = data;
+    if (data.reconciliation && !data.reconciliation.omitted) {
+      lastValidReconcile = data.reconciliation;
+    }
     lastDataFingerprint = computeDataFingerprint(data);
     lastFetchCompletedAt = Date.now();
     hydrateSettingsFromData(data);
@@ -2566,20 +2562,6 @@ export function createUsageDashboard(mount, adapter) {
       </div>`;
   }
 
-  function formatQuotaResetShort(isoStr) {
-    if (!isoStr) return "";
-    const targetMs = Date.parse(isoStr);
-    if (!Number.isFinite(targetMs)) return "";
-    const diffMs = targetMs - Date.now();
-    if (diffMs <= 60_000) return "<1m";
-    const mins = Math.round(diffMs / 60_000);
-    if (mins < 60) return `${mins}m`;
-    const hours = diffMs / 3_600_000;
-    if (hours < 24) return `${Math.round(hours)}h`;
-    const days = Math.round(hours / 24);
-    return `${days}d`;
-  }
-
   function formatQuotaResetFull(isoStr) {
     if (!isoStr) return "";
     const d = new Date(isoStr);
@@ -2594,6 +2576,9 @@ export function createUsageDashboard(mount, adapter) {
     const timeText = sameDay
       ? (state.lang === "zh" ? `今日 ${hh}:${mm}` : `today ${hh}:${mm}`)
       : `${mo}-${da} ${hh}:${mm}`;
+    if (diffMs <= 0) {
+      return state.lang === "zh" ? `${timeText} 已到期` : `Reset passed (${timeText})`;
+    }
     if (diffMs <= 60_000) {
       return t().kpi.quotaResetAt(timeText, state.lang === "zh" ? "<1 分钟" : "<1m");
     }
@@ -3325,7 +3310,7 @@ export function createUsageDashboard(mount, adapter) {
     const rawSpanMs = Math.max(0, maxTs - minTs);
 
     const rect = stage.getBoundingClientRect();
-    const W = Math.max(320, Math.round(rect.width || 640));
+    const W = Math.max(220, Math.round(rect.width || 640));
     const H = Math.max(216, Math.round(rect.height || 278));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -3449,7 +3434,7 @@ export function createUsageDashboard(mount, adapter) {
       });
     }
 
-    const isDarkTheme = document.documentElement.getAttribute("data-theme") === "dark";
+    const isDarkTheme = isDarkActive();
     const rightAccentDefault = isDarkTheme ? "#f59e0b" : "#d97706";
     const getDurColor = (s) => {
       if (seriesList.length === 1) {
@@ -3832,12 +3817,16 @@ export function createUsageDashboard(mount, adapter) {
         prevLabelX = drawX;
       }
     } else {
+      const linTimes = [];
+      for (let i = 0; i <= xTickCount; i++) {
+        linTimes.push(domainStart + (i / xTickCount) * spanMs);
+      }
+      const linLabels = formatAxisTickLabels(linTimes, spanMs);
       for (let i = 0; i <= xTickCount; i++) {
         const ratio = i / xTickCount;
-        const tMs = domainStart + ratio * spanMs;
         const x = padL + ratio * plotW;
         ctx.textAlign = i === 0 ? "left" : i === xTickCount ? "right" : "center";
-        ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 9);
+        ctx.fillText(linLabels[i], x, baseY + 9);
       }
     }
 
@@ -4264,6 +4253,7 @@ export function createUsageDashboard(mount, adapter) {
     octx.clearRect(0, 0, W, H);
 
     const drawHover = (clientX, clientY) => {
+      if (!overlayCanvas.isConnected) return;
       const box = overlayCanvas.getBoundingClientRect();
       const mx = clientX - box.left;
       const my = clientY - box.top;
@@ -4312,9 +4302,18 @@ export function createUsageDashboard(mount, adapter) {
           rows.push({ key: s.key, color: s.color, val, cnt: cell.cnt });
         });
         rows.sort((a, b) => b.val - a.val);
-        const title = Number.isFinite(slot.tStart)
-          ? (slot.tStart === slot.tEnd ? formatFullTipTime(slot.tStart) : `${formatAxisTime(slot.tStart, rawSpanMs)} – ${formatAxisTime(slot.tEnd, rawSpanMs)}`)
-          : "—";
+        let title = "—";
+        if (Number.isFinite(slot.tStart)) {
+          if (slot.tStart === slot.tEnd) {
+            title = formatFullTipTime(slot.tStart);
+          } else {
+            const tS = formatAxisTime(slot.tStart, rawSpanMs);
+            const tE = formatAxisTime(slot.tEnd, rawSpanMs);
+            title = tS === tE
+              ? `${formatFullTipTime(slot.tStart)} – ${formatFullTipTime(slot.tEnd)}`
+              : `${tS} – ${tE}`;
+          }
+        }
         const totalTag = !isInstant && rows.length > 1 ? `<span class="tip-val">${esc(formatMetricVal(metric, sum, state.lang))}</span>` : (totalCnt ? `<span class="tip-val">${totalCnt} ${esc(tr.tipCalls)}</span>` : "");
         const rowsHtml = rows.length
           ? rows
@@ -4714,8 +4713,16 @@ export function createUsageDashboard(mount, adapter) {
     return `${fmtD(d1)} ${fmtT(d1)} ~ ${fmtD(d2)} ${fmtT(d2)}`;
   }
 
+  function getEffectiveReconcile(data) {
+    const raw = data && data.reconciliation;
+    if (raw && !raw.omitted) return raw;
+    if (lastValidReconcile) return lastValidReconcile;
+    return raw || { snapshots_total: 0, local_snapshots: 0, peer_snapshots: 0, unaccounted_total: 0, series: [] };
+  }
+
   function getActiveReconcileSeries(data) {
-    const series = (data && data.reconciliation && data.reconciliation.series) || [];
+    const recon = getEffectiveReconcile(data);
+    const series = (recon && recon.series) || [];
     if (!series.length) return null;
     if (state.reconcileSeriesKey) {
       const found = series.find((s) => s.key === state.reconcileSeriesKey);
@@ -4723,6 +4730,116 @@ export function createUsageDashboard(mount, adapter) {
     }
     state.reconcileSeriesKey = series[0].key;
     return series[0];
+  }
+
+  function buildReconcileFullQuotaData(active) {
+    const empty = {
+      effCpp: null,
+      calMode: "empty",
+      fullQuotaLineRaw: [],
+      fullQuotaSegPtsRaw: [],
+      maxFullCoreAll: 0,
+      maxFullAxisAll: 0,
+      useStackedFullPanel: false,
+      finalFullQuota: null,
+    };
+    if (!active) return empty;
+    const episodesAll = Array.isArray(active.episodes) && active.episodes.length ? active.episodes : (active.intervals || []);
+    const epDrops = episodesAll.filter((iv) => iv.kind === "drop");
+    const cal = active.calibration_summary || {};
+    const calMode = cal.mode || (active.avg_cost_per_pct != null ? "provisional" : "empty");
+    const effCppRaw = calMode === "calibrated"
+      ? cal.calibrated_avg_cost_per_pct
+      : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
+    const effCpp = effCppRaw != null && Number(effCppRaw) > 0 ? Number(effCppRaw) : null;
+
+    const pricedEpsAsc = epDrops
+      .filter((ep) => ep.requests > 0 && Number(ep.drop_pct || 0) >= 0.05 && ep.cost_per_pct != null && Number(ep.cost_per_pct) > 0 && Number(ep.cost || 0) > 0)
+      .sort((a, b) => Number(a.end_ts) - Number(b.end_ts));
+    const isCalEp = (ep) => ep.calibration === "calibrated" || ep.calibration === "confirmed";
+    const lineEps = calMode === "calibrated"
+      ? pricedEpsAsc.filter(isCalEp)
+      : pricedEpsAsc;
+
+    const fullQuotaLineRaw = [];
+    let runCost = 0;
+    let runDrop = 0;
+    for (let i = 0; i < lineEps.length; i++) {
+      const ep = lineEps[i];
+      const sMs = Math.round(Number(ep.start_ts) * 1000);
+      const eMs = Math.round(Number(ep.end_ts) * 1000);
+      const segFull = Number(ep.cost_per_pct) * 100;
+      runCost += Number(ep.cost);
+      runDrop += Number(ep.drop_pct);
+      const cumFull = runDrop > 0 ? (runCost / runDrop) * 100 : segFull;
+      if (i === 0 && eMs > sMs) {
+        fullQuotaLineRaw.push({ ts: sMs, fullQuota: cumFull });
+      }
+      fullQuotaLineRaw.push({ ts: eMs, fullQuota: cumFull });
+    }
+
+    const fullQuotaSegPtsRaw = [];
+    for (const ep of pricedEpsAsc) {
+      if (Number(ep.drop_pct || 0) < 0.25) continue;
+      const sMs = Math.round(Number(ep.start_ts) * 1000);
+      const eMs = Math.round(Number(ep.end_ts) * 1000);
+      fullQuotaSegPtsRaw.push({
+        ts: Math.round((sMs + eMs) / 2),
+        endTs: eMs,
+        fullQuota: Number(ep.cost_per_pct) * 100,
+        isCal: isCalEp(ep),
+        isSmall: Boolean(ep.small_drop),
+        ep,
+      });
+    }
+
+    const pts = active.points || [];
+    const costCurveRaw = Array.isArray(active.cost_curve) ? active.cost_curve : [];
+    const minTs = pts.length ? Number(pts[0][0]) : 0;
+    const maxCurveTs = costCurveRaw.length ? Number(costCurveRaw[costCurveRaw.length - 1][0]) : 0;
+    const maxTs = Math.max(pts.length ? Number(pts[pts.length - 1][0]) : 0, maxCurveTs);
+    if (fullQuotaLineRaw.length === 1) {
+      const only = fullQuotaLineRaw[0];
+      if (minTs > 0 && only.ts > minTs + 1000) {
+        fullQuotaLineRaw.unshift({ ts: minTs, fullQuota: only.fullQuota });
+      }
+      if (maxTs > only.ts + 1000) {
+        fullQuotaLineRaw.push({ ts: maxTs, fullQuota: only.fullQuota });
+      }
+    } else if (fullQuotaLineRaw.length > 1) {
+      const lastFq = fullQuotaLineRaw[fullQuotaLineRaw.length - 1];
+      if (maxTs > lastFq.ts + 1000) {
+        fullQuotaLineRaw.push({ ts: maxTs, fullQuota: lastFq.fullQuota });
+      }
+    }
+
+    let maxFullCoreAll = 0;
+    for (const fp of fullQuotaLineRaw) {
+      if (fp.fullQuota > maxFullCoreAll) maxFullCoreAll = fp.fullQuota;
+    }
+    for (const sp of fullQuotaSegPtsRaw) {
+      if (!sp.isSmall && sp.fullQuota > maxFullCoreAll) maxFullCoreAll = sp.fullQuota;
+    }
+    let maxFullAxisAll = maxFullCoreAll;
+    for (const sp of fullQuotaSegPtsRaw) {
+      if (sp.isSmall && sp.fullQuota > maxFullAxisAll && sp.fullQuota <= maxFullCoreAll * 1.8) {
+        maxFullAxisAll = sp.fullQuota;
+      }
+    }
+    const useStackedFullPanel = fullQuotaLineRaw.length > 0 && maxFullAxisAll > 0;
+    const finalFullQuota = fullQuotaLineRaw.length
+      ? fullQuotaLineRaw[fullQuotaLineRaw.length - 1].fullQuota
+      : (effCpp ? effCpp * 100 : null);
+    return {
+      effCpp,
+      calMode,
+      fullQuotaLineRaw,
+      fullQuotaSegPtsRaw,
+      maxFullCoreAll,
+      maxFullAxisAll,
+      useStackedFullPanel,
+      finalFullQuota,
+    };
   }
 
   function formatReconPctPair(iv) {
@@ -4736,7 +4853,9 @@ export function createUsageDashboard(mount, adapter) {
   function renderReconcileSection(data) {
     const tr = t();
     const rc = tr.reconcile;
-    const recon = data.reconciliation || { snapshots_total: 0, local_snapshots: 0, peer_snapshots: 0, unaccounted_total: 0, series: [] };
+    const rawRecon = data.reconciliation;
+    const recon = getEffectiveReconcile(data);
+    const waitingFirstRecon = Boolean(rawRecon && rawRecon.omitted && !lastValidReconcile && state.loading);
     const seriesList = recon.series || [];
     const active = getActiveReconcileSeries(data);
     const devices = data.devices || [];
@@ -4776,7 +4895,13 @@ export function createUsageDashboard(mount, adapter) {
 
     let seriesSegHtml = "";
     let bodyHtml = "";
-    if (!active) {
+    if (waitingFirstRecon) {
+      bodyHtml = `
+        <div class="skeleton-wrap">
+          <div class="skel" style="height:36px"></div>
+          <div class="skel" style="height:348px"></div>
+        </div>`;
+    } else if (!active) {
       bodyHtml = `
         <div class="card recon-empty-card">
           <div class="recon-empty-title">${esc(rc.emptyNoSnapTitle)}</div>
@@ -5024,13 +5149,14 @@ export function createUsageDashboard(mount, adapter) {
 
       const hasQuietSpans = Array.isArray(active.quiet_spans) && active.quiet_spans.length > 0;
       const hasUnaccEp = (cal.unaccounted_count ?? active.unaccounted_count ?? 0) > 0;
-      const hasEstQuotaCurve = Boolean(effCpp && Number(effCpp) > 0 && Array.isArray(active.cost_curve) && active.cost_curve.length >= 2);
-      const effFullQuotaStr = effCpp && Number(effCpp) > 0
-        ? (Number(effCpp) * 100 >= 1000
-          ? `$${Math.round(Number(effCpp) * 100).toLocaleString("en-US")}`
-          : money(Number(effCpp) * 100, true))
+      const fqInfo = buildReconcileFullQuotaData(active);
+      const hasEstQuotaCurve = Boolean(fqInfo.effCpp && fqInfo.effCpp > 0 && Array.isArray(active.cost_curve) && active.cost_curve.length >= 2);
+      const effFullQuotaStr = fqInfo.finalFullQuota && fqInfo.finalFullQuota > 0
+        ? (fqInfo.finalFullQuota >= 1000
+          ? `$${Math.round(fqInfo.finalFullQuota).toLocaleString("en-US")}`
+          : money(fqInfo.finalFullQuota, true))
         : "";
-      const hasFullQuotaCurve = Boolean(effCpp && Number(effCpp) > 0);
+      const hasFullQuotaCurve = fqInfo.useStackedFullPanel;
 
       const subTab = state.reconcileSubTab === "table" ? "table" : "chart";
       const chartCardHtml = `
@@ -5157,10 +5283,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function renderReconcileChartCanvas() {
-    if (reconActiveDragCleanup) {
-      reconActiveDragCleanup();
-      reconActiveDragCleanup = null;
-    }
+    cancelPendingChartWork({ abortDrag: true });
     const stage = mount.querySelector("#reconcile-chart-stage");
     const brushStage = mount.querySelector("#reconcile-brush-stage");
     const zoomPill = mount.querySelector("#reconcile-zoom-pill");
@@ -5183,12 +5306,13 @@ export function createUsageDashboard(mount, adapter) {
     const costCurveRaw = Array.isArray(active.cost_curve) ? active.cost_curve : [];
     const quietSpans = Array.isArray(active.quiet_spans) ? active.quiet_spans : [];
     const windowStarts = Array.isArray(active.window_starts) ? active.window_starts : [];
-    const cal = active.calibration_summary || {};
-    const calMode = cal.mode || (active.avg_cost_per_pct != null ? "provisional" : "empty");
-    const effCppRaw = calMode === "calibrated"
-      ? cal.calibrated_avg_cost_per_pct
-      : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
-    const effCpp = effCppRaw != null && Number(effCppRaw) > 0 ? Number(effCppRaw) : null;
+    const fqData = buildReconcileFullQuotaData(active);
+    const effCpp = fqData.effCpp;
+    const fullQuotaLineRaw = fqData.fullQuotaLineRaw;
+    const fullQuotaSegPtsRaw = fqData.fullQuotaSegPtsRaw;
+    const maxFullCoreAll = fqData.maxFullCoreAll;
+    const maxFullAxisAll = fqData.maxFullAxisAll;
+    const useStackedFullPanel = fqData.useStackedFullPanel;
 
     let maxCurveCost = 0;
     for (const cp of costCurveRaw) {
@@ -5199,40 +5323,6 @@ export function createUsageDashboard(mount, adapter) {
       for (const iv of epDrops) {
         const cv = Number(iv.cost || 0);
         if (cv > maxCurveCost) maxCurveCost = cv;
-      }
-    }
-
-    // Build chronological implied full-window equivalent dollar quota curve (cumulative convergence + per-segment markers)
-    const pricedEpsAsc = epDrops
-      .filter((ep) => ep.requests > 0 && Number(ep.drop_pct || 0) >= 0.05 && ep.cost_per_pct != null && Number(ep.cost_per_pct) > 0 && Number(ep.cost || 0) > 0)
-      .sort((a, b) => Number(a.end_ts) - Number(b.end_ts));
-    const fullQuotaLineRaw = [];
-    const fullQuotaSegPtsRaw = [];
-    let runCostAll = 0;
-    let runDropAll = 0;
-    for (let i = 0; i < pricedEpsAsc.length; i++) {
-      const ep = pricedEpsAsc[i];
-      const sMs = Math.round(Number(ep.start_ts) * 1000);
-      const eMs = Math.round(Number(ep.end_ts) * 1000);
-      const segFull = Number(ep.cost_per_pct) * 100;
-      const isCal = ep.calibration === "calibrated" || ep.calibration === "confirmed";
-      const isSmall = Boolean(ep.small_drop);
-      runCostAll += Number(ep.cost);
-      runDropAll += Number(ep.drop_pct);
-      const cumFull = runDropAll > 0 ? (runCostAll / runDropAll) * 100 : segFull;
-      if (i === 0 && eMs > sMs) {
-        fullQuotaLineRaw.push({ ts: sMs, fullQuota: cumFull });
-      }
-      fullQuotaLineRaw.push({ ts: eMs, fullQuota: cumFull });
-      if (Number(ep.drop_pct || 0) >= 0.25) {
-        fullQuotaSegPtsRaw.push({
-          ts: Math.round((sMs + eMs) / 2),
-          endTs: eMs,
-          fullQuota: segFull,
-          isCal,
-          isSmall,
-          ep,
-        });
       }
     }
 
@@ -5279,12 +5369,6 @@ export function createUsageDashboard(mount, adapter) {
     const minTs = Number(pts[0][0]);
     const maxCurveTs = costCurveRaw.length ? Number(costCurveRaw[costCurveRaw.length - 1][0]) : 0;
     const maxTs = Math.max(Number(pts[pts.length - 1][0]), maxCurveTs);
-    if (fullQuotaLineRaw.length) {
-      const lastFq = fullQuotaLineRaw[fullQuotaLineRaw.length - 1];
-      if (maxTs > lastFq.ts + 1000) {
-        fullQuotaLineRaw.push({ ts: maxTs, fullQuota: lastFq.fullQuota });
-      }
-    }
 
     // Pre-group cost curve segments once for O(log N) evaluation & fallback rendering
     const costRawSegments = [];
@@ -5305,27 +5389,12 @@ export function createUsageDashboard(mount, adapter) {
       if (curArr.length) costRawSegments.push(curArr);
     }
 
-    // Full-range bounds for implied full-window dollar quota (lower panel)
-    let maxFullCoreAll = 0;
-    for (const fp of fullQuotaLineRaw) {
-      if (fp.fullQuota > maxFullCoreAll) maxFullCoreAll = fp.fullQuota;
-    }
-    for (const sp of fullQuotaSegPtsRaw) {
-      if (!sp.isSmall && sp.fullQuota > maxFullCoreAll) maxFullCoreAll = sp.fullQuota;
-    }
-    let maxFullAxisAll = maxFullCoreAll;
-    for (const sp of fullQuotaSegPtsRaw) {
-      if (sp.isSmall && sp.fullQuota > maxFullAxisAll && sp.fullQuota <= maxFullCoreAll * 1.8) {
-        maxFullAxisAll = sp.fullQuota;
-      }
-    }
-    const useStackedFullPanel = fullQuotaLineRaw.length > 0 && maxFullAxisAll > 0;
     const fallbackCostAxisBase = !useStackedFullPanel && maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null;
     const fullQuotaAxisMini = computeQuotaYAxis(pts, []);
 
     stage.classList.toggle("is-stacked", useStackedFullPanel);
     const rect = stage.getBoundingClientRect();
-    const W = Math.max(320, Math.round(rect.width || 640));
+    const W = Math.max(220, Math.round(rect.width || 640));
     const H = Math.max(useStackedFullPanel ? 296 : 210, Math.round(rect.height || (useStackedFullPanel ? 304 : 226)));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -5365,8 +5434,12 @@ export function createUsageDashboard(mount, adapter) {
       const d2 = new Date(eMs);
       const p2 = (n) => String(n).padStart(2, "0");
       const sameDay = d1.getFullYear() === d2.getFullYear() && d1.getMonth() === d2.getMonth() && d1.getDate() === d2.getDate();
-      const t1 = `${p2(d1.getHours())}:${p2(d1.getMinutes())}`;
-      const t2 = `${p2(d2.getHours())}:${p2(d2.getMinutes())}`;
+      const showSec = Math.abs(eMs - sMs) < 120_000;
+      const fmtClock = (d) => showSec
+        ? `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`
+        : `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+      const t1 = fmtClock(d1);
+      const t2 = fmtClock(d2);
       if (sameDay) return `${t1}–${t2}`;
       return `${p2(d1.getMonth() + 1)}-${p2(d1.getDate())} ${t1}–${p2(d2.getMonth() + 1)}-${p2(d2.getDate())} ${t2}`;
     };
@@ -5385,10 +5458,11 @@ export function createUsageDashboard(mount, adapter) {
       c2d.closePath();
     };
 
-    // Pure time-domain evaluators (independent of current zoom)
+    // Pure time-domain evaluators (iterate segments in reverse so a shared reset boundary prefers the NEW post-reset window!)
     const evalCostAt = (tsMs) => {
       if (!costRawSegments.length) return null;
-      for (const seg of costRawSegments) {
+      for (let si = costRawSegments.length - 1; si >= 0; si--) {
+        const seg = costRawSegments[si];
         const s0 = seg[0].ts;
         const s1 = seg[seg.length - 1].ts;
         if (tsMs < s0 - 1 || tsMs > s1 + 1) continue;
@@ -5434,7 +5508,8 @@ export function createUsageDashboard(mount, adapter) {
 
     const evalEstQuotaAt = (tsMs) => {
       if (!estRawSegments.length) return null;
-      for (const seg of estRawSegments) {
+      for (let si = estRawSegments.length - 1; si >= 0; si--) {
+        const seg = estRawSegments[si];
         const s0 = seg[0].ts;
         const s1 = seg[seg.length - 1].ts;
         if (tsMs < s0 - 1 || tsMs > s1 + 1) continue;
@@ -5725,19 +5800,22 @@ export function createUsageDashboard(mount, adapter) {
       // Show crisp inline edge timestamps while actively dragging
       if (brushActiveMode) {
         const p2 = (n) => String(n).padStart(2, "0");
-        const fmtHm = (ms) => {
+        const multiDayBrush = fullSpanMs > 24 * 3600 * 1000;
+        const subTwoMin = view.spanMs < 120_000;
+        const fmtEdge = (ms) => {
           const d = new Date(ms);
-          return `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+          const hm = subTwoMin
+            ? `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`
+            : `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+          return multiDayBrush ? `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${hm}` : hm;
         };
-        const lblL = fmtHm(view.domainStart);
-        const lblR = fmtHm(view.domainEnd);
+        const lblL = fmtEdge(view.domainStart);
+        const lblR = fmtEdge(view.domainEnd);
         bctx.font = "600 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
         bctx.textBaseline = "middle";
-        const drawTag = (txt, anchorX, preferRight) => {
+        const drawTagAt = (txt, txRaw) => {
           const tw = bctx.measureText(txt).width + 8;
-          let tx = preferRight ? anchorX + 8 : anchorX - 8 - tw;
-          if (tx < bx + 2) tx = anchorX + 8;
-          if (tx + tw > bx + bw - 2) tx = anchorX - 8 - tw;
+          const tx = Math.max(bx + 2, Math.min(bx + bw - 2 - tw, txRaw));
           drawRoundRect(bctx, tx, by + bh / 2 - 8, tw, 16, 4);
           bctx.fillStyle = dark ? "rgba(15, 23, 42, 0.90)" : "rgba(255, 255, 255, 0.92)";
           bctx.fill();
@@ -5748,11 +5826,23 @@ export function createUsageDashboard(mount, adapter) {
           bctx.textAlign = "center";
           bctx.fillText(txt, tx + tw / 2, by + bh / 2 + 0.5);
         };
-        if (selX1 - selX0 >= 94) {
-          drawTag(lblL, selX0, true);
-          drawTag(lblR, selX1, false);
+        const twL = bctx.measureText(lblL).width + 8;
+        const twR = bctx.measureText(lblR).width + 8;
+        if (selX1 - selX0 >= twL + twR + 24) {
+          drawTagAt(lblL, selX0 + 8);
+          drawTagAt(lblR, selX1 - 8 - twR);
         } else {
-          drawTag(`${lblL}–${lblR}`, (selX0 + selX1) / 2, true);
+          const combined = `${lblL}–${lblR}`;
+          const twC = bctx.measureText(combined).width + 8;
+          const spaceRight = (bx + bw - 2) - (selX1 + 8);
+          const spaceLeft = (selX0 - 8) - (bx + 2);
+          if (spaceRight >= twC) {
+            drawTagAt(combined, selX1 + 8);
+          } else if (spaceLeft >= twC) {
+            drawTagAt(combined, selX0 - 8 - twC);
+          } else {
+            drawTagAt(combined, (selX0 + selX1) / 2 - twC / 2);
+          }
         }
       }
     };
@@ -5810,9 +5900,10 @@ export function createUsageDashboard(mount, adapter) {
             visMaxCore = sp.fullQuota;
           }
         }
-        let visMaxRaw = visMaxCore > 0 ? visMaxCore : maxFullAxisAll;
+        const baseCore = visMaxCore > 0 ? visMaxCore : maxFullCoreAll;
+        let visMaxRaw = baseCore > 0 ? baseCore : maxFullAxisAll;
         for (const sp of fullQuotaSegPtsRaw) {
-          if (sp.ts >= domainStart && sp.ts <= domainEnd && sp.isSmall && sp.fullQuota > visMaxRaw && sp.fullQuota <= visMaxRaw * 1.8) {
+          if (sp.ts >= domainStart && sp.ts <= domainEnd && sp.isSmall && sp.fullQuota > visMaxRaw && sp.fullQuota <= baseCore * 1.8) {
             visMaxRaw = sp.fullQuota;
           }
         }
@@ -5829,44 +5920,59 @@ export function createUsageDashboard(mount, adapter) {
       ctx.clearRect(0, 0, W, H);
       if (!mainBrushDragging) octx.clearRect(0, 0, W, H);
 
-      // 1. Quiet-gap vertical bands across upper (and lower) panels
-      for (const qs of quietSpans) {
-        const sMs = Number(qs[0]);
-        const eMs = Number(qs[1]);
-        if (eMs < domainStart || sMs > domainEnd) continue;
-        const x1 = Math.max(padL, Math.min(W - padR, xOf(sMs)));
-        const x2 = Math.max(padL, Math.min(W - padR, xOf(eMs)));
-        const qw = Math.max(2, x2 - x1);
-        ctx.fillStyle = quietFill;
-        ctx.fillRect(x1, topY, qw, topH);
-        ctx.fillStyle = quietBorder;
-        ctx.fillRect(x1, topY, qw, 2);
-        if (useStackedFullPanel) {
-          ctx.fillStyle = quietFill;
-          ctx.fillRect(x1, botY, qw, botH);
-        }
-      }
-
-      // 2. Episode hit-boxes & unaccounted vertical highlight bands
+      // 1 & 2. Quiet-gap bands + Episode hit-boxes & unaccounted vertical highlight bands (clipped to plot bounds)
       const epBoxes = [];
+      const unaccDraws = [];
       for (const iv of epDrops) {
         const startMs = Number(iv.start_ts) * 1000;
         const endMs = Number(iv.end_ts) * 1000;
         if (endMs < domainStart || startMs > domainEnd) continue;
-        const x1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
-        const x2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
-        const bw = Math.max(6, x2 - x1);
+        const rawX1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
+        const rawX2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
+        const rawW = rawX2 - rawX1;
+        const bw = Math.min(plotW, Math.max(6, rawW));
+        const cx = (rawX1 + rawX2) / 2;
+        const bx0 = Math.max(padL, Math.min(W - padR - bw, cx - bw / 2));
+        const bx1 = Math.min(W - padR, bx0 + bw);
         if (iv.status === "unaccounted" || iv.calibration === "unaccounted") {
-          ctx.fillStyle = unaccBarFill;
-          ctx.fillRect(x1, topY, bw, topH);
-          ctx.fillStyle = unaccBarStroke;
-          ctx.fillRect(x1, topY, bw, 2.5);
-          if (useStackedFullPanel) {
-            ctx.fillStyle = unaccBarFill;
-            ctx.fillRect(x1, botY, bw, botH);
+          unaccDraws.push({ x0: bx0, w: Math.max(2, bx1 - bx0) });
+        }
+        epBoxes.push({ x0: bx0, x1: bx1, iv });
+      }
+
+      const drawPlotBands = (yTopBand, hBand, withTopEdge) => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, yTopBand, plotW, hBand);
+        ctx.clip();
+        for (const qs of quietSpans) {
+          const sMs = Number(qs[0]);
+          const eMs = Number(qs[1]);
+          if (eMs < domainStart || sMs > domainEnd) continue;
+          const x1 = Math.max(padL, Math.min(W - padR, xOf(sMs)));
+          const x2 = Math.max(padL, Math.min(W - padR, xOf(eMs)));
+          const qw = Math.min(W - padR - x1, Math.max(2, x2 - x1));
+          if (qw <= 0) continue;
+          ctx.fillStyle = quietFill;
+          ctx.fillRect(x1, yTopBand, qw, hBand);
+          if (withTopEdge) {
+            ctx.fillStyle = quietBorder;
+            ctx.fillRect(x1, yTopBand, qw, 2);
           }
         }
-        epBoxes.push({ x0: x1, x1: x1 + bw, iv });
+        for (const ub of unaccDraws) {
+          ctx.fillStyle = unaccBarFill;
+          ctx.fillRect(ub.x0, yTopBand, ub.w, hBand);
+          if (withTopEdge) {
+            ctx.fillStyle = unaccBarStroke;
+            ctx.fillRect(ub.x0, yTopBand, ub.w, 2.5);
+          }
+        }
+        ctx.restore();
+      };
+      drawPlotBands(topY, topH, true);
+      if (useStackedFullPanel) {
+        drawPlotBands(botY, botH, false);
       }
 
       // 3. Upper Panel grid & Left Quota % Y ticks
@@ -6096,6 +6202,12 @@ export function createUsageDashboard(mount, adapter) {
           ctx.lineJoin = "round";
           ctx.lineCap = "round";
           ctx.stroke();
+        } else if (fullQuotaLine.length === 1) {
+          const onlyPt = fullQuotaLine[0];
+          ctx.beginPath();
+          ctx.arc(onlyPt.x, onlyPt.y, 4, 0, Math.PI * 2);
+          ctx.fillStyle = costLineColor;
+          ctx.fill();
         }
         ctx.restore();
 
@@ -6130,15 +6242,19 @@ export function createUsageDashboard(mount, adapter) {
 
       // Shared Bottom X-axis ticks for the active viewport
       const tickCount = Math.min(5, Math.max(2, Math.floor(plotW / 120)));
+      const reconTickTimes = [];
+      for (let i = 0; i <= tickCount; i++) {
+        reconTickTimes.push(domainStart + spanMs * (i / tickCount));
+      }
+      const reconTickLabels = formatAxisTickLabels(reconTickTimes, spanMs);
       ctx.fillStyle = axisColor;
       ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.textBaseline = "top";
       for (let i = 0; i <= tickCount; i++) {
         const frac = i / tickCount;
-        const tMs = domainStart + spanMs * frac;
         const x = padL + plotW * frac;
         ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center";
-        ctx.fillText(formatAxisTime(tMs, spanMs), x, fullPlotBottom + 7);
+        ctx.fillText(reconTickLabels[i], x, fullPlotBottom + 7);
       }
 
       view = {
@@ -6181,9 +6297,10 @@ export function createUsageDashboard(mount, adapter) {
     };
 
     const scheduleDrawView = () => {
-      if (reconBrushRafId) return;
+      if (reconBrushRafId || !canvas.isConnected) return;
       reconBrushRafId = requestAnimationFrame(() => {
         reconBrushRafId = 0;
+        if (!canvas.isConnected) return;
         drawView();
       });
     };
@@ -6196,7 +6313,8 @@ export function createUsageDashboard(mount, adapter) {
       const hitBrushMode = (mx) => {
         const dL = Math.abs(mx - view.selX0);
         const dR = Math.abs(mx - view.selX1);
-        const hitTol = 11;
+        const selW = Math.max(0, view.selX1 - view.selX0);
+        const hitTol = view.isZoomed ? Math.min(11, Math.max(4, Math.floor(selW / 4))) : 11;
         if (dL <= hitTol && dR <= hitTol) return dL <= dR ? "left" : "right";
         if (dL <= hitTol) return "left";
         if (dR <= hitTol) return "right";
@@ -6245,6 +6363,9 @@ export function createUsageDashboard(mount, adapter) {
 
         const mode = hitBrushMode(downX);
         brushActiveMode = mode;
+        reconDragActive = true;
+        const pointerId = ev.pointerId;
+        try { brushCanvas.setPointerCapture(pointerId); } catch {}
         const origStart = view.domainStart;
         const origEnd = view.domainEnd;
         const origWidth = origEnd - origStart;
@@ -6256,6 +6377,10 @@ export function createUsageDashboard(mount, adapter) {
         drawBrushCurtain();
 
         const onMove = (me) => {
+          if (me.buttons === 0) {
+            cleanup(false);
+            return;
+          }
           const b = brushCanvas.getBoundingClientRect();
           const curX = Math.max(padL, Math.min(W - padR, me.clientX - b.left));
           if (Math.abs(me.clientX - ev.clientX) >= 3) moved = true;
@@ -6285,35 +6410,41 @@ export function createUsageDashboard(mount, adapter) {
           scheduleDrawView();
         };
 
-        const cleanup = () => {
+        const cleanup = (aborted = false) => {
           window.removeEventListener("pointermove", onMove, true);
           window.removeEventListener("pointerup", onUp, true);
-          window.removeEventListener("pointercancel", onUp, true);
+          window.removeEventListener("pointercancel", onCancel, true);
+          try { brushCanvas.releasePointerCapture(pointerId); } catch {}
           if (reconActiveDragCleanup === cleanup) reconActiveDragCleanup = null;
-          if (mode === "new" && !moved && view.isZoomed) {
-            // Single click outside window centers current zoomed window on clicked point
-            let ns = anchorMs - origWidth / 2;
-            let ne = anchorMs + origWidth / 2;
-            if (ns < fullStartMs) {
-              ns = fullStartMs;
-              ne = fullStartMs + origWidth;
-            }
-            if (ne > fullEndMs) {
-              ne = fullEndMs;
-              ns = fullEndMs - origWidth;
-            }
-            setZoomWindow(ns, ne);
-          }
           brushActiveMode = "";
+          reconDragActive = false;
           brushCanvas.style.cursor = "default";
-          scheduleDrawView();
+          if (!aborted) {
+            if (mode === "new" && !moved && view.isZoomed) {
+              // Single click outside window centers current zoomed window on clicked point
+              let ns = anchorMs - origWidth / 2;
+              let ne = anchorMs + origWidth / 2;
+              if (ns < fullStartMs) {
+                ns = fullStartMs;
+                ne = fullStartMs + origWidth;
+              }
+              if (ne > fullEndMs) {
+                ne = fullEndMs;
+                ns = fullEndMs - origWidth;
+              }
+              setZoomWindow(ns, ne);
+            }
+            if (canvas.isConnected) scheduleDrawView();
+            setTimeout(drainDeferredUpdates, 0);
+          }
         };
-        const onUp = () => cleanup();
+        const onUp = () => cleanup(false);
+        const onCancel = () => cleanup(true);
 
         reconActiveDragCleanup = cleanup;
         window.addEventListener("pointermove", onMove, true);
         window.addEventListener("pointerup", onUp, true);
-        window.addEventListener("pointercancel", onUp, true);
+        window.addEventListener("pointercancel", onCancel, true);
       };
     }
 
@@ -6384,8 +6515,15 @@ export function createUsageDashboard(mount, adapter) {
       ev.preventDefault();
       let curX = downX;
       mainBrushDragging = false;
+      reconDragActive = true;
+      const pointerId = ev.pointerId;
+      try { overlay.setPointerCapture(pointerId); } catch {}
 
       const onMove = (me) => {
+        if (me.buttons === 0) {
+          cleanup(false);
+          return;
+        }
         const b = overlay.getBoundingClientRect();
         curX = Math.max(padL, Math.min(W - padR, me.clientX - b.left));
         if (!mainBrushDragging && Math.abs(curX - downX) >= 8) {
@@ -6398,35 +6536,41 @@ export function createUsageDashboard(mount, adapter) {
         }
       };
 
-      const cleanup = () => {
+      const cleanup = (aborted = false) => {
         window.removeEventListener("pointermove", onMove, true);
         window.removeEventListener("pointerup", onUp, true);
-        window.removeEventListener("pointercancel", onUp, true);
+        window.removeEventListener("pointercancel", onCancel, true);
+        try { overlay.releasePointerCapture(pointerId); } catch {}
         if (reconActiveDragCleanup === cleanup) reconActiveDragCleanup = null;
         const wasDrag = mainBrushDragging;
         mainBrushDragging = false;
+        reconDragActive = false;
         overlay.style.cursor = "";
         octx.clearRect(0, 0, W, H);
-        if (wasDrag && Math.abs(curX - downX) >= 10) {
-          const lx = Math.min(downX, curX);
-          const rx = Math.max(downX, curX);
-          const tA = view.domainStart + ((lx - padL) / plotW) * view.spanMs;
-          const tB = view.domainStart + ((rx - padL) / plotW) * view.spanMs;
-          setZoomWindow(tA, tB);
-          scheduleDrawView();
+        if (!aborted) {
+          if (wasDrag && Math.abs(curX - downX) >= 10) {
+            const lx = Math.min(downX, curX);
+            const rx = Math.max(downX, curX);
+            const tA = view.domainStart + ((lx - padL) / plotW) * view.spanMs;
+            const tB = view.domainStart + ((rx - padL) / plotW) * view.spanMs;
+            setZoomWindow(tA, tB);
+            if (canvas.isConnected) scheduleDrawView();
+          }
+          setTimeout(drainDeferredUpdates, 0);
         }
       };
-      const onUp = () => cleanup();
+      const onUp = () => cleanup(false);
+      const onCancel = () => cleanup(true);
 
       reconActiveDragCleanup = cleanup;
       window.addEventListener("pointermove", onMove, true);
       window.addEventListener("pointerup", onUp, true);
-      window.addEventListener("pointercancel", onUp, true);
+      window.addEventListener("pointercancel", onCancel, true);
     };
 
     // Synchronized Interactive Hover across both Upper & Lower panels (RAF-throttled)
     const drawReconHover = (clientX, clientY) => {
-      if (mainBrushDragging || brushActiveMode) return;
+      if (!overlay.isConnected || mainBrushDragging || brushActiveMode) return;
       const box = overlay.getBoundingClientRect();
       const mx = clientX - box.left;
       const my = clientY - box.top;
@@ -6446,12 +6590,14 @@ export function createUsageDashboard(mount, adapter) {
           nearest = p;
         }
       }
+      const beforeFirstSnap = pxPts.length > 0 && cursorTs < pxPts[0].ts - 1000;
       const pastLastSnap = pxPts.length > 0 && cursorTs > pxPts[pxPts.length - 1].ts + 1000;
+      const outsideSnapRange = beforeFirstSnap || pastLastSnap;
       const inViewSnap = Boolean(nearest) && nearest.x >= padL - 2 && nearest.x <= W - padR + 2 && bestDist <= 18;
-      const snapToPoint = inViewSnap && !pastLastSnap;
+      const snapToPoint = inViewSnap && !outsideSnapRange;
       const hoverX = snapToPoint ? nearest.x : mx;
       const hoverTs = snapToPoint ? nearest.ts : cursorTs;
-      const hoverPct = snapToPoint ? nearest.pct : (pastLastSnap ? null : (evalQuotaAt(cursorTs) ?? (nearest ? nearest.pct : null)));
+      const hoverPct = snapToPoint ? nearest.pct : (outsideSnapRange ? null : (evalQuotaAt(cursorTs) ?? (nearest ? nearest.pct : null)));
       const hoverY = hoverPct != null ? (snapToPoint ? nearest.y : yPct(hoverPct)) : null;
       const hoveredEp = epBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
       const cumCostVal = snapToPoint
@@ -6920,6 +7066,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function render() {
+    cancelPendingChartWork({ abortDrag: true });
     hideTooltip();
     const tr = t();
     if (!state.data) {
@@ -6970,7 +7117,8 @@ export function createUsageDashboard(mount, adapter) {
     const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
     const devices = data.devices || [];
     const hasMultiDevices = devices.length > 1;
-    const unaccTotal = (data.reconciliation && (data.reconciliation.unaccounted_episodes_total ?? data.reconciliation.unaccounted_total)) || 0;
+    const effReconForBadge = getEffectiveReconcile(data);
+    const unaccTotal = (effReconForBadge && (effReconForBadge.unaccounted_episodes_total ?? effReconForBadge.unaccounted_total)) || 0;
 
     const pageBodyHtml = state.activeTab === "settings"
       ? renderSettingsSection()
@@ -7076,14 +7224,23 @@ export function createUsageDashboard(mount, adapter) {
     }
     bindEvents();
 
-    // Observe chart container resize on Overview and Reconcile pages
+    // Observe chart container resize on Overview and Reconcile pages (ignore no-op initial observe callback)
     if (resizeObserver) resizeObserver.disconnect();
     if (state.activeTab === "overview" || state.activeTab === "reconcile") {
       const stageSel = state.activeTab === "overview" ? "#usage-chart-stage" : "#reconcile-chart-stage";
       const drawFn = state.activeTab === "overview" ? renderChartCanvas : renderReconcileChartCanvas;
       const stage = mount.querySelector(stageSel);
       if (stage && typeof ResizeObserver !== "undefined") {
+        let lastW = Math.round(stage.getBoundingClientRect().width);
+        let lastH = Math.round(stage.getBoundingClientRect().height);
         resizeObserver = new ResizeObserver(() => {
+          if (!stage.isConnected) return;
+          const r = stage.getBoundingClientRect();
+          const nw = Math.round(r.width);
+          const nh = Math.round(r.height);
+          if (nw <= 0 || (nw === lastW && nh === lastH)) return;
+          lastW = nw;
+          lastH = nh;
           clearTimeout(chartRenderTimer);
           chartRenderTimer = setTimeout(drawFn, 32);
         });
@@ -7230,6 +7387,7 @@ export function createUsageDashboard(mount, adapter) {
 
   function updateAnalyticsOnly() {
     if (!state.data) return;
+    cancelPendingChartWork({ abortDrag: false });
     hideTooltip();
     const oldCard = mount.querySelector(".analytics-card");
     if (!oldCard) {
@@ -7245,7 +7403,16 @@ export function createUsageDashboard(mount, adapter) {
     if (resizeObserver) resizeObserver.disconnect();
     const stage = mount.querySelector("#usage-chart-stage");
     if (stage && typeof ResizeObserver !== "undefined") {
+      let lastW = Math.round(stage.getBoundingClientRect().width);
+      let lastH = Math.round(stage.getBoundingClientRect().height);
       resizeObserver = new ResizeObserver(() => {
+        if (!stage.isConnected) return;
+        const r = stage.getBoundingClientRect();
+        const nw = Math.round(r.width);
+        const nh = Math.round(r.height);
+        if (nw <= 0 || (nw === lastW && nh === lastH)) return;
+        lastW = nw;
+        lastH = nh;
         clearTimeout(chartRenderTimer);
         chartRenderTimer = setTimeout(renderChartCanvas, 32);
       });
@@ -7254,8 +7421,8 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function syncSpeedKpiSelection() {
-    mount.querySelectorAll("[data-model-item], [data-speed-model], [data-cache-model]").forEach((btn) => {
-      const m = btn.getAttribute("data-model-item") || btn.getAttribute("data-speed-model") || btn.getAttribute("data-cache-model");
+    mount.querySelectorAll("[data-model-item]").forEach((btn) => {
+      const m = btn.getAttribute("data-model-item");
       btn.classList.toggle("selected", Boolean(m && state.selectedSeries === m));
     });
   }
@@ -7424,6 +7591,13 @@ export function createUsageDashboard(mount, adapter) {
               return;
             }
           }
+          if (next === "reconcile" && (!state.data?.reconciliation || state.data.reconciliation.omitted)) {
+            state.loading = true;
+            render();
+            window.scrollTo(0, 0);
+            void refresh({ keepScroll: false });
+            return;
+          }
           render();
           window.scrollTo(0, 0);
           if (prevTab === "settings" && next !== "settings") {
@@ -7551,7 +7725,8 @@ export function createUsageDashboard(mount, adapter) {
 
     const searchEl = mount.querySelector("#usage-search");
     if (searchEl) {
-      searchEl.addEventListener("input", () => {
+      let searchComposing = false;
+      const applySearchInput = () => {
         state.search = searchEl.value;
         state.page = 1;
         state.fetchOffset = 0;
@@ -7566,6 +7741,17 @@ export function createUsageDashboard(mount, adapter) {
           }, 180);
         }
         render();
+      };
+      searchEl.addEventListener("compositionstart", () => {
+        searchComposing = true;
+      });
+      searchEl.addEventListener("compositionend", () => {
+        searchComposing = false;
+        applySearchInput();
+      });
+      searchEl.addEventListener("input", (ev) => {
+        if (searchComposing || ev.isComposing) return;
+        applySearchInput();
       });
       searchEl.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") searchEl.blur();
@@ -7620,7 +7806,14 @@ export function createUsageDashboard(mount, adapter) {
       const scheduleCommit = () => {
         const val = inputEl.value;
         if (isPointerDown) {
-          pendingBlurCommit = () => commitRowsPerPageValue(val, null, opts);
+          const parsed = parseInt(String(val || "").trim(), 10);
+          const patch = Number.isFinite(parsed) && parsed >= 1
+            ? { rows_per_page: Math.min(500, Math.max(1, parsed)) }
+            : null;
+          pendingBlurCommit = {
+            patch,
+            run: () => commitRowsPerPageValue(val, null, opts),
+          };
         } else {
           commitRowsPerPageValue(val, inputEl, opts);
         }
@@ -7690,17 +7883,27 @@ export function createUsageDashboard(mount, adapter) {
     const bindTextSetting = (sel, key, fallback = "") => {
       const el = mount.querySelector(sel);
       if (!el) return;
-      const commit = () => {
-        const cleaned = key === "drive_sync_folder"
+      const cleanVal = () => (
+        key === "drive_sync_folder"
           ? (el.value.replace(/[\\/:\r\n\t]+/g, "").trim().slice(0, 64) || fallback)
-          : el.value.trim().slice(0, 48);
+          : el.value.trim().slice(0, 48)
+      );
+      const commit = () => {
+        const cleaned = cleanVal();
         if (el.isConnected) el.value = cleaned;
         if (cleaned === (state.settings[key] || "")) return;
         void updateSettings({ [key]: cleaned });
       };
       el.addEventListener("change", () => {
-        if (isPointerDown) pendingBlurCommit = commit;
-        else commit();
+        if (isPointerDown) {
+          const cleaned = cleanVal();
+          pendingBlurCommit = {
+            patch: cleaned !== (state.settings[key] || "") ? { [key]: cleaned } : null,
+            run: commit,
+          };
+        } else {
+          commit();
+        }
       });
       el.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
@@ -7754,10 +7957,7 @@ export function createUsageDashboard(mount, adapter) {
       btn.addEventListener("click", () => {
         const tab = btn.getAttribute("data-recon-subtab");
         if ((tab === "chart" || tab === "table") && tab !== state.reconcileSubTab) {
-          if (reconActiveDragCleanup) {
-            reconActiveDragCleanup();
-            reconActiveDragCleanup = null;
-          }
+          cancelPendingChartWork({ abortDrag: true });
           hideTooltip();
           state.reconcileSubTab = tab;
           render();
@@ -7814,8 +8014,26 @@ export function createUsageDashboard(mount, adapter) {
     if (pendingBlurCommit) {
       setTimeout(flushPendingBlurCommit, 0);
     }
+    setTimeout(drainDeferredUpdates, 0);
+  };
+  const onWindowBlur = () => {
+    const wasDown = isPointerDown;
+    isPointerDown = false;
+    if (reconActiveDragCleanup) {
+      const fn = reconActiveDragCleanup;
+      reconActiveDragCleanup = null;
+      fn(true);
+    }
+    if (wasDown && pendingBlurCommit) {
+      setTimeout(flushPendingBlurCommit, 0);
+    }
+    setTimeout(drainDeferredUpdates, 0);
+  };
+  const onMountFocusOut = () => {
+    setTimeout(drainDeferredUpdates, 0);
   };
   mount.addEventListener("pointerdown", onMountPointerDown, true);
+  mount.addEventListener("focusout", onMountFocusOut, true);
 
   // Global Left/Right arrow-key pagination on the Requests page (registered once)
   const onWindowKeyDown = (ev) => {
@@ -7855,6 +8073,8 @@ export function createUsageDashboard(mount, adapter) {
       scheduleAutoRefresh();
       scheduleMultiDeviceTimer();
     } else {
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
       clearTimeout(multiDeviceTimer);
       multiDeviceTimer = null;
     }
@@ -7870,6 +8090,7 @@ export function createUsageDashboard(mount, adapter) {
   if (typeof window !== "undefined") {
     window.addEventListener("pointerup", onWindowPointerUp, true);
     window.addEventListener("pointercancel", onWindowPointerUp, true);
+    window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onWindowKeyDown);
     window.addEventListener("focus", onWindowFocus);
   }
@@ -7879,26 +8100,21 @@ export function createUsageDashboard(mount, adapter) {
     clearTimeout(pageFetchTimer);
     clearTimeout(autoRefreshTimer);
     clearTimeout(multiDeviceTimer);
-    clearTimeout(chartRenderTimer);
     clearTimeout(searchTimer);
-    if (hoverRafId) cancelAnimationFrame(hoverRafId);
-    if (reconHoverRafId) cancelAnimationFrame(reconHoverRafId);
-    if (reconBrushRafId) cancelAnimationFrame(reconBrushRafId);
-    if (reconActiveDragCleanup) {
-      reconActiveDragCleanup();
-      reconActiveDragCleanup = null;
-    }
+    cancelPendingChartWork({ abortDrag: true });
     if (resizeObserver) resizeObserver.disconnect();
     if (darkMediaQuery && onDarkMediaChange && darkMediaQuery.removeEventListener) {
       try { darkMediaQuery.removeEventListener("change", onDarkMediaChange); } catch {}
     }
     mount.removeEventListener("pointerdown", onMountPointerDown, true);
+    mount.removeEventListener("focusout", onMountFocusOut, true);
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
     if (typeof window !== "undefined") {
       window.removeEventListener("pointerup", onWindowPointerUp, true);
       window.removeEventListener("pointercancel", onWindowPointerUp, true);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onWindowKeyDown);
       window.removeEventListener("focus", onWindowFocus);
     }

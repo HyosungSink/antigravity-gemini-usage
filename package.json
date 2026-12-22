@@ -13,7 +13,7 @@
     "ui:install": "npm --prefix ui install",
     "build": "node scripts/build_ui.mjs",
     "test": "python3 -m unittest discover -s tests -v",
-    "lint:syntax": "node --check scripts/gemini_usage_mcp.mjs && node --check scripts/build_ui.mjs && node --check scripts/sync_installed_plugin.mjs && node --check magpie/index.mjs && node --check magpie/service.mjs",
+    "lint:syntax": "node --check scripts/gemini_usage_mcp.mjs && node --check scripts/build_ui.mjs && node --check scripts/sync_installed_plugin.mjs && node --check magpie/index.mjs && node --check magpie/service.mjs && node --check magpie/page/boot.js && node --check ui/dashboard.js && node --check ui/mcp-entry.js && node --check ui/magpie-entry.js",
     "sync:local": "node scripts/sync_installed_plugin.mjs",
     "check": "npm run lint:syntax && npm run build && npm test"
   }

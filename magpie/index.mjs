@@ -10,9 +10,29 @@ const plugin = {
     if (!starting) {
       const value = Number(options?.port);
       const port = Number.isInteger(value) && value > 0 && value < 65536 ? value : 3498;
-      starting = import(pathToFileURL(path.join(here, "service.mjs")).href)
+      const current = import(pathToFileURL(path.join(here, "service.mjs")).href)
         .then((module) => module.startServer({ port }))
-        .catch((error) => { starting = undefined; throw error; });
+        .then((srv) => {
+          const clearIfCurrent = () => {
+            if (starting === current) starting = undefined;
+          };
+          if (srv?.server && typeof srv.server.once === "function") {
+            srv.server.once("close", clearIfCurrent);
+          }
+          if (srv && typeof srv.stop === "function") {
+            const origStop = srv.stop;
+            srv.stop = () => {
+              clearIfCurrent();
+              return origStop();
+            };
+          }
+          return srv;
+        })
+        .catch((error) => {
+          if (starting === current) starting = undefined;
+          throw error;
+        });
+      starting = current;
     }
     return starting;
   },

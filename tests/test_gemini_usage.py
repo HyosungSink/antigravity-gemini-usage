@@ -1557,7 +1557,11 @@ class UsageTests(unittest.TestCase):
                     make_rec(t0 + 1800, "mac-local", "MacBook", 2.0, "r-local-1"),
                     make_rec(t0 + 2400, "win-peer", "WindowsPC", 3.0, "r-peer-1"),
                 ]
-                recon = module.build_reconciliation(recs, local_hist, peer_hist, None, "mac-local", "MacBook")
+                recon_default = module.build_reconciliation(recs, local_hist, peer_hist, None, "mac-local", "MacBook")
+                self.assertNotIn("intervals", recon_default["series"][0])
+                recon = module.build_reconciliation(
+                    recs, local_hist, peer_hist, None, "mac-local", "MacBook", include_intervals=True
+                )
                 self.assertEqual(recon["snapshots_total"], 5)
                 self.assertEqual(recon["unaccounted_total"], 1)
                 self.assertEqual(len(recon["series"]), 1)
@@ -2112,6 +2116,7 @@ class UsageTests(unittest.TestCase):
                     "mac-local",
                     "New-Mac",
                     device_names={"mac-local": "New-Mac"},
+                    include_intervals=True,
                 )
                 s = recon["series"][0]
                 self.assertEqual(s["reset_count"], 3)  # rt1 reset, 74->99.7 reset, tiny 99.7->100 reset
@@ -2450,10 +2455,12 @@ class UsageTests(unittest.TestCase):
                 self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 300, 1.0), "mac-local", "MacBook"))
                 # Real drop -> recorded
                 self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 600, 0.96), "mac-local", "MacBook"))
-                # First flat confirmation >= 180s after drop -> recorded ONCE!
+                # Flat confirmation milestones after drop (default settle=600s, poll=300s -> milestones {180, 600, 900})
                 self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 900, 0.96), "mac-local", "MacBook"))
-                # Subsequent flat poll (< 1800s heartbeat) -> skipped (no log bloat)
-                self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 1200, 0.96), "mac-local", "MacBook"))
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 1200, 0.96), "mac-local", "MacBook"))
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 1500, 0.96), "mac-local", "MacBook"))
+                # Subsequent flat poll after all settle milestones (< 1800s heartbeat) -> skipped (no log bloat)
+                self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 1800, 0.96), "mac-local", "MacBook"))
 
                 # 3. Idle-bracketed calibration absorbs mid-burst billing lag into one clean episode
                 mk_snap = lambda ts, r: {
@@ -3003,6 +3010,545 @@ class UsageTests(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = old
+
+    def test_round6_backend_reconcile_parse_sync_and_pricing_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            fake_home = root / "home"
+            fake_home.mkdir()
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "HOME",
+                    "ANTIGRAVITY_USAGE_CACHE_DIR",
+                    "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                    "ANTIGRAVITY_DATA_ROOT",
+                    "ANTIGRAVITY_BRAIN_ROOT",
+                    "ANTIGRAVITY_AGY_BIN",
+                    "ANTIGRAVITY_GDRIVE_BIN",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                )
+            }
+            orig_retry_delays = module.DRIVE_SYNC_NETWORK_RETRY_DELAYS
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = (0.01,)
+                module._QUOTA_MEM_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                # 1. [P1-B3] parse_time variable-length fractional seconds (Go RFC3339Nano compatibility)
+                for raw_ts, exp_us in (
+                    ("2026-12-22T10:00:01.5Z", 500000),
+                    ("2026-12-22T10:00:01.12345Z", 123450),
+                    ("2026-12-22T10:00:01.123456789Z", 123456),
+                    ("2026-12-22T18:00:01.12345+08:00", 123450),
+                ):
+                    dt = module.parse_time(raw_ts)
+                    self.assertIsNotNone(dt, raw_ts)
+                    self.assertEqual(dt.microsecond, exp_us, raw_ts)
+
+                # 2. [P2-B3] Model normalization & effort extraction (Extra High/Low, worker, orchestrator-g1-pro, compound trial)
+                self.assertEqual(module.normalize_model("Orchestrator (Carbon) (Extra High)"), "gemini-4-carbon")
+                self.assertEqual(module.extract_effort("Orchestrator (Carbon) (Extra High)"), "extra-high")
+                self.assertEqual(module.normalize_model("Orchestrator (Neon) (Extra Low)"), "gemini-4-neon")
+                self.assertEqual(module.extract_effort("Orchestrator (Neon) (Extra Low)"), "extra-low")
+                self.assertEqual(module.normalize_model("gemini-flash-worker-helium-trial"), "gemini-4-helium")
+                self.assertEqual(module.normalize_model("gemini-pro-orchestrator-g1-pro-trial"), "gemini-4-argon")
+                self.assertEqual(module.normalize_model("gemini-4-argon-trial-a"), "gemini-4-argon")
+                self.assertEqual(module.normalize_model("gemini-4-argon-a-trial"), "gemini-4-argon")
+
+                # 3. [P1-B4, P1-B5, P3-B2] Streaming dedup across DB alias remap, BYOM prefix preservation & first>ended guard
+                conv_dir = root / "custom_data" / "brain" / "conv-r6" / ".system_generated" / "logs"
+                conv_dir.mkdir(parents=True)
+                jf = conv_dir / "transcript_full.jsonl"
+                jf.write_text(
+                    "\n".join([
+                        # Step 1: streaming partial + final where DB remaps final to canonical alias
+                        json.dumps({
+                            "step_index": 1, "source": "MODEL",
+                            "created_at": "2026-12-22T10:00:00Z", "completed_at": "2026-12-22T10:00:01Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 900,
+                        }),
+                        json.dumps({
+                            "step_index": 1, "source": "MODEL",
+                            "created_at": "2026-12-22T10:00:00Z", "completed_at": "2026-12-22T10:00:05Z",
+                            "model": "gemini-4-neon-high", "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 900,
+                        }),
+                        # Step 2: BYOM provider-prefixed model; DB has bare gemini-4-neon + inverted first > end
+                        json.dumps({
+                            "step_index": 2, "source": "MODEL",
+                            "created_at": "2026-12-22T10:01:00Z", "completed_at": "2026-12-22T10:01:03Z",
+                            "model": "sevenai/gemini-4-neon", "input_tokens": 200, "output_tokens": 30, "cache_read_tokens": 0,
+                        }),
+                    ]),
+                    encoding="utf-8",
+                )
+                orig_db_checked = module._database_info_checked
+                t_s1 = module.parse_time("2026-12-22T10:00:00Z")
+                t_s2 = module.parse_time("2026-12-22T10:01:00Z")
+                try:
+                    module._database_info_checked = lambda _jf, _cid, _steps, kind="app": (
+                        {
+                            1: {
+                                "model": "gemini-4-carbon",
+                                "time": t_s1,
+                                "first": t_s1 + timedelta(milliseconds=500),
+                                "end": t_s1 + timedelta(seconds=5),
+                                "input": 100,
+                                "output": 50,
+                                "cache_read": 900,
+                            },
+                            2: {
+                                "model": "gemini-4-neon",
+                                "time": t_s2,
+                                # Corrupt timestamp where first > end -> raw_ttft_ms must clamp to 0!
+                                "first": t_s2 + timedelta(seconds=6),
+                                "end": t_s2 + timedelta(seconds=3),
+                                "input": 200,
+                                "output": 30,
+                                "cache_read": 0,
+                            },
+                        },
+                        True,
+                    )
+                    recs_parsed = module.parse_file(jf, "conv-r6", "Antigravity", "app")
+                finally:
+                    module._database_info_checked = orig_db_checked
+                self.assertEqual(len(recs_parsed), 2)
+                self.assertEqual(recs_parsed[0]["output"], 50)
+                self.assertEqual(recs_parsed[0]["model"], "gemini-4-carbon")
+                self.assertEqual(recs_parsed[1]["model"], "sevenai/gemini-4-neon")
+                self.assertEqual(recs_parsed[1]["ttft_ms"], 0)
+                self.assertFalse(module._model_matches_quota_group(recs_parsed[1]["model"], "gemini"))
+
+                # Sync row & v2 shard decode preserve BYOM prefix and recover from m="unknown"
+                rec_byom = module._sync_row_to_record(
+                    {"ts": 1797950000, "m": "gemini-4-neon", "rm": "sevenai/gemini-4-neon", "in": 100, "out": 20},
+                    "peer-1", "Peer",
+                )
+                self.assertEqual(rec_byom["model"], "sevenai/gemini-4-neon")
+                rec_unknown = module._sync_row_to_record(
+                    {"ts": 1797950000, "m": "unknown", "rm": "gemini-4-neon-high", "in": 100, "out": 20},
+                    "peer-1", "Peer",
+                )
+                self.assertEqual(rec_unknown["model"], "gemini-4-neon")
+
+                # 4. [P3-T1] ANTIGRAVITY_DATA_ROOT / ANTIGRAVITY_BRAIN_ROOT overrides honored
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(root / "custom_data")
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "custom_data" / "brain")
+                roots = module._antigravity_roots()
+                self.assertIn((root / "custom_data").resolve(), [p[0].resolve() for p in roots])
+                found_files = module.transcript_files()
+                self.assertEqual(len(found_files), 1)
+                self.assertEqual(found_files[0][0].resolve(), jf.resolve())
+
+                # 5. [P1-B1] record_quota_snapshot records settle milestones for 15-minute settle window
+                module.save_ui_settings({"reconcile_settle_sec": 900, "quota_refresh_sec": 300})
+                t0 = datetime(2026, 12, 23, 2, 0, 0, tzinfo=timezone.utc).timestamp()
+                mk_q = lambda ts, g5h: {
+                    "status": "ok",
+                    "fetched_at": ts,
+                    "fetched_at_iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "short_name": "Gemini",
+                        "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": g5h, "reset_time": "2026-12-23T06:00:00Z"}],
+                    }],
+                }
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0, 0.90), "mac-local", "MacBook"))
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 300, 0.88), "mac-local", "MacBook"))
+                # Milestones from plateau start t0+300 with settle=900, poll=300: {180, 900, 1200}
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 600, 0.88), "mac-local", "MacBook"))   # +300 >= 180
+                self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 900, 0.88), "mac-local", "MacBook"))  # +600 < 900
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 1200, 0.88), "mac-local", "MacBook"))  # +900 >= 900!
+                self.assertTrue(module.record_quota_snapshot(mk_q(t0 + 1500, 0.88), "mac-local", "MacBook"))  # +1200 >= 1200!
+                self.assertFalse(module.record_quota_snapshot(mk_q(t0 + 1800, 0.88), "mac-local", "MacBook")) # +1500 < 1800
+
+                # 6. [P1-B2, P1-B6, P2-B2, P2-B9, P3-B1] build_reconciliation edge cases
+                mk_snap = lambda ts, r, rt="2026-12-23T06:00:00Z", dev="mac-local", dname="MacBook": {
+                    "v": 1, "ts": ts,
+                    "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": dev, "device_name": dname,
+                    "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": r, "rt": rt}},
+                }
+                mk_rec = lambda ts, dur_ms, model, cost, rid: {
+                    "time": datetime.fromtimestamp(ts, timezone.utc), "ts": ts,
+                    "day": datetime.fromtimestamp(ts, timezone.utc).date().isoformat(),
+                    "agent": "Antigravity", "kind": "app", "conversation": f"c-{rid}", "step": 1,
+                    "model": model, "raw_model": f"{model}-high", "effort": "high",
+                    "input": 100_000, "output": 10_000, "cache_read": 500_000, "cache_write": 0,
+                    "cost": cost, "ttft_ms": 1000, "duration_ms": dur_ms, "speed": 100.0,
+                    "device_id": "mac-local", "device_name": "MacBook",
+                }
+
+                # 6a. [P1-B2 Case A] Clean run [88%, 89%, 88.1%] -> must NOT swallow the -0.9% unaccounted drop!
+                snaps_ref_a = [mk_snap(t0, 0.88), mk_snap(t0 + 600, 0.89), mk_snap(t0 + 1200, 0.881)]
+                r_ref_a = module.build_reconciliation([], snaps_ref_a, [], None, "mac-local", "MacBook", settle_sec=300)
+                eps_a = r_ref_a["series"][0]["episodes"]
+                self.assertEqual(len(eps_a), 1)
+                self.assertEqual(eps_a[0]["calibration"], "unaccounted")
+                self.assertAlmostEqual(eps_a[0]["from_pct_exact"], 89.0, places=2)
+                self.assertAlmostEqual(eps_a[0]["to_pct_exact"], 88.1, places=2)
+                self.assertAlmostEqual(eps_a[0]["drop_pct"], 0.9, places=2)
+
+                # 6b. [P1-B2 Case B] Lease refund raising plateau above start_a after Burst 1 preserves Burst 1 cost!
+                snaps_ref_b = [
+                    mk_snap(t0, 0.88),
+                    mk_snap(t0 + 600, 0.88),   # confirmed anchor at 88%
+                    mk_snap(t0 + 900, 0.87),   # Burst 1 drops to 87%
+                    mk_snap(t0 + 1500, 0.885), # Lease refund raises plateau above 88%
+                    mk_snap(t0 + 2100, 0.885), # flat plateau at 88.5%
+                    mk_snap(t0 + 2400, 0.86),  # Burst 2 drops to 86%
+                    mk_snap(t0 + 3000, 0.86),  # confirmed settle at 86%
+                ]
+                recs_ref_b = [
+                    mk_rec(t0 + 700, 2000, "gemini-4-neon", 20.0, "b1"),
+                    mk_rec(t0 + 2200, 2000, "gemini-4-neon", 30.0, "b2"),
+                ]
+                r_ref_b = module.build_reconciliation(recs_ref_b, snaps_ref_b, [], None, "mac-local", "MacBook", settle_sec=300)
+                eps_b = r_ref_b["series"][0]["episodes"]
+                self.assertEqual(len(eps_b), 1)
+                self.assertAlmostEqual(eps_b[0]["cost"], 50.0, places=2)
+                self.assertEqual(eps_b[0]["requests"], 2)
+
+                # 6c. [P1-B6] Clock skew backward reset_time > 1h ignored & simultaneous same-ts coalesced
+                snaps_skew = [
+                    mk_snap(t0, 0.85, rt="2026-12-23T06:00:00Z", dev="mac-local", dname="MacBook"),
+                    mk_snap(t0 + 300, 1.0, rt="2026-12-23T11:00:00Z", dev="mac-local", dname="MacBook"),
+                    # Skewed peer snapshot arrives 10s later still carrying OLD reset_time (5h behind!)
+                    mk_snap(t0 + 310, 0.80, rt="2026-12-23T06:00:00Z", dev="win-peer", dname="WinPC"),
+                    # Simultaneous snapshots 0.5s apart with differing r (0.98 vs 0.97) -> coalesce to 0.97!
+                    mk_snap(t0 + 900.0, 0.98, rt="2026-12-23T11:00:00Z", dev="mac-local", dname="MacBook"),
+                    mk_snap(t0 + 900.5, 0.97, rt="2026-12-23T11:00:00Z", dev="win-peer", dname="WinPC"),
+                ]
+                recs_skew = [mk_rec(t0 + 600, 2000, "gemini-4-neon", 15.0, "post-rst")]
+                r_skew = module.build_reconciliation(recs_skew, snaps_skew, [], None, "mac-local", "MacBook", settle_sec=300)
+                s_skew = r_skew["series"][0]
+                self.assertEqual(s_skew["reset_count"], 1)
+                self.assertEqual(s_skew["unaccounted_count"], 0)
+
+                # 6d. [P2-B2] Trailing < 0.05% residual drop & calls flushed into sub_intervals
+                snaps_sub = [
+                    mk_snap(t0, 0.90),
+                    mk_snap(t0 + 600, 0.90),     # confirmed anchor
+                    mk_snap(t0 + 700, 0.89),     # -1.00%
+                    mk_snap(t0 + 800, 0.8896),   # -0.04% residual (< QUOTA_DELTA_MIN 0.05%)
+                    mk_snap(t0 + 1400, 0.8896),  # confirmed settle
+                ]
+                recs_sub = [
+                    mk_rec(t0 + 650, 2000, "gemini-4-neon", 10.0, "s1"),
+                    mk_rec(t0 + 750, 2000, "gemini-4-neon", 1.0, "s2"),
+                ]
+                r_sub = module.build_reconciliation(recs_sub, snaps_sub, [], None, "mac-local", "MacBook", settle_sec=300)
+                ep_sub = r_sub["series"][0]["episodes"][0]
+                self.assertEqual(sum(si["requests"] for si in ep_sub["sub_intervals"]), ep_sub["requests"])
+                self.assertAlmostEqual(sum(si["drop_pct"] for si in ep_sub["sub_intervals"]), ep_sub["drop_pct"], places=2)
+
+                # 6e. [P2-B9] Mixed priced+unpriced excluded from $/1%; multi-window sleep gap (>5h) clamps reset origin
+                # t0 is 2026-12-23T02:00:00Z (window 01:00Z..06:00Z).
+                # Sleep 12h -> wake at 14:00:00Z (inside window 11:00Z..16:00Z, reset_time 16:00:00Z).
+                # Reset origin must clamp to curr_rt - 5h = 11:00:00Z (NOT stale 06:00:00Z)!
+                snaps_cal = [
+                    mk_snap(t0, 0.90, rt="2026-12-23T06:00:00Z"),
+                    mk_snap(t0 + 600, 0.90, rt="2026-12-23T06:00:00Z"),
+                    # Mixed priced + unpriced drop (90% -> 88%, -2%)
+                    mk_snap(t0 + 700, 0.88, rt="2026-12-23T06:00:00Z"),
+                    mk_snap(t0 + 1300, 0.88, rt="2026-12-23T06:00:00Z"),
+                    # Clean priced drop (88% -> 86%, -2%, $20 -> $10/1%)
+                    mk_snap(t0 + 1400, 0.86, rt="2026-12-23T06:00:00Z"),
+                    mk_snap(t0 + 2000, 0.86, rt="2026-12-23T06:00:00Z"),
+                    # 12-hour sleep crossing TWO 5h windows -> wake at 14:00:00Z with reset_time 16:00:00Z
+                    mk_snap(t0 + 43200, 0.98, rt="2026-12-23T16:00:00Z"),
+                ]
+                recs_cal = [
+                    mk_rec(t0 + 650, 2000, "gemini-4-neon", 2.0, "mix-priced"),
+                    mk_rec(t0 + 660, 2000, "gemini-4-unpriced-mock", None, "mix-unpriced"),
+                    mk_rec(t0 + 1350, 2000, "gemini-4-neon", 20.0, "clean-priced"),
+                ]
+                r_cal = module.build_reconciliation(recs_cal, snaps_cal, [], None, "mac-local", "MacBook", settle_sec=300)
+                s_cal = r_cal["series"][0]
+                # avg_cost_per_pct MUST be $10.0/1% (NOT diluted by the mixed unpriced episode!)
+                self.assertAlmostEqual(s_cal["avg_cost_per_pct"], 10.0, places=2)
+                mixed_ep = next(ep for ep in s_cal["episodes"] if ep["requests"] == 2)
+                self.assertIsNone(mixed_ep["cost_per_pct"])
+                rst_ep = next(ep for ep in s_cal["episodes"] if ep["kind"] == "reset")
+                expected_win_start = datetime(2026, 12, 23, 11, 0, 0, tzinfo=timezone.utc).timestamp()
+                self.assertAlmostEqual(rst_ep["end_ts"], expected_win_start, places=1)
+
+                # 7. [P2-B1] query_report(include_reconcile=False) omits reconcile while keeping devices/drive_sync/quota
+                store = module.UsageStore(async_save=False)
+                rep_no_rec = store.query_report("7d", "all", include_reconcile=False)
+                self.assertTrue(rep_no_rec["reconciliation"].get("omitted"))
+                self.assertEqual(rep_no_rec["reconciliation"]["series"], [])
+                self.assertIn("devices", rep_no_rec)
+                self.assertIn("drive_sync", rep_no_rec)
+                self.assertIn("quota", rep_no_rec)
+
+                # 8. [P2-B4] fetch_server_quota always strips GEMINI_API_KEY + symlinked agy.native
+                os.environ["GEMINI_API_KEY"] = "secret-test-key"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                fake_agy = bin_dir / "agy"
+                fake_agy.write_text(
+                    "#!/bin/sh\n"
+                    'if [ -n "$GEMINI_API_KEY" ]; then echo "error: usage is not available with a Gemini API key" >&2; exit 1; fi\n'
+                    'echo \'{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g5h","window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-23T06:00:00Z"}]}]}}}\'\n',
+                    encoding="utf-8",
+                )
+                fake_agy.chmod(0o755)
+                os.environ["ANTIGRAVITY_AGY_BIN"] = str(fake_agy)
+                q_res = module.fetch_server_quota(force=True)
+                self.assertEqual(q_res["status"], "ok")
+
+                # Symlinked agy -> wrapper next to real agy.native
+                real_dir = root / "real_bin"
+                real_dir.mkdir()
+                (real_dir / "agy.native").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+                (real_dir / "agy.native").chmod(0o755)
+                real_wrap = real_dir / "agy"
+                real_wrap.write_text("#!/bin/sh\necho wrap\n", encoding="utf-8")
+                real_wrap.chmod(0o755)
+                link_agy = bin_dir / "agy_link"
+                link_agy.symlink_to(real_wrap)
+                sib = module._find_native_agy_sibling(str(link_agy))
+                self.assertIsNotNone(sib)
+                self.assertEqual(Path(sib).resolve(), (real_dir / "agy.native").resolve())
+
+                # 9. [P2-B5, P2-B6, P2-B7, P2-B8] Drive sync interval=0, error classification, no timeout retry, Go null & corrupt JSON
+                gdrive_log = root / "gd_calls.log"
+                gdrive_mode = root / "gd_mode.txt"
+                fake_gd = bin_dir / "gdrive"
+                fake_gd.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys, time\n"
+                    f"with open({str(gdrive_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    f"mode = open({str(gdrive_mode)!r}).read().strip()\n"
+                    "if mode == 'sleep':\n"
+                    "  time.sleep(5)\n"
+                    "elif mode == 'null_ls':\n"
+                    "  if 'search' in sys.argv: print('[{\"id\":\"fid-1\",\"name\":\"AntigravityGeminiUsage\"}]')\n"
+                    "  elif 'ls' in sys.argv: print('null')\n"
+                    "  elif 'upload' in sys.argv or 'update' in sys.argv: print('{\"id\":\"u1\"}')\n"
+                    "  else: print('{}')\n"
+                    "elif mode == 'corrupt_ls':\n"
+                    "  if 'search' in sys.argv: print('[{\"id\":\"fid-1\",\"name\":\"AntigravityGeminiUsage\"}]')\n"
+                    "  elif 'ls' in sys.argv: print('{not-valid-json')\n"
+                    "  else: print('{}')\n",
+                    encoding="utf-8",
+                )
+                fake_gd.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gd)
+
+                # 9a. [P2-B5] drive_sync_interval_sec=0 skips non-forced sync without invoking gdrive
+                module.save_ui_settings({"drive_sync_enabled": True, "drive_sync_interval_sec": 0})
+                gdrive_mode.write_text("null_ls", encoding="utf-8")
+                module.sync_google_drive(force=False)
+                self.assertFalse(gdrive_log.exists())
+
+                # 9b. [P2-B6] _classify_gdrive_error regex context + 5xx -> network_transient
+                self.assertEqual(
+                    module._classify_gdrive_error("", 'Get "https://www.googleapis.com/drive/v3/files/1Z429abc401def": EOF', 1)[0],
+                    "network_transient",
+                )
+                self.assertEqual(
+                    module._classify_gdrive_error("", "googleapi: Error 503: Service Unavailable, backendError", 1)[0],
+                    "network_transient",
+                )
+                self.assertEqual(
+                    module._classify_gdrive_error("", "googleapi: Error 429: Rate Limit Exceeded", 1)[0],
+                    "rate_limited",
+                )
+                self.assertEqual(
+                    module._classify_gdrive_error("", "Error 401: invalid_grant", 1)[0],
+                    "auth_required",
+                )
+
+                # 9c. [P2-B7] _run_gdrive does NOT retry TimeoutExpired (only 1 call)
+                sleep_gd = bin_dir / "gdrive_sleep"
+                sleep_log = root / "gd_sleep.log"
+                sleep_gd.write_text(
+                    f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sleep_log)!r}\nsleep 3\n",
+                    encoding="utf-8",
+                )
+                sleep_gd.chmod(0o755)
+                rc_to, _out, _err_to = module._run_gdrive(str(sleep_gd), ["readonly", "ls"], timeout=1)
+                self.assertEqual(rc_to, 124)
+                self.assertEqual(len(sleep_log.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 9d. [P2-B8] Go "null" ls succeeds in 1 ls call; corrupt rc=0 JSON preserves sync-peers/!
+                gdrive_mode.write_text("null_ls", encoding="utf-8")
+                res_null = module.sync_google_drive(force=True)
+                self.assertEqual(res_null["status"], "ok")
+                ls_calls = [ln for ln in gdrive_log.read_text(encoding="utf-8").splitlines() if " ls " in f" {ln} "]
+                self.assertEqual(len(ls_calls), 1)
+
+                # Seed a peer file, then simulate corrupt ls -> must NOT wipe peer file!
+                peers_dir = cache_dir / "sync-peers"
+                peers_dir.mkdir(parents=True, exist_ok=True)
+                sentinel_peer = peers_dir / "device_peer99.json"
+                sentinel_peer.write_text('{"device_id":"peer99"}', encoding="utf-8")
+                gdrive_mode.write_text("corrupt_ls", encoding="utf-8")
+                res_corrupt = module.sync_google_drive(force=True)
+                self.assertEqual(res_corrupt["status"], "error")
+                self.assertEqual(res_corrupt["reason"], "ls_parse_error")
+                self.assertTrue(sentinel_peer.exists())
+
+                # 10. [P3-B1..B3] Misc backend utilities & >300-pt cost_curve orphan pruning at reset
+                self.assertEqual(module.number(float("inf")), 0)
+                self.assertEqual(module.number(float("nan")), 0)
+                self.assertEqual(
+                    module._extract_json_object('Warning: old client\n{\n  "ok": true\n}\n'),
+                    {"ok": True},
+                )
+                # Build >300 points so cost_curve clips old window while leaving 0-point or >=2-point segments only
+                many_snaps = [mk_snap(t0 + i * 30, max(0.5, 0.99 - i * 0.001), rt="2026-12-23T06:00:00Z") for i in range(305)]
+                many_snaps.append(mk_snap(t0 + 305 * 30, 1.0, rt="2026-12-23T11:00:00Z"))
+                many_snaps.append(mk_snap(t0 + 306 * 30, 0.99, rt="2026-12-23T11:00:00Z"))
+                many_recs = [mk_rec(t0 + i * 30 + 10, 1000, "gemini-4-neon", 0.5, f"cc-{i}") for i in range(306)]
+                r_many = module.build_reconciliation(many_recs, many_snaps, [], None, "mac-local", "MacBook", settle_sec=300)
+                cc = r_many["series"][0]["cost_curve"]
+                self.assertTrue(all(len(seg) >= 2 for seg in cc), f"Orphan 1-pt segment found in cost_curve: {[len(s) for s in cc]}")
+            finally:
+                module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = orig_retry_delays
+                module._QUOTA_MEM_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
+
+    def test_round6_mcp_magpie_and_ui_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ)
+            env["HOME"] = str(root / "home")
+            env["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+            env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+            env["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+            env["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+            (root / "data" / "brain").mkdir(parents=True)
+
+            # 1. [P1-M1] MCP server exits cleanly when stdin closes immediately during warmup
+            proc = subprocess.Popen(
+                ["node", str(MCP_SCRIPT)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            proc.stdin.close()
+            try:
+                rc = proc.wait(timeout=8)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            self.assertEqual(rc, 0)
+
+            # 2. [P1-M3, P1-M4, P2-M1, P2-M3] Magpie HTTP 413, EADDRINUSE zero-leak, lazy reconcile, restartability
+            magpie_check_js = """
+import assert from "node:assert/strict";
+import http from "node:http";
+import { startServer } from "./magpie/service.mjs";
+import plugin from "./magpie/index.mjs";
+
+const blocker = http.createServer((_req, res) => res.end("busy"));
+await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+const busyPort = blocker.address().port;
+
+const exitBefore = process.listenerCount("exit");
+let bindErr = null;
+try {
+  await startServer({ host: "127.0.0.1", port: busyPort });
+} catch (err) {
+  bindErr = err;
+}
+assert.ok(bindErr && bindErr.code === "EADDRINUSE", "Expected EADDRINUSE");
+assert.equal(process.listenerCount("exit"), exitBefore, "Must not leak process exit listeners on EADDRINUSE");
+await new Promise((resolve) => blocker.close(resolve));
+
+// Start live server and verify lazy reconcile, cache invalidation, and clean HTTP 413 JSON
+const srv = await startServer({ host: "127.0.0.1", port: 0 });
+try {
+  const port = srv.port;
+  const rDefault = await fetch(`http://127.0.0.1:${port}/api/data?period=7d`);
+  assert.equal(rDefault.status, 200);
+  const dDefault = await rDefault.json();
+  assert.equal(dDefault.reconciliation?.omitted, true, "Default /api/data must omit heavy reconciliation");
+
+  const rRecon = await fetch(`http://127.0.0.1:${port}/api/data?period=7d&reconcile=1`);
+  assert.equal(rRecon.status, 200);
+  const dRecon = await rRecon.json();
+  assert.ok(!dRecon.reconciliation?.omitted, "/api/data?reconcile=1 must include reconciliation");
+
+  // Oversized POST body (> 8 KB) MUST return clean HTTP 413 JSON without ECONNRESET
+  const hugePayload = JSON.stringify({ device_name: "A".repeat(12000) });
+  const r413 = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Magpie-Plugin": "antigravity-gemini-usage" },
+    body: hugePayload,
+  });
+  assert.equal(r413.status, 413);
+  const b413 = await r413.json();
+  assert.match(String(b413.error || ""), /too large/i);
+} finally {
+  await srv.stop();
+}
+
+// [P2-M3] magpie/index.mjs plugin.server() supports stop() followed by clean restart on a new port
+const getFreePort = async () => {
+  const s = http.createServer();
+  await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
+  const p = s.address().port;
+  await new Promise((resolve) => s.close(resolve));
+  return p;
+};
+const p1 = await getFreePort();
+const first = await plugin.server({}, { port: p1 });
+assert.equal(first.port, p1);
+await first.stop();
+const p2 = await getFreePort();
+const second = await plugin.server({}, { port: p2 });
+assert.equal(second.port, p2);
+assert.notEqual(second, first);
+await second.stop();
+console.log("MAGPIE_R6_OK");
+"""
+            res = subprocess.run(
+                ["node", "--input-type=module", "-e", magpie_check_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, f"Magpie R6 checks failed:\\nSTDOUT:\\n{res.stdout}\\nSTDERR:\\n{res.stderr}")
+            self.assertIn("MAGPIE_R6_OK", res.stdout)
+
+            # 3. [P1-F1, P3-F1] Static guard on ui/dashboard.css & ui/dashboard.js
+            css_text = (ROOT / "ui" / "dashboard.css").read_text(encoding="utf-8")
+            for line in css_text.splitlines():
+                if 'data-theme="dark"' in line:
+                    self.assertIn(':root[data-theme="dark"]', line, f"Non-root dark theme override found: {line}")
+            js_text = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
+            self.assertNotIn("MODEL_ELEMENT_OVERRIDES", js_text)
+            self.assertNotIn("formatQuotaResetShort", js_text)
+            self.assertIn("setPointerCapture", js_text)
+            self.assertIn("isDarkActive", js_text)
 
 
 if __name__ == "__main__":

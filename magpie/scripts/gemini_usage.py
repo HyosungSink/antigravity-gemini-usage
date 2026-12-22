@@ -79,15 +79,24 @@ PRICES: dict[str, dict[str, float]] = {
 PRICES["gemini-flash-worker-agy"] = dict(PRICES["gemini-4-hydrogen"])
 PRICES["gemini-pro-orchestrator-g1-pro"] = dict(PRICES["gemini-4-argon"])
 EFFORT_SUFFIX = re.compile(
-    r"(?:-(?:tiered-)?|\s*\()(minimal|extra-low|low|medium|high|extra-high|xhigh)\)?$",
+    r"(?:-(?:tiered-)?|\s*\()(minimal|extra[- ]low|low|medium|high|extra[- ]high|xhigh)\)?$",
     re.I,
 )
-DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-[a-z]$", re.I)
-TRIAL_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+)-trial$", re.I)
+DEPLOYMENT_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+(?:-trial)?)-[a-z]$", re.I)
+TRIAL_SUFFIX = re.compile(r"^(gemini-[^-]+-[^-]+(?:-[a-z])?)-trial$", re.I)
 ORCHESTRATOR_ELEMENT_RE = re.compile(
-    r"^(?:gemini-(?:pro-)?orchestrator|orchestrator)[-\s(]+(neon|carbon|argon|hydrogen|helium|titanium)\)?(?:-[a-z]|-trial)?$",
+    r"^(?:gemini-(?:pro-)?orchestrator|orchestrator)[-\s(]+(neon|carbon|argon|hydrogen|helium|titanium)\)?(?:(?:-[a-z]|-trial)*)$",
     re.I,
 )
+ORCHESTRATOR_G1_PRO_RE = re.compile(
+    r"^gemini-pro-orchestrator-g1-pro(?:(?:-[a-z]|-trial)*)$",
+    re.I,
+)
+WORKER_ELEMENT_RE = re.compile(
+    r"^gemini-flash-worker-(agy|neon|carbon|argon|hydrogen|helium|titanium)(?:(?:-[a-z]|-trial)*)$",
+    re.I,
+)
+_ISO_FRAC_RE = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
 DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "gemini-neon": "gemini-4-neon",
     "gemini-hydrogen": "gemini-4-hydrogen",
@@ -114,7 +123,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync)-.+\.tmp$")
-CACHE_VERSION = 13
+CACHE_VERSION = 14
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -173,7 +182,7 @@ _QUOTA_MEM_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (N
 _QUOTA_HISTORY_LOCK = threading.Lock()
 _QUOTA_HISTORY_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
 _DRIVE_SYNC_STATE_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (None, None)
-_ACTIVE_CHILDREN_LOCK = threading.Lock()
+_ACTIVE_CHILDREN_LOCK = threading.RLock()
 _ACTIVE_CHILDREN: set[subprocess.Popen[str]] = set()
 _SIGNAL_HANDLERS_INSTALLED = False
 
@@ -259,6 +268,12 @@ def _run_subprocess_managed(
         _terminate_child_proc(proc)
         raise
     finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
         with _ACTIVE_CHILDREN_LOCK:
             _ACTIVE_CHILDREN.discard(proc)
 
@@ -268,7 +283,7 @@ def extract_effort(raw: Any) -> str:
     if not text:
         return ""
     match = EFFORT_SUFFIX.search(text)
-    return match.group(1) if match else ""
+    return re.sub(r"\s+", "-", match.group(1)) if match else ""
 
 
 def normalize_model(raw: Any) -> str:
@@ -282,17 +297,34 @@ def normalize_model(raw: Any) -> str:
     orch_match = ORCHESTRATOR_ELEMENT_RE.match(model)
     if orch_match:
         return f"gemini-4-{orch_match.group(1).lower()}"
-    trial_match = TRIAL_SUFFIX.match(model)
-    if trial_match:
-        model = trial_match.group(1)
-    match = DEPLOYMENT_SUFFIX.match(model)
-    return match.group(1) if match else model
+    if ORCHESTRATOR_G1_PRO_RE.match(model):
+        return "gemini-4-argon"
+    worker_match = WORKER_ELEMENT_RE.match(model)
+    if worker_match:
+        elem = worker_match.group(1).lower()
+        return "gemini-4-hydrogen" if elem == "agy" else f"gemini-4-{elem}"
+    while True:
+        prev_model = model
+        trial_match = TRIAL_SUFFIX.match(model)
+        if trial_match:
+            model = trial_match.group(1)
+        dep_match = DEPLOYMENT_SUFFIX.match(model)
+        if dep_match:
+            model = dep_match.group(1)
+        if model == prev_model:
+            break
+    return DISPLAY_MODEL_ALIASES.get(model, model)
 
 
 def parse_time(raw: Any) -> datetime | None:
     if not isinstance(raw, str) or not raw:
         return None
-    value = raw.strip().replace("Z", "+00:00")
+    value = raw.strip()
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+    # Python 3.9/3.10 datetime.fromisoformat() only accepts 0/3/6 fractional digits,
+    # whereas Go RFC3339Nano / protobuf JSON emits trimmed (`.5Z`, `.12345Z`) or 9-digit nanos.
+    value = _ISO_FRAC_RE.sub(lambda m: f"{m.group(1)}.{m.group(2)[:6].ljust(6, '0')}", value, count=1)
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
@@ -305,7 +337,7 @@ def parse_time(raw: Any) -> datetime | None:
 def number(value: Any) -> int:
     try:
         parsed = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(parsed, 0)
 
@@ -791,6 +823,11 @@ def database_info(file: Path, conversation: str, needed_steps: set[int] | None =
 
 
 def _antigravity_roots() -> list[tuple[Path, str, str]]:
+    data_root = (os.environ.get("ANTIGRAVITY_DATA_ROOT") or "").strip()
+    brain_root = (os.environ.get("ANTIGRAVITY_BRAIN_ROOT") or "").strip()
+    if data_root or brain_root:
+        root = Path(data_root) if data_root else Path(brain_root).parent
+        return [(root, "Antigravity", "app")]
     home = Path.home()
     return [
         (home / ".gemini" / "antigravity", "Antigravity", "app"),
@@ -802,8 +839,12 @@ def _antigravity_roots() -> list[tuple[Path, str, str]]:
 
 def transcript_files() -> list[tuple[Path, str, str, str]]:
     files: list[tuple[Path, str, str, str]] = []
-    for root, agent, kind in _antigravity_roots():
-        brain = root / "brain"
+    brain_override = (os.environ.get("ANTIGRAVITY_BRAIN_ROOT") or "").strip()
+    if brain_override:
+        scan_targets = [(Path(brain_override), "Antigravity", "app")]
+    else:
+        scan_targets = [(root / "brain", agent, kind) for root, agent, kind in _antigravity_roots()]
+    for brain, agent, kind in scan_targets:
         try:
             with os.scandir(brain) as entries:
                 for entry in entries:
@@ -892,10 +933,14 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             ):
                 from_database = candidate_db
         if from_database and from_database.get("model"):
-            model = from_database["model"]
-            if raw_model and raw_model != "checkpoint":
-                counts = raw_to_served_counts.setdefault(raw_model, {})
-                counts[model] = counts.get(model, 0) + 1
+            db_model = from_database["model"]
+            # Preserve third-party/BYOM provider namespace (e.g. `sevenai/gemini-4-neon`)
+            # so bare DB `gen_metadata` entries cannot pull third-party traffic into Antigravity Gemini stats.
+            if "/" not in raw_model or "/" in db_model:
+                model = db_model
+                if raw_model and raw_model != "checkpoint":
+                    counts = raw_to_served_counts.setdefault(raw_model, {})
+                    counts[model] = counts.get(model, 0) + 1
         if from_database and from_database.get("time"):
             at = from_database["time"]
 
@@ -941,7 +986,11 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             ended = from_database.get("end")
             if ended and ended >= at:
                 duration_ms = round((ended - at).total_seconds() * 1000)
-            raw_ttft_ms = round((first - at).total_seconds() * 1000) if (first and first >= at) else 0
+            raw_ttft_ms = (
+                round((first - at).total_seconds() * 1000)
+                if (first and first >= at and (not ended or first <= ended))
+                else 0
+            )
             raw_decode_ms = (duration_ms - raw_ttft_ms) if (duration_ms > 0 and raw_ttft_ms > 0) else 0
             ttft_ratio = (raw_ttft_ms / duration_ms) if (duration_ms > 0 and raw_ttft_ms > 0) else 0.0
             if not is_e2e_tool and has_tool_no_content and duration_ms > 0 and raw_ttft_ms > 0:
@@ -1004,6 +1053,17 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "speed_e2e": is_speed_e2e,
             "response": response,
         }
+        def _streaming_models_match(prev_rec: dict[str, Any], cur_rec: dict[str, Any]) -> bool:
+            if (
+                prev_rec["model"] == cur_rec["model"]
+                or prev_rec["model"] == "unknown"
+                or cur_rec["model"] == "unknown"
+            ):
+                return True
+            prev_rm = prev_rec.get("raw_model") or ""
+            cur_rm = cur_rec.get("raw_model") or ""
+            return bool(prev_rm and cur_rm and prev_rm == cur_rm)
+
         if response:
             if isinstance(step, int) and step in step_slots:
                 # Drop any superseded streaming progress line for the same step within <=5s
@@ -1013,11 +1073,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                     if (
                         prev is not None
                         and abs(prev["ts"] - record["ts"]) <= 5
-                        and (
-                            prev["model"] == record["model"]
-                            or prev["model"] == "unknown"
-                            or record["model"] == "unknown"
-                        )
+                        and _streaming_models_match(prev, record)
                         and record["output"] >= prev["output"]
                     ):
                         latest.pop(existing_key, None)
@@ -1035,11 +1091,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                 if (
                     prev is not None
                     and abs(prev["ts"] - record["ts"]) <= 5
-                    and (
-                        prev["model"] == record["model"]
-                        or prev["model"] == "unknown"
-                        or record["model"] == "unknown"
-                    )
+                    and _streaming_models_match(prev, record)
                     and record["output"] >= prev["output"]
                 ):
                     matched_key = existing_key
@@ -1064,7 +1116,12 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             for rm, counts in raw_to_served_counts.items()
         }
         for r in parsed_list:
-            if not r["response"] and r["duration_ms"] == 0 and r["raw_model"] in raw_to_served:
+            if (
+                not r["response"]
+                and r["duration_ms"] == 0
+                and "/" not in (r["raw_model"] or "")
+                and r["raw_model"] in raw_to_served
+            ):
                 mapped = raw_to_served[r["raw_model"]]
                 if mapped != r["model"]:
                     r["model"] = mapped
@@ -1349,15 +1406,23 @@ def _sync_peers_dir() -> Path | None:
 
 
 def _find_native_agy_sibling(agy_path: str) -> str | None:
-    """Locate sibling native Antigravity CLI (`agy.native`) placed beside a Magpie wrapper."""
+    """Locate sibling native Antigravity CLI (`agy.native`) placed beside a Magpie wrapper (or its symlink target)."""
     try:
         p = Path(agy_path)
         native_name = "agy.native.exe" if os.name == "nt" else "agy.native"
-        if p.name.lower() == native_name:
-            return None
-        sibling = p.with_name(native_name)
-        if sibling.is_file() and os.access(sibling, os.X_OK):
-            return str(sibling)
+        candidates: list[Path] = [p]
+        try:
+            resolved = p.resolve()
+            if resolved != p:
+                candidates.append(resolved)
+        except OSError:
+            pass
+        for cand in candidates:
+            if cand.name.lower() == native_name:
+                continue
+            sibling = cand.with_name(native_name)
+            if sibling.is_file() and os.access(sibling, os.X_OK):
+                return str(sibling)
     except OSError:
         return None
     return None
@@ -1479,6 +1544,15 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
                     return parsed
             except json.JSONDecodeError:
                 continue
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            parsed = json.loads(text[first_brace : last_brace + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
     return None
 
 
@@ -1826,14 +1900,34 @@ def record_quota_snapshot(
                 should_append = True
             elif _quota_buckets_differ(last_buckets, buckets):
                 should_append = True
-            elif (
-                len(existing) >= 2
-                and (ts - float(last["ts"])) >= QUOTA_SETTLE_CONFIRM_SEC
-                and _quota_buckets_differ(existing[-2].get("buckets") or {}, last_buckets)
-            ):
-                # Record a single flat confirmation point after a drop/reset so idle-bracketed
-                # calibration can verify that delayed server quota accounting has settled.
-                should_append = True
+            else:
+                # Walk back to the first snapshot of the current flat plateau so we record
+                # flat confirmation anchors at BOTH the 3m quick-confirm mark and the user's
+                # configured reconcile_settle_sec (+ one poll window for post-drop trailing calls),
+                # then stay quiet until QUOTA_HEARTBEAT_SEC to avoid log bloat.
+                plateau_start_idx = len(existing) - 1
+                while plateau_start_idx > 0 and not _quota_buckets_differ(
+                    existing[plateau_start_idx - 1].get("buckets") or {}, last_buckets
+                ):
+                    plateau_start_idx -= 1
+                if plateau_start_idx > 0:
+                    plateau_start_ts = float(existing[plateau_start_idx]["ts"])
+                    last_offset = float(last["ts"]) - plateau_start_ts
+                    curr_offset = ts - plateau_start_ts
+                    cfg_q = load_ui_settings()
+                    cfg_settle = int(cfg_q.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC)
+                    if cfg_settle < QUOTA_SETTLE_CONFIRM_SEC:
+                        cfg_settle = QUOTA_SETTLE_CONFIRM_SEC
+                    cfg_poll = int(cfg_q.get("quota_refresh_sec") or QUOTA_TTL_SEC)
+                    if cfg_poll not in QUOTA_REFRESH_ALLOWED:
+                        cfg_poll = QUOTA_TTL_SEC
+                    milestones = {
+                        QUOTA_SETTLE_CONFIRM_SEC,
+                        cfg_settle,
+                        cfg_settle + max(QUOTA_SETTLE_CONFIRM_SEC, min(cfg_poll, 600)),
+                    }
+                    if any(last_offset < m <= curr_offset for m in milestones):
+                        should_append = True
         if not should_append:
             return False
         try:
@@ -2067,6 +2161,8 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
         if not decorated["needs_refresh"]:
             return decorated
 
+    prev_fetched_before = float(cached.get("fetched_at") or 0) if isinstance(cached, dict) else 0.0
+    lock_wait_start = time.time()
     with _cross_process_lock("quota", non_blocking=not force) as locked:
         if not locked:
             # Another local process (e.g. Magpie or MCP) is already querying `agy usage` right now.
@@ -2093,10 +2189,17 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
         _QUOTA_MEM_CACHE = (None, None)
         now_ts = time.time()
         cached = _read_raw_quota_cache()
-        if not force and cached is not None:
-            decorated = _decorate_quota_snapshot(cached, now_ts)
-            if not decorated["needs_refresh"]:
-                return decorated
+        if cached is not None:
+            if not force:
+                decorated = _decorate_quota_snapshot(cached, now_ts)
+                if not decorated["needs_refresh"]:
+                    return decorated
+            elif (
+                cached.get("status") == "ok"
+                and float(cached.get("fetched_at") or 0) > prev_fetched_before
+                and float(cached.get("fetched_at") or 0) >= lock_wait_start - 0.01
+            ):
+                return _decorate_quota_snapshot(cached, now_ts)
 
         now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         agy_bin = _find_agy_binary()
@@ -2117,12 +2220,14 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
             return _decorate_quota_snapshot(result, now_ts)
 
         t0 = time.perf_counter()
-        use_clean_env = Path(agy_bin).name.lower().startswith("agy.native")
+        # `agy usage --json` only works with Google account OAuth (never with GEMINI_API_KEY / GOOGLE_API_KEY),
+        # so always strip API-key env vars to query subscription quota cleanly even when keys are exported.
+        clean_env = _agy_clean_env()
         try:
             rc, stdout, stderr = _run_subprocess_managed(
                 [agy_bin, "usage", "--json"],
                 timeout=QUOTA_TIMEOUT_SEC,
-                env=_agy_clean_env() if use_clean_env else None,
+                env=clean_env,
             )
             elapsed_ms = round((time.perf_counter() - t0) * 1000)
             parsed = _parse_agy_usage_output(stdout, stderr, rc)
@@ -2138,7 +2243,7 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
                     rc2, stdout2, stderr2 = _run_subprocess_managed(
                         [native_bin, "usage", "--json"],
                         timeout=QUOTA_TIMEOUT_SEC,
-                        env=_agy_clean_env(),
+                        env=clean_env,
                     )
                     elapsed_ms = round((time.perf_counter() - t0) * 1000)
                     parsed = _parse_agy_usage_output(stdout2, stderr2, rc2)
@@ -2266,26 +2371,44 @@ def _parse_gdrive_json_output(stdout: str) -> Any:
     return None
 
 
+def _parse_gdrive_file_list(stdout: str) -> tuple[bool, list[dict[str, Any]]]:
+    text = (stdout or "").strip()
+    if text == "null":
+        return True, []
+    parsed = _parse_gdrive_json_output(text)
+    if isinstance(parsed, list):
+        return True, parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("files"), list):
+        return True, parsed["files"]
+    return False, []
+
+
 def _classify_gdrive_error(stdout: str, stderr: str, returncode: int) -> tuple[str, str]:
     raw_msg = (stderr or stdout or f"gdrive exited with code {returncode}").strip()
     low = raw_msg.lower()
-    if any(tok in low for tok in ("rate_limit_exceeded", "ratelimitexceeded", "user rate limit", "429", "quota exceeded")):
+    if (
+        any(tok in low for tok in ("rate_limit_exceeded", "ratelimitexceeded", "user rate limit", "quota exceeded", "too many requests"))
+        or re.search(r"(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many", low) is not None
+    ):
         return "rate_limited", raw_msg[:260]
-    if any(
-        tok in low
-        for tok in (
-            "not logged in",
-            "no credentials",
-            "unauthenticated",
-            "auth login",
-            "invalid_grant",
-            "token expired",
-            "needs authentication",
-            "gcli_access_token",
-            "401",
-            "sign in",
-            "login required",
+    if (
+        any(
+            tok in low
+            for tok in (
+                "not logged in",
+                "no credentials",
+                "unauthenticated",
+                "unauthorized",
+                "auth login",
+                "invalid_grant",
+                "token expired",
+                "needs authentication",
+                "gcli_access_token",
+                "sign in",
+                "login required",
+            )
         )
+        or re.search(r"(?:http|status|code|error)\s*[:=]?\s*401\b|\b401\s+unauth", low) is not None
     ):
         return "auth_required", raw_msg[:260]
     if any(tok in low for tok in ("ask_custom_permission", "gdrive.write", "permission denied", "approval required")):
@@ -2293,6 +2416,7 @@ def _classify_gdrive_error(stdout: str, stderr: str, returncode: int) -> tuple[s
     if (
         returncode == 124
         or re.search(r"(?:^|[:\s])eof\b", low) is not None
+        or re.search(r"(?:http|status|code|error)\s*[:=]?\s*50[0234]\b|\b50[0234]\s+(?:internal|bad|service|gateway)", low) is not None
         or any(
             tok in low
             for tok in (
@@ -2307,6 +2431,12 @@ def _classify_gdrive_error(stdout: str, stderr: str, returncode: int) -> tuple[s
                 "http2: client connection lost",
                 "server closed idle connection",
                 "no such host",
+                "backenderror",
+                "internalerror",
+                "internal error",
+                "service unavailable",
+                "bad gateway",
+                "gateway timeout",
             )
         )
     ):
@@ -2324,15 +2454,21 @@ def _run_gdrive(
     rate_delays = () if (not allow_retry or no_retry) else DRIVE_SYNC_RETRY_DELAYS
     net_delays = () if no_retry else DRIVE_SYNC_NETWORK_RETRY_DELAYS
     max_attempts = 1 + max(len(rate_delays), len(net_delays))
+    t_start = time.monotonic()
+    retry_budget_sec = max(15.0, float(timeout))
     last_res = (127, "", "")
     for idx in range(max_attempts):
         try:
             last_res = _run_subprocess_managed([gdrive_bin, *args], timeout=timeout)
         except subprocess.TimeoutExpired:
-            last_res = (124, "", "gdrive command timed out")
+            # A full subprocess timeout already spent the entire timeout budget; return immediately
+            # so `_fail()` persists `backoff_until` well before outer MCP/Magpie timeouts kill us.
+            return 124, "", "gdrive command timed out"
         except OSError as exc:
             return 127, "", str(exc)
         if last_res[0] == 0:
+            return last_res
+        if last_res[0] == 124 or (time.monotonic() - t_start) >= retry_budget_sec:
             return last_res
         err_kind, _ = _classify_gdrive_error(last_res[1], last_res[2], last_res[0])
         if err_kind == "network_transient" and idx < len(net_delays):
@@ -2505,6 +2641,16 @@ def _record_to_sync_row(r: dict[str, Any], device_id: str, device_name: str) -> 
     }
 
 
+def _resolve_synced_model(raw_m: str, raw_model: str) -> str:
+    m_clean = raw_m.strip()
+    rm_clean = raw_model.strip()
+    if "/" in rm_clean and "/" not in m_clean:
+        return normalize_model(rm_clean)
+    if not m_clean or m_clean.lower() == "unknown":
+        return normalize_model(rm_clean) if (rm_clean and rm_clean.lower() != "checkpoint") else "unknown"
+    return normalize_model(m_clean)
+
+
 def _sync_row_to_record(row: dict[str, Any], fallback_device_id: str, fallback_device_name: str = "") -> dict[str, Any] | None:
     try:
         ts = float(row.get("ts") or 0)
@@ -2514,7 +2660,7 @@ def _sync_row_to_record(row: dict[str, Any], fallback_device_id: str, fallback_d
         return None
     at = datetime.fromtimestamp(ts).astimezone()
     raw_model = _sanitize_sync_ident(row.get("rm"), 64, "")
-    model = normalize_model(_sanitize_sync_ident(row.get("m"), 64, "") or raw_model)
+    model = _resolve_synced_model(_sanitize_sync_ident(row.get("m"), 64, ""), raw_model)
     inp = max(0, int(row.get("in") or 0))
     out = max(0, int(row.get("out") or 0))
     th = max(0, int(row.get("th") or 0))
@@ -2735,7 +2881,7 @@ def _decode_usage_shard_v2(
             rmi = int(rm_col[pos])
             spki = int(spk_col[pos])
             raw_model = str(rms[rmi]) if 0 <= rmi < len(rms) else ""
-            model = normalize_model((str(ms[mi]) if 0 <= mi < len(ms) else "") or raw_model)
+            model = _resolve_synced_model(str(ms[mi]) if 0 <= mi < len(ms) else "", raw_model)
             inp = max(0, int(in_col[pos]))
             out = max(0, int(out_col[pos]))
             th_enc = int(th_col[pos])
@@ -2863,7 +3009,7 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
         "consecutive_failures": 0,
     }
 
-    if not enabled and not force:
+    if (not enabled or interval_sec <= 0) and not force:
         return read_drive_sync_status(now_ts)
 
     gdrive_bin, bin_mode = _find_gdrive_binary()
@@ -2899,6 +3045,8 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
     ):
         return read_drive_sync_status(now_ts)
 
+    prev_sync_before = float(prev_state.get("last_sync_at") or 0)
+    lock_wait_start = time.time()
     with _cross_process_lock("drive-sync", non_blocking=not force) as locked:
         if not locked:
             _DRIVE_SYNC_STATE_CACHE = (None, None)
@@ -2916,6 +3064,8 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
             "remote_files": {},
             "consecutive_failures": 0,
         }
+        if not force and interval_sec <= 0:
+            return read_drive_sync_status(now_ts)
         backoff_until = float(prev_state.get("backoff_until") or 0)
         if not force and backoff_until > now_ts:
             return read_drive_sync_status(now_ts)
@@ -2927,6 +3077,14 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
             and interval_sec > 0
             and last_attempt > 0
             and (now_ts - last_attempt) < interval_sec
+        ):
+            return read_drive_sync_status(now_ts)
+        if (
+            force
+            and prev_state.get("status") == "ok"
+            and prev_state.get("folder_name") == folder_name
+            and float(prev_state.get("last_sync_at") or 0) > prev_sync_before
+            and float(prev_state.get("last_sync_at") or 0) >= lock_wait_start - 0.01
         ):
             return read_drive_sync_status(now_ts)
 
@@ -2992,11 +3150,10 @@ def _sync_google_drive_locked(
     if folder_id:
         rc, out, err = _run_gdrive(gdrive_bin, ["readonly", "ls", folder_id, "--max", "0", "--json"], allow_retry=allow_retry)
         if rc == 0:
-            parsed = _parse_gdrive_json_output(out)
-            if isinstance(parsed, list):
-                remote_list = parsed
-            elif isinstance(parsed, dict) and isinstance(parsed.get("files"), list):
-                remote_list = parsed["files"]
+            ok_ls, ls_items = _parse_gdrive_file_list(out)
+            if not ok_ls:
+                return _fail("error", "ls_parse_error", (out or err or "Unable to parse Drive folder listing")[:240])
+            remote_list = ls_items
         else:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             if err_kind in ("rate_limited", "auth_required", "permission_required", "network_transient"):
@@ -3016,13 +3173,13 @@ def _sync_google_drive_locked(
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             return _fail(err_kind, err_kind, err_msg)
-        found = _parse_gdrive_json_output(out)
-        items = found if isinstance(found, list) else (found.get("files") if isinstance(found, dict) else [])
-        if isinstance(items, list):
-            for entry in items:
-                if isinstance(entry, dict) and entry.get("id") and str(entry.get("name") or "") == folder_name:
-                    folder_id = str(entry["id"])
-                    break
+        ok_search, items = _parse_gdrive_file_list(out)
+        if not ok_search:
+            return _fail("error", "search_parse_error", (out or err or "Unable to parse Drive folder search output")[:240])
+        for entry in items:
+            if isinstance(entry, dict) and entry.get("id") and str(entry.get("name") or "") == folder_name:
+                folder_id = str(entry["id"])
+                break
 
     if not folder_id:
         rc, out, err = _run_gdrive(gdrive_bin, ["mutate", "mkdir", folder_name, "--json"], allow_retry=allow_retry)
@@ -3045,13 +3202,10 @@ def _sync_google_drive_locked(
         if rc != 0:
             err_kind, err_msg = _classify_gdrive_error(out, err, rc)
             return _fail(err_kind, err_kind, err_msg)
-        parsed = _parse_gdrive_json_output(out)
-        if isinstance(parsed, list):
-            remote_list = parsed
-        elif isinstance(parsed, dict) and isinstance(parsed.get("files"), list):
-            remote_list = parsed["files"]
-        else:
-            remote_list = []
+        ok_ls, ls_items = _parse_gdrive_file_list(out)
+        if not ok_ls:
+            return _fail("error", "ls_parse_error", (out or err or "Unable to parse Drive folder listing")[:240])
+        remote_list = ls_items
 
     remote_by_name: dict[str, dict[str, Any]] = {}
     for entry in remote_list:
@@ -3461,7 +3615,7 @@ def _summarize_interval_records(
         "cache_write": total_cache_write,
         "cost": round(total_cost, 4),
         "cost_known": cost_known,
-        "cost_per_pct": round(total_cost / drop_pct, 4) if (drop_pct > 0 and req_count > 0 and cost_known > 0) else None,
+        "cost_per_pct": round(total_cost / drop_pct, 4) if (drop_pct > 0 and req_count > 0 and cost_known == req_count) else None,
         "tokens_per_pct": round(total_tokens / drop_pct) if (drop_pct > 0 and req_count > 0) else None,
         "output_per_pct": round(total_output / drop_pct) if (drop_pct > 0 and req_count > 0) else None,
         "devices": dev_list,
@@ -3519,6 +3673,7 @@ def build_reconciliation(
     device_names: dict[str, str] | None = None,
     settle_sec: int = RECONCILE_SETTLE_DEFAULT_SEC,
     peer_watermarks: dict[str, float] | None = None,
+    include_intervals: bool = False,
 ) -> dict[str, Any]:
     """Align merged multi-device usage records against multi-device quota drops and idle-bracketed calibration episodes."""
     try:
@@ -3678,9 +3833,57 @@ def build_reconciliation(
     total_unaccounted_episodes = 0
 
     for bk in sorted(by_series.keys(), key=_reconcile_series_sort_key):
-        pts = by_series[bk]
+        raw_pts = by_series[bk]
         meta = series_meta[bk]
         g_key = meta["group_key"]
+
+        # Sanitize per-series timeline against multi-device clock skew and same-second collisions:
+        # 1. Drop stale pre-reset snapshots from a fast clock whose `reset_time` jumps backward > 1h
+        #    behind a newer window we already observed.
+        # 2. Coalesce simultaneous / <=1.5s multi-device snapshots within the same window so two
+        #    replicas at identical `ts` never emit a 0-second `unaccounted` interval.
+        pts: list[dict[str, Any]] = []
+        max_rt_dt: datetime | None = None
+        for cand in raw_pts:
+            cand_rt_dt = parse_time(cand["rt"]) if cand["rt"] else None
+            if cand_rt_dt is not None and max_rt_dt is not None:
+                if (max_rt_dt - cand_rt_dt).total_seconds() > 3600:
+                    continue
+            if pts:
+                prev_p = pts[-1]
+                dt_near = cand["ts"] - prev_p["ts"]
+                if dt_near <= 1.5:
+                    prev_rt_p = parse_time(prev_p["rt"]) if prev_p["rt"] else None
+                    near_rt_jumped = bool(
+                        prev_rt_p is not None
+                        and cand_rt_dt is not None
+                        and (cand_rt_dt - prev_rt_p).total_seconds() > 3600
+                    )
+                    near_rebound_reset = bool(
+                        not near_rt_jumped
+                        and (cand["r"] - prev_p["r"]) >= 0.05
+                        and cand["r"] >= 0.95
+                        and (
+                            prev_rt_p is None
+                            or cand_rt_dt is None
+                            or abs((cand_rt_dt - prev_rt_p).total_seconds()) > 300
+                        )
+                    )
+                    if not near_rt_jumped and not near_rebound_reset:
+                        # Same window, <=1.5s apart: keep the lower remaining_fraction (fresher deduction)
+                        # to avoid emitting a 0-second phantom drop between two server replicas.
+                        if cand["r"] < prev_p["r"] - 1e-9:
+                            pts[-1] = {**cand, "ts": max(prev_p["ts"], cand["ts"])}
+                        if cand_rt_dt is not None and (max_rt_dt is None or cand_rt_dt > max_rt_dt):
+                            max_rt_dt = cand_rt_dt
+                        continue
+            pts.append(cand)
+            if cand_rt_dt is not None and (max_rt_dt is None or cand_rt_dt > max_rt_dt):
+                max_rt_dt = cand_rt_dt
+        if not pts:
+            continue
+
+        win_dur_sec = 5 * 3600 if meta["window"] == "5h" else (7 * 86400 if meta["window"] == "weekly" else 0)
 
         # Pass 1: Build raw snapshot-to-snapshot intervals & partition timeline into reset-delimited windows
         intervals: list[dict[str, Any]] = []
@@ -3711,7 +3914,7 @@ def build_reconciliation(
                 and (
                     curr["r"] >= 0.9995
                     or curr_rt_dt is None
-                    or (curr_rt_dt - prev_rt_dt).total_seconds() > 300
+                    or (curr_rt_dt - prev_rt_dt).total_seconds() > 3600
                 )
             )
             # Ignore normal server-side transient quota rebounds/refunds within the same window;
@@ -3728,10 +3931,24 @@ def build_reconciliation(
                     prev_rt_dt is not None
                     and prev["ts"] < prev_rt_dt.timestamp() < curr["ts"]
                 )
-                if has_mid_rt and curr["r"] < 0.9995:
-                    assert prev_rt_dt is not None
-                    rt_ts = prev_rt_dt.timestamp()
-                    rt_iso = prev_rt_dt.astimezone().isoformat(timespec="seconds")
+                mid_rt_ts: float | None = None
+                mid_rt_iso = ""
+                if has_mid_rt and prev_rt_dt is not None:
+                    mid_rt_ts = prev_rt_dt.timestamp()
+                    # Across multi-window sleep gaps (e.g. >5h for 5h window), clamp the new window's
+                    # reset origin to `curr_rt_dt - win_dur_sec` so expired-window calls aren't pulled in.
+                    if (
+                        win_dur_sec > 0
+                        and curr_rt_dt is not None
+                        and (curr_rt_dt - prev_rt_dt).total_seconds() > win_dur_sec + 300
+                    ):
+                        clamped_start = curr_rt_dt.timestamp() - win_dur_sec
+                        if mid_rt_ts < clamped_start < curr["ts"]:
+                            mid_rt_ts = clamped_start
+                    mid_rt_iso = datetime.fromtimestamp(mid_rt_ts).astimezone().isoformat(timespec="seconds")
+                if mid_rt_ts is not None and curr["r"] < 0.9995:
+                    rt_ts = mid_rt_ts
+                    rt_iso = mid_rt_iso
                     reset_ev = {
                         "kind": "reset",
                         "start_ts": round(prev["ts"], 3),
@@ -3782,12 +3999,15 @@ def build_reconciliation(
                             }
                         )
                 else:
+                    use_mid_origin = bool(mid_rt_ts is not None and _has_records(g_key, mid_rt_ts, curr["ts"]))
+                    ev_end_ts = mid_rt_ts if use_mid_origin and mid_rt_ts is not None else curr["ts"]
+                    ev_end_iso = mid_rt_iso if use_mid_origin and mid_rt_ts is not None else curr["iso"]
                     reset_ev = {
                         "kind": "reset",
                         "start_ts": round(prev["ts"], 3),
-                        "end_ts": round(curr["ts"], 3),
+                        "end_ts": round(ev_end_ts, 3),
                         "start_iso": prev["iso"],
-                        "end_iso": curr["iso"],
+                        "end_iso": ev_end_iso,
                         "from_pct": round(prev["r"] * 100, 1),
                         "to_pct": round(curr["r"] * 100, 1),
                         "drop_pct": 0.0,
@@ -3800,9 +4020,9 @@ def build_reconciliation(
                     }
                     intervals.append(reset_ev)
                     windows[-1]["reset_after"] = reset_ev
-                    if has_mid_rt and prev_rt_dt is not None and _has_records(g_key, prev_rt_dt.timestamp(), curr["ts"]):
-                        rt_ts = prev_rt_dt.timestamp()
-                        rt_iso = prev_rt_dt.astimezone().isoformat(timespec="seconds")
+                    if use_mid_origin and mid_rt_ts is not None:
+                        rt_ts = mid_rt_ts
+                        rt_iso = mid_rt_iso
                         windows[-1]["reset_ts_after"] = rt_ts
                         reset_origin = {
                             "ts": rt_ts,
@@ -3826,7 +4046,7 @@ def build_reconciliation(
             if abs(curr["r"] - prev["r"]) >= QUOTA_DELTA_MIN:
                 last_change_pt = curr
             drop_frac = plateau_anchor["r"] - curr["r"]
-            if drop_frac >= QUOTA_DELTA_MIN:
+            if drop_frac >= QUOTA_DELTA_MIN and curr["ts"] > plateau_anchor["ts"]:
                 drop_pct = round(drop_frac * 100, 2)
                 matched_recs = _slice_records(g_key, plateau_anchor["ts"], curr["ts"])
                 # Tighten display start to the latest plateau heartbeat still BEFORE the first call
@@ -4004,14 +4224,14 @@ def build_reconciliation(
                 right_clean_eff: bool,
                 is_open_tail: bool,
                 confirm_span_sec: int | None = None,
-            ) -> None:
+            ) -> bool:
                 start_a = ann[start_idx]
                 end_a = ann[end_idx]
                 sp = start_a["pt"]
                 ep = end_a["pt"]
                 drop_frac_ep = sp["r"] - ep["r"]
-                if drop_frac_ep < QUOTA_DELTA_MIN:
-                    return
+                if drop_frac_ep < QUOTA_DELTA_MIN or ep["ts"] <= sp["ts"]:
+                    return False
                 drop_pct_ep = round(drop_frac_ep * 100, 2)
                 ep_recs = _slice_records(g_key, sp["ts"], ep["ts"])
                 ep_summary = _summarize_interval_records(ep_recs, local_device_id, drop_pct_ep, device_names=dev_name_map)
@@ -4019,12 +4239,8 @@ def build_reconciliation(
                 subs: list[dict[str, Any]] = []
                 sub_anchor = sp
                 sub_plateau = [sp]
-                for k_sub in range(start_idx + 1, end_idx + 1):
-                    sub_cur = ann[k_sub]["pt"]
-                    delta_r = sub_cur["r"] - sub_anchor["r"]
-                    if abs(delta_r) < QUOTA_DELTA_MIN:
-                        sub_plateau.append(sub_cur)
-                        continue
+
+                def _append_sub(sub_cur: dict[str, Any], delta_r: float) -> None:
                     sub_recs = _slice_records(g_key, sub_anchor["ts"], sub_cur["ts"])
                     sub_disp_start = sub_anchor
                     if sub_recs and len(sub_plateau) > 1:
@@ -4036,7 +4252,7 @@ def build_reconciliation(
                                 break
                     elif not sub_recs and len(sub_plateau) > 1:
                         sub_disp_start = sub_plateau[-1]
-                    if delta_r < 0:
+                    if delta_r <= 0:
                         sub_drop = round((-delta_r) * 100, 2)
                         sub_sum = _summarize_interval_records(sub_recs, local_device_id, sub_drop, device_names=dev_name_map)
                         subs.append(
@@ -4082,8 +4298,24 @@ def build_reconciliation(
                                 "sampled_by": sub_cur["device_name"],
                             }
                         )
+
+                for k_sub in range(start_idx + 1, end_idx + 1):
+                    sub_cur = ann[k_sub]["pt"]
+                    delta_r = sub_cur["r"] - sub_anchor["r"]
+                    if abs(delta_r) < QUOTA_DELTA_MIN:
+                        sub_plateau.append(sub_cur)
+                        continue
+                    _append_sub(sub_cur, delta_r)
                     sub_anchor = sub_cur
                     sub_plateau = [sub_cur]
+
+                # Flush any trailing <0.05% residual drop or trailing calls up to `ep`
+                # so the expanded sub_intervals always sum cleanly to the parent episode row.
+                if sub_anchor["ts"] < ep["ts"]:
+                    rem_delta = ep["r"] - sub_anchor["r"]
+                    if abs(rem_delta) >= 1e-6 or _has_records(g_key, sub_anchor["ts"], ep["ts"]):
+                        _append_sub(ep, rem_delta)
+
                 sub_total = len(subs)
                 if len(subs) > 60:
                     subs = subs[-60:]
@@ -4135,6 +4367,7 @@ def build_reconciliation(
                         **ep_summary,
                     }
                 )
+                return True
 
             # Group snapshots inside window W into bracketed episodes
             ep_start_idx = 0
@@ -4153,8 +4386,9 @@ def build_reconciliation(
 
                 if cur_a["is_clean"]:
                     # Inspect the contiguous zero-call clean run starting at i_cur to absorb
-                    # server-side idle replica jitter (e.g. 80.39% <-> 80.97% with 0 calls)
-                    # while preserving any genuine later unaccounted drop in the same idle period.
+                    # server-side idle replica jitter / lease refunds while preserving any genuine
+                    # later unaccounted drop (including drops that happen after a lease refund raised
+                    # the plateau above `r0`).
                     run_end = i_cur
                     j_peek = i_cur + 1
                     while j_peek < len(ann):
@@ -4165,9 +4399,20 @@ def build_reconciliation(
                         j_peek += 1
 
                     r0 = cur_a["pt"]["r"]
+                    peak_r = r0
                     plateau_last = i_cur
                     for k_run in range(i_cur, run_end + 1):
-                        if (r0 - ann[k_run]["pt"]["r"]) < QUOTA_DELTA_MIN:
+                        rk = ann[k_run]["pt"]["r"]
+                        if rk > peak_r:
+                            peak_r = rk
+                        if (r0 - rk) >= QUOTA_DELTA_MIN or (peak_r - rk) >= QUOTA_DELTA_MIN:
+                            rebounds_to_peak = any(
+                                (peak_r - ann[m_run]["pt"]["r"]) < QUOTA_DELTA_MIN
+                                for m_run in range(k_run + 1, run_end + 1)
+                            )
+                            if not rebounds_to_peak:
+                                break
+                        else:
                             plateau_last = k_run
                     target_r = ann[plateau_last]["pt"]["r"]
                     settle_idx = plateau_last
@@ -4189,7 +4434,7 @@ def build_reconciliation(
                             if confirm_span is None:
                                 confirm_span = span_s
 
-                    _emit_episode(
+                    emitted = _emit_episode(
                         ep_start_idx,
                         settle_idx,
                         right_anchor_eff=right_anchor_eff,
@@ -4197,7 +4442,11 @@ def build_reconciliation(
                         is_open_tail=False,
                         confirm_span_sec=confirm_span,
                     )
-                    ep_start_idx = plateau_last
+                    # If a lease refund pushed `target_r >= start_a.r` so no net drop was emitted,
+                    # preserve `ep_start_idx` whenever real calls occurred in `(start_a, plateau_last]`
+                    # so those calls carry forward into the next drop instead of being silently erased.
+                    if emitted or not _has_records(g_key, start_a["pt"]["ts"], ann[plateau_last]["pt"]["ts"]):
+                        ep_start_idx = plateau_last
                     i_cur = plateau_last + 1
                 else:
                     i_cur += 1
@@ -4303,13 +4552,15 @@ def build_reconciliation(
 
         total_drop_pct = round(sum(iv["drop_pct"] for iv in drop_intervals), 2)
         matched_drop_pct = round(sum(iv["drop_pct"] for iv in matched_drops), 2)
-        priced_drop_pct = round(sum(iv["drop_pct"] for iv in matched_drops if iv.get("cost_known", 0) > 0), 2)
+        priced_matched_drops = [iv for iv in matched_drops if iv["requests"] > 0 and iv.get("cost_known", 0) == iv["requests"]]
+        priced_drop_pct = round(sum(iv["drop_pct"] for iv in priced_matched_drops), 2)
         unaccounted_drop_pct = round(sum(iv["drop_pct"] for iv in unaccounted_drops), 2)
         rec_requests = sum(iv["requests"] for iv in matched_drops)
         rec_tokens = sum(iv["tokens"] for iv in matched_drops)
         rec_output = sum(iv["output"] for iv in matched_drops)
         rec_cost = round(sum(iv["cost"] for iv in matched_drops), 4)
-        avg_cost_per_pct = round(rec_cost / priced_drop_pct, 4) if (priced_drop_pct > 0 and rec_cost > 0) else None
+        rec_priced_cost = round(sum(iv["cost"] for iv in priced_matched_drops), 4)
+        avg_cost_per_pct = round(rec_priced_cost / priced_drop_pct, 4) if (priced_drop_pct > 0 and rec_priced_cost > 0) else None
         avg_tokens_per_pct = round(rec_tokens / matched_drop_pct) if (matched_drop_pct > 0 and rec_tokens > 0) else None
         avg_output_per_pct = round(rec_output / matched_drop_pct) if (matched_drop_pct > 0 and rec_output > 0) else None
 
@@ -4322,12 +4573,12 @@ def build_reconciliation(
         cal_unacc = [ep for ep in ep_drops if ep["calibration"] == "unaccounted"]
         total_unaccounted_episodes += len(cal_unacc)
 
-        ep_matched = [ep for ep in ep_drops if ep["calibration"] != "unaccounted"]
-        ep_priced = [ep for ep in ep_matched if ep.get("cost_known", 0) > 0]
+        ep_matched = [ep for ep in ep_drops if ep["calibration"] != "unaccounted" and ep["requests"] > 0]
+        ep_priced = [ep for ep in ep_matched if ep.get("cost_known", 0) == ep["requests"]]
         ep_total_drop_pct = round(sum(ep["drop_pct"] for ep in ep_drops), 2)
         ep_matched_drop_pct = round(sum(ep["drop_pct"] for ep in ep_matched), 2)
         ep_priced_drop_pct = round(sum(ep["drop_pct"] for ep in ep_priced), 2)
-        ep_unaccounted_drop_pct = round(sum(ep["drop_pct"] for ep in cal_unacc), 2)
+        ep_unaccounted_drop_pct = round(sum(ep["drop_pct"] for ep in ep_drops if ep["calibration"] == "unaccounted" or ep["requests"] == 0), 2)
         ep_total_reqs = sum(ep["requests"] for ep in ep_matched)
         ep_total_tokens = sum(ep["tokens"] for ep in ep_matched)
         ep_total_output = sum(ep["output"] for ep in ep_matched)
@@ -4336,7 +4587,7 @@ def build_reconciliation(
         prov_avg_cpp = round(ep_priced_cost / ep_priced_drop_pct, 4) if (ep_priced_drop_pct > 0 and ep_priced_cost > 0) else None
         prov_avg_tpp = round(ep_total_tokens / ep_matched_drop_pct) if (ep_matched_drop_pct > 0 and ep_total_tokens > 0) else None
 
-        cal_priced = [ep for ep in cal_eps if ep.get("cost_known", 0) > 0]
+        cal_priced = [ep for ep in cal_eps if ep["requests"] > 0 and ep.get("cost_known", 0) == ep["requests"]]
         cal_drop_pct = round(sum(ep["drop_pct"] for ep in cal_eps), 2)
         cal_priced_drop_pct = round(sum(ep["drop_pct"] for ep in cal_priced), 2)
         cal_cost = round(sum(ep["cost"] for ep in cal_priced), 4)
@@ -4381,6 +4632,13 @@ def build_reconciliation(
                     clipped_cost_curve.append(pt_c)
             if not clipped_cost_curve and prev_before is not None:
                 clipped_cost_curve.append([chart_min_ms, prev_before[1], prev_before[2]])
+            # Drop single-point orphan from a previous window when truncation lands exactly on a reset boundary
+            while (
+                len(clipped_cost_curve) >= 2
+                and clipped_cost_curve[0][0] == clipped_cost_curve[1][0]
+                and clipped_cost_curve[0][2] != clipped_cost_curve[1][2]
+            ):
+                clipped_cost_curve.pop(0)
         else:
             clipped_cost_curve = cost_curve_raw
         cost_curve = _downsample_cost_curve(clipped_cost_curve, max_points=260)
@@ -4392,90 +4650,90 @@ def build_reconciliation(
                 if qs_e > chart_min_ms
             ]
 
-        series_out.append(
-            {
-                "key": bk,
-                "group_key": g_key,
-                "group_name": meta["group_name"],
-                "window": meta["window"],
+        series_entry: dict[str, Any] = {
+            "key": bk,
+            "group_key": g_key,
+            "group_name": meta["group_name"],
+            "window": meta["window"],
+            "settle_sec": eff_settle_sec,
+            "snapshot_count": len(pts),
+            "current_pct": round(last_pt["r"] * 100, 1),
+            "current_reset_time": last_pt["rt"],
+            "last_ts": round(last_pt["ts"], 3),
+            "last_iso": last_pt["iso"],
+            "interval_count": len(drop_intervals),
+            "matched_count": len(matched_drops),
+            "unaccounted_count": len(unaccounted_drops),
+            "reset_count": len(reset_events),
+            "total_drop_pct": total_drop_pct,
+            "matched_drop_pct": matched_drop_pct,
+            "unaccounted_drop_pct": unaccounted_drop_pct,
+            "reconciled_requests": rec_requests,
+            "reconciled_tokens": rec_tokens,
+            "reconciled_output": rec_output,
+            "reconciled_cost": rec_cost,
+            "avg_cost_per_pct": avg_cost_per_pct,
+            "est_full_window_cost": round(avg_cost_per_pct * 100, 2) if avg_cost_per_pct is not None else None,
+            "avg_tokens_per_pct": avg_tokens_per_pct,
+            "est_full_window_tokens": round(avg_tokens_per_pct * 100) if avg_tokens_per_pct is not None else None,
+            "avg_output_per_pct": avg_output_per_pct,
+            "calibration_summary": {
                 "settle_sec": eff_settle_sec,
-                "snapshot_count": len(pts),
-                "current_pct": round(last_pt["r"] * 100, 1),
-                "current_reset_time": last_pt["rt"],
-                "last_ts": round(last_pt["ts"], 3),
-                "last_iso": last_pt["iso"],
-                "interval_count": len(drop_intervals),
-                "matched_count": len(matched_drops),
-                "unaccounted_count": len(unaccounted_drops),
-                "reset_count": len(reset_events),
-                "total_drop_pct": total_drop_pct,
-                "matched_drop_pct": matched_drop_pct,
-                "unaccounted_drop_pct": unaccounted_drop_pct,
-                "reconciled_requests": rec_requests,
-                "reconciled_tokens": rec_tokens,
-                "reconciled_output": rec_output,
-                "reconciled_cost": rec_cost,
-                "avg_cost_per_pct": avg_cost_per_pct,
-                "est_full_window_cost": round(avg_cost_per_pct * 100, 2) if avg_cost_per_pct is not None else None,
-                "avg_tokens_per_pct": avg_tokens_per_pct,
-                "est_full_window_tokens": round(avg_tokens_per_pct * 100) if avg_tokens_per_pct is not None else None,
-                "avg_output_per_pct": avg_output_per_pct,
-                "calibration_summary": {
-                    "settle_sec": eff_settle_sec,
-                    "mode": cal_mode,
-                    "episode_count": len(ep_drops),
-                    "calibrated_count": len(cal_eps),
-                    "confirmed_count": len(cal_confirmed),
-                    "partial_count": len(cal_partial),
-                    "active_count": len(cal_active),
-                    "unaccounted_count": len(cal_unacc),
-                    "total_drop_pct": ep_total_drop_pct,
-                    "matched_drop_pct": ep_matched_drop_pct,
-                    "unaccounted_drop_pct": ep_unaccounted_drop_pct,
-                    "total_requests": ep_total_reqs,
-                    "total_tokens": ep_total_tokens,
-                    "total_output": ep_total_output,
-                    "total_cost": ep_total_cost,
-                    "provisional_avg_cost_per_pct": prov_avg_cpp,
-                    "provisional_est_full_window_cost": round(prov_avg_cpp * 100, 2) if prov_avg_cpp is not None else None,
-                    "provisional_avg_tokens_per_pct": prov_avg_tpp,
-                    "calibrated_drop_pct": cal_drop_pct,
-                    "calibrated_priced_drop_pct": cal_priced_drop_pct,
-                    "calibrated_cost": cal_cost,
-                    "calibrated_requests": cal_reqs,
-                    "calibrated_tokens": cal_tokens,
-                    "calibrated_avg_cost_per_pct": cal_avg_cpp,
-                    "calibrated_est_full_window_cost": round(cal_avg_cpp * 100, 2) if cal_avg_cpp is not None else None,
-                    "calibrated_avg_tokens_per_pct": cal_avg_tpp,
-                    "cost_per_pct_min": round(min(range_vals), 4) if len(range_vals) >= 2 else None,
-                    "cost_per_pct_max": round(max(range_vals), 4) if len(range_vals) >= 2 else None,
-                    "range_sample_count": len(range_vals),
-                },
-                "since_last_change": {
-                    "since_ts": round(last_change_pt["ts"], 3),
-                    "since_iso": last_change_pt["iso"],
-                    "requests": tail_summary["requests"],
-                    "tokens": tail_summary["tokens"],
-                    "cost": tail_summary["cost"],
-                    "devices": tail_summary["devices"],
-                },
-                "points": [
-                    [
-                        round(p["ts"] * 1000),
-                        round(p["r"] * 100, 2),
-                        p["device_name"],
-                        pt_anchor_by_id.get(id(p), "active"),
-                        pt_win_cost_by_id.get(id(p), 0.0),
-                    ]
-                    for p in chart_pts
-                ],
-                "cost_curve": cost_curve,
-                "window_starts": [round(win["pts"][0]["r"] * 100, 2) for win in windows],
-                "quiet_spans": quiet_spans,
-                "episodes": list(reversed(episodes[-120:])),
-                "intervals": list(reversed(intervals[-120:])),
-            }
-        )
+                "mode": cal_mode,
+                "episode_count": len(ep_drops),
+                "calibrated_count": len(cal_eps),
+                "confirmed_count": len(cal_confirmed),
+                "partial_count": len(cal_partial),
+                "active_count": len(cal_active),
+                "unaccounted_count": len(cal_unacc),
+                "total_drop_pct": ep_total_drop_pct,
+                "matched_drop_pct": ep_matched_drop_pct,
+                "unaccounted_drop_pct": ep_unaccounted_drop_pct,
+                "total_requests": ep_total_reqs,
+                "total_tokens": ep_total_tokens,
+                "total_output": ep_total_output,
+                "total_cost": ep_total_cost,
+                "provisional_avg_cost_per_pct": prov_avg_cpp,
+                "provisional_est_full_window_cost": round(prov_avg_cpp * 100, 2) if prov_avg_cpp is not None else None,
+                "provisional_avg_tokens_per_pct": prov_avg_tpp,
+                "calibrated_drop_pct": cal_drop_pct,
+                "calibrated_priced_drop_pct": cal_priced_drop_pct,
+                "calibrated_cost": cal_cost,
+                "calibrated_requests": cal_reqs,
+                "calibrated_tokens": cal_tokens,
+                "calibrated_avg_cost_per_pct": cal_avg_cpp,
+                "calibrated_est_full_window_cost": round(cal_avg_cpp * 100, 2) if cal_avg_cpp is not None else None,
+                "calibrated_avg_tokens_per_pct": cal_avg_tpp,
+                "cost_per_pct_min": round(min(range_vals), 4) if len(range_vals) >= 2 else None,
+                "cost_per_pct_max": round(max(range_vals), 4) if len(range_vals) >= 2 else None,
+                "range_sample_count": len(range_vals),
+            },
+            "since_last_change": {
+                "since_ts": round(last_change_pt["ts"], 3),
+                "since_iso": last_change_pt["iso"],
+                "requests": tail_summary["requests"],
+                "tokens": tail_summary["tokens"],
+                "cost": tail_summary["cost"],
+                "devices": tail_summary["devices"],
+            },
+            "points": [
+                [
+                    round(p["ts"] * 1000),
+                    round(p["r"] * 100, 2),
+                    p["device_name"],
+                    pt_anchor_by_id.get(id(p), "active"),
+                    pt_win_cost_by_id.get(id(p), 0.0),
+                ]
+                for p in chart_pts
+            ],
+            "cost_curve": cost_curve,
+            "window_starts": [round(win["pts"][0]["r"] * 100, 2) for win in windows],
+            "quiet_spans": quiet_spans,
+            "episodes": list(reversed(episodes[-120:])),
+        }
+        if include_intervals:
+            series_entry["intervals"] = list(reversed(intervals[-120:]))
+        series_out.append(series_entry)
 
     return {
         "settle_sec": eff_settle_sec,
@@ -4983,6 +5241,8 @@ class UsageStore:
         req_model: str | None = None,
         req_query: str | None = None,
         device: str = "all",
+        include_reconcile: bool = True,
+        include_intervals: bool = False,
     ) -> dict[str, Any]:
         records, files, errors, side_duplicates = self.load()
         ui_settings = load_ui_settings()
@@ -5023,39 +5283,43 @@ class UsageStore:
             device_id=target_dev_id,
         )
         cached_quota = read_cached_quota() if ui_settings.get("show_server_quota", True) else None
-        local_q_hist = _read_local_quota_history()
         dev_name_map = {d["device_id"]: d["device_name"] for d in self._devices_summary}
-        peer_wm: dict[str, float] = {
-            d["device_id"]: float(d.get("last_ts") or 0.0)
-            for d in self._devices_summary
-            if not d.get("is_local")
-        }
-        raw_sync_state = _read_raw_drive_sync_state() or {}
-        for rfname, rmeta in (raw_sync_state.get("remote_files") or {}).items():
-            if not isinstance(rmeta, dict):
-                continue
-            mod_dt = parse_time(rmeta.get("modifiedTime") or "")
-            if mod_dt is None:
-                continue
-            mod_ts = mod_dt.timestamp()
-            for rx in (PEER_DEVICE_FILE_RE, PEER_USAGE_FILE_RE, PEER_QUOTA_FILE_RE):
-                m = rx.match(str(rfname))
-                if m:
-                    pid = m.group(1).lower()
-                    if pid != local_dev_id and mod_ts > peer_wm.get(pid, 0.0):
-                        peer_wm[pid] = mod_ts
-                    break
-        reconciliation = build_reconciliation(
-            self._all_merged_sorted,
-            local_q_hist,
-            self._peer_quota,
-            cached_quota,
-            local_dev_id,
-            local_dev_name,
-            device_names=dev_name_map,
-            settle_sec=int(ui_settings.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC),
-            peer_watermarks=peer_wm,
-        )
+        if include_reconcile:
+            local_q_hist = _read_local_quota_history()
+            peer_wm: dict[str, float] = {
+                d["device_id"]: float(d.get("last_ts") or 0.0)
+                for d in self._devices_summary
+                if not d.get("is_local")
+            }
+            raw_sync_state = _read_raw_drive_sync_state() or {}
+            for rfname, rmeta in (raw_sync_state.get("remote_files") or {}).items():
+                if not isinstance(rmeta, dict):
+                    continue
+                mod_dt = parse_time(rmeta.get("modifiedTime") or "")
+                if mod_dt is None:
+                    continue
+                mod_ts = mod_dt.timestamp()
+                for rx in (PEER_DEVICE_FILE_RE, PEER_USAGE_FILE_RE, PEER_QUOTA_FILE_RE):
+                    m = rx.match(str(rfname))
+                    if m:
+                        pid = m.group(1).lower()
+                        if pid != local_dev_id and mod_ts > peer_wm.get(pid, 0.0):
+                            peer_wm[pid] = mod_ts
+                        break
+            reconciliation: dict[str, Any] = build_reconciliation(
+                self._all_merged_sorted,
+                local_q_hist,
+                self._peer_quota,
+                cached_quota,
+                local_dev_id,
+                local_dev_name,
+                device_names=dev_name_map,
+                settle_sec=int(ui_settings.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC),
+                peer_watermarks=peer_wm,
+                include_intervals=include_intervals,
+            )
+        else:
+            reconciliation = {"omitted": True, "series": []}
         display_quota = (
             _build_peer_quota_fallback(self._peer_quota, cached_quota, device_names=dev_name_map)
             if ui_settings.get("show_server_quota", True)
@@ -5938,6 +6202,8 @@ def run_worker() -> int:
                 if req.get("ensure_page_fit") and limit > 0:
                     limit = max(limit, int(load_ui_settings().get("rows_per_page", 15)))
                 offset = number(req.get("offset", 0))
+                include_reconcile = bool(req.get("include_reconcile", True))
+                include_intervals = bool(req.get("include_intervals", False))
                 payload = store.query_report(
                     period,
                     source,
@@ -5948,6 +6214,8 @@ def run_worker() -> int:
                     req_model=req_model,
                     req_query=req_query,
                     device=req_device,
+                    include_reconcile=include_reconcile,
+                    include_intervals=include_intervals,
                 )
                 resp = {"id": req_id, "ok": True, "data": payload}
         except Exception as exc:
@@ -5973,6 +6241,8 @@ def main() -> int:
     parser.add_argument("--sync-drive", action="store_true", help="Sync per-device usage & quota ledger with Google Drive via official gdrive CLI")
     parser.add_argument("--sync-status", action="store_true", help="Print cached Google Drive sync status JSON")
     parser.add_argument("--reconcile", action="store_true", help="Print multi-device quota reconciliation report")
+    parser.add_argument("--no-reconcile", action="store_true", help="Skip multi-device quota reconciliation computation in --json output")
+    parser.add_argument("--include-intervals", action="store_true", help="Include legacy raw intervals array alongside episodes in reconciliation JSON")
     parser.add_argument("--force", action="store_true", help="Bypass cache/interval TTL when used with --quota or --sync-drive")
     parser.add_argument("--activity-sig", default=None, help="Optional local session activity signature for quota caching")
     parser.add_argument("--worker", action="store_true", help="Run persistent stdin/stdout JSON worker")
@@ -6009,7 +6279,7 @@ def main() -> int:
         )
         return 0
     if args.reconcile:
-        report = _DEFAULT_STORE.query_report("7d", "all", limit=1)
+        report = _DEFAULT_STORE.query_report("7d", "all", limit=1, include_reconcile=True, include_intervals=True)
         recon = report.get("reconciliation") or {}
         if args.as_json:
             print(json.dumps(recon, ensure_ascii=False, separators=(",", ":")))
@@ -6095,6 +6365,8 @@ def main() -> int:
                     req_model=args.model,
                     req_query=args.q,
                     device=args.device,
+                    include_reconcile=not args.no_reconcile,
+                    include_intervals=args.include_intervals,
                 ),
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -6111,6 +6383,7 @@ def main() -> int:
             req_model=args.model,
             req_query=args.q,
             device=args.device,
+            include_reconcile=False,
         )
         print(
             markdown(

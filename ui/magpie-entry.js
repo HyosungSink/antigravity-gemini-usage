@@ -24,7 +24,7 @@ const dashboard = createUsageDashboard(mount, {
   initialSearch: qParam,
   defaultLimit: 400,
   showThemeToggle: true,
-  fetchData: async ({ period, start, end, source, device, limit, offset, model, q }) => {
+  fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false, bypassCache = false }) => {
     const qs = new URLSearchParams({
       period: period || "default",
       limit: String(limit || 400),
@@ -36,6 +36,8 @@ const dashboard = createUsageDashboard(mount, {
     if (device && device !== "all") qs.set("device", device);
     if (model) qs.set("model", model);
     if (q) qs.set("q", q);
+    if (includeReconcile) qs.set("reconcile", "1");
+    if (bypassCache) qs.set("fresh", "1");
     const res = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;

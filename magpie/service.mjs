@@ -26,6 +26,8 @@ function cleanDate(value) {
 // --- Persistent async Python worker (Node & Bun compatible) ---
 let workerProc = null;
 let workerSeq = 0;
+let shuttingDown = false;
+let cacheEpoch = 0;
 let quotaProc = null;
 let quotaInflight = null;
 let quotaInflightForced = false;
@@ -37,6 +39,12 @@ const inflight = new Map();
 const microCache = new Map();
 const CACHE_TTL_MS = 1000;
 const MAX_CACHE_ENTRIES = 24;
+
+function invalidateQueryCache() {
+  cacheEpoch += 1;
+  microCache.clear();
+  inflight.clear();
+}
 
 function getMicroCache(key) {
   const entry = microCache.get(key);
@@ -70,6 +78,11 @@ function stopWorker(targetProc = workerProc) {
   if (workerProc === targetProc) {
     workerProc = null;
   }
+  if (shuttingDown) {
+    const err = new Error("usage server is shutting down");
+    err.isShutdownError = true;
+    rejectPendingFor(targetProc, err);
+  }
 }
 
 function rejectPendingFor(targetProc, err) {
@@ -83,6 +96,11 @@ function rejectPendingFor(targetProc, err) {
 }
 
 function ensureWorker() {
+  if (shuttingDown) {
+    const err = new Error("usage server is shutting down");
+    err.isShutdownError = true;
+    throw err;
+  }
   if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
     return workerProc;
   }
@@ -126,7 +144,7 @@ function ensureWorker() {
     rejectPendingFor(proc, err);
   });
 
-  proc.on("exit", (code) => {
+  proc.on("close", (code) => {
     if (workerProc === proc) workerProc = null;
     rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
   });
@@ -170,7 +188,7 @@ async function sendWorkerWithRetry(req) {
   try {
     return await sendWorkerRequest(req);
   } catch (err) {
-    if (err?.isWorkerAppError) throw err;
+    if (shuttingDown || err?.isWorkerAppError || err?.isShutdownError) throw err;
     if (shouldRecycleWorker(err)) {
       stopWorker(err.workerProc);
     }
@@ -178,7 +196,7 @@ async function sendWorkerWithRetry(req) {
   }
 }
 
-async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false } = {}) {
+async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -191,13 +209,17 @@ async function queryReport({ period = "default", start = "", end = "", source = 
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const fitFlag = ensurePageFit ? 1 : 0;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
+  const reconFlag = includeReconcile ? 1 : 0;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${reconFlag}:${selectedModel}:${selectedQ}`;
 
-  const cached = getMicroCache(key);
-  if (cached) return cached;
-  const existing = inflight.get(key);
-  if (existing) return existing;
+  if (!bypassCache) {
+    const cached = getMicroCache(key);
+    if (cached) return cached;
+    const existing = inflight.get(key);
+    if (existing) return existing;
+  }
 
+  const reqEpoch = cacheEpoch;
   const run = (async () => {
     const req = {
       cmd: "query",
@@ -209,12 +231,15 @@ async function queryReport({ period = "default", start = "", end = "", source = 
       limit: selectedLimit,
       offset: selectedOffset || undefined,
       ensure_page_fit: ensurePageFit || undefined,
+      include_reconcile: Boolean(includeReconcile),
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
     try {
       const data = await sendWorkerWithRetry(req);
-      setMicroCache(key, data);
+      if (reqEpoch === cacheEpoch) {
+        setMicroCache(key, data);
+      }
       return data;
     } finally {
       if (inflight.get(key) === run) {
@@ -223,7 +248,9 @@ async function queryReport({ period = "default", start = "", end = "", source = 
     }
   })();
 
-  inflight.set(key, run);
+  if (!bypassCache) {
+    inflight.set(key, run);
+  }
   return run;
 }
 
@@ -247,6 +274,9 @@ function stopQuotaProc(targetProc = quotaProc) {
 }
 
 function queryQuota({ force = false, activitySig = "" } = {}) {
+  if (shuttingDown) {
+    return Promise.reject(new Error("usage server is shutting down"));
+  }
   const forced = Boolean(force);
   if (quotaInflight && (!forced || quotaInflightForced)) {
     return quotaInflight;
@@ -254,22 +284,21 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   if (forced && quotaProc) {
     stopQuotaProc();
   }
+  const args = [REPORTER, "--quota"];
+  if (forced) args.push("--force");
+  if (activitySig) args.push("--activity-sig", String(activitySig));
+  let proc;
+  try {
+    proc = spawn("python3", args, {
+      cwd: HERE,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  quotaProc = proc;
   const run = new Promise((resolve, reject) => {
-    const args = [REPORTER, "--quota"];
-    if (forced) args.push("--force");
-    if (activitySig) args.push("--activity-sig", String(activitySig));
-    let proc;
-    try {
-      proc = spawn("python3", args, {
-        cwd: HERE,
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-      });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-    quotaProc = proc;
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -284,14 +313,14 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
       }
       if (err) reject(err);
       else {
-        microCache.clear();
+        invalidateQueryCache();
         resolve(val);
       }
     };
     const timer = setTimeout(() => {
       stopQuotaProc(proc);
       finish(new Error("quota query timed out"));
-    }, 30000);
+    }, 60000);
     proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
     proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
     proc.on("error", (err) => finish(err));
@@ -319,6 +348,9 @@ function stopSyncProc(targetProc = syncProc) {
 }
 
 function runDriveSync({ force = false } = {}) {
+  if (shuttingDown) {
+    return Promise.reject(new Error("usage server is shutting down"));
+  }
   const forced = Boolean(force);
   if (syncInflight && (!forced || syncInflightForced)) {
     return syncInflight;
@@ -326,21 +358,20 @@ function runDriveSync({ force = false } = {}) {
   if (forced && syncProc) {
     stopSyncProc();
   }
+  const args = [REPORTER, "--sync-drive"];
+  if (forced) args.push("--force");
+  let proc;
+  try {
+    proc = spawn("python3", args, {
+      cwd: HERE,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  syncProc = proc;
   const run = new Promise((resolve, reject) => {
-    const args = [REPORTER, "--sync-drive"];
-    if (forced) args.push("--force");
-    let proc;
-    try {
-      proc = spawn("python3", args, {
-        cwd: HERE,
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-      });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-    syncProc = proc;
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -355,14 +386,14 @@ function runDriveSync({ force = false } = {}) {
       }
       if (err) reject(err);
       else {
-        microCache.clear();
+        invalidateQueryCache();
         resolve(val);
       }
     };
     const timer = setTimeout(() => {
       stopSyncProc(proc);
       finish(new Error("drive sync timed out"));
-    }, 60000);
+    }, 120000);
     proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
     proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
     proc.on("error", (err) => finish(err));
@@ -453,7 +484,7 @@ async function sendHydratedIndex(res, url, headOnly = false) {
     let bootTimer = null;
     try {
       bootData = await Promise.race([
-        queryReport({ period, start, end, source, device, model, q, limit, ensurePageFit: true }),
+        queryReport({ period, start, end, source, device, model, q, limit, ensurePageFit: true, includeReconcile: false }),
         new Promise((resolve) => {
           bootTimer = setTimeout(() => resolve(null), 220);
         }),
@@ -483,6 +514,7 @@ function readJsonBody(req, maxBytes = 8192) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let tooLarge = false;
     let settled = false;
     const fail = (err) => {
       if (settled) return;
@@ -493,14 +525,23 @@ function readJsonBody(req, maxBytes = 8192) {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        fail(new Error("request body too large"));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        if (total > maxBytes * 16) {
+          fail(new Error("request body too large"));
+        }
         return;
       }
-      chunks.push(chunk);
+      if (!tooLarge) {
+        chunks.push(chunk);
+      }
     });
     req.on("end", () => {
       if (settled) return;
+      if (tooLarge) {
+        fail(new Error("request body too large"));
+        return;
+      }
       settled = true;
       try {
         const text = Buffer.concat(chunks).toString("utf8").trim();
@@ -519,16 +560,11 @@ async function getSettings() {
 
 async function saveSettings(patch, reset = false) {
   const data = await sendWorkerWithRetry({ cmd: "save_settings", settings: patch, reset: Boolean(reset) });
-  microCache.clear();
+  invalidateQueryCache();
   return data;
 }
 
 export async function startServer({ port = 3498 } = {}) {
-  // Start warming cache immediately in background while binding HTTP port
-  setImmediate(() => {
-    void queryReport({ period: "default", source: "all", limit: 400, ensurePageFit: true }).catch(() => {});
-  });
-
   let actualPort = port;
   const isAllowedOrigin = (origin) =>
     typeof origin === "string" &&
@@ -586,7 +622,7 @@ export async function startServer({ port = 3498 } = {}) {
           body = await readJsonBody(req);
         } catch (error) {
           const status = /too large/i.test(error?.message) ? 413 : 400;
-          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin, false, status === 413 ? { Connection: "close" } : null);
           return;
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -621,7 +657,7 @@ export async function startServer({ port = 3498 } = {}) {
           body = await readJsonBody(req);
         } catch (error) {
           const status = /too large/i.test(error?.message) ? 413 : 400;
-          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin, false, status === 413 ? { Connection: "close" } : null);
           return;
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -656,7 +692,7 @@ export async function startServer({ port = 3498 } = {}) {
           body = await readJsonBody(req);
         } catch (error) {
           const status = /too large/i.test(error?.message) ? 413 : 400;
-          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+          sendJson(res, status, { error: error?.message || String(error) }, reqOrigin, false, status === 413 ? { Connection: "close" } : null);
           return;
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -682,6 +718,8 @@ export async function startServer({ port = 3498 } = {}) {
     }
     if (url.pathname === "/api/data") {
       try {
+        const reconParam = url.searchParams.get("reconcile") || url.searchParams.get("include_reconcile") || "";
+        const freshParam = url.searchParams.get("fresh") || url.searchParams.get("bypass_cache") || "";
         const data = await queryReport({
           period: url.searchParams.get("period") || "default",
           start: url.searchParams.get("start") || "",
@@ -692,6 +730,8 @@ export async function startServer({ port = 3498 } = {}) {
           q: url.searchParams.get("q") || "",
           limit: url.searchParams.get("limit") || 400,
           offset: url.searchParams.get("offset") || 0,
+          includeReconcile: reconParam === "1" || reconParam === "true",
+          bypassCache: freshParam === "1" || freshParam === "true",
         });
         sendJson(res, 200, data, reqOrigin, headOnly);
       } catch (error) {
@@ -718,15 +758,6 @@ export async function startServer({ port = 3498 } = {}) {
     sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
 
-  const onProcessExit = () => { stopWorker(); stopQuotaProc(); stopSyncProc(); };
-  process.once("exit", onProcessExit);
-  server.on("close", () => {
-    process.removeListener("exit", onProcessExit);
-    stopWorker();
-    stopQuotaProc();
-    stopSyncProc();
-  });
-
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => {
@@ -739,10 +770,28 @@ export async function startServer({ port = 3498 } = {}) {
     });
   });
 
-  const stop = () => new Promise((resolve) => {
+  shuttingDown = false;
+  const shutdownChildren = () => {
+    shuttingDown = true;
     stopWorker();
     stopQuotaProc();
     stopSyncProc();
+  };
+  const onProcessExit = () => { shutdownChildren(); };
+  process.once("exit", onProcessExit);
+  server.on("close", () => {
+    process.removeListener("exit", onProcessExit);
+    shutdownChildren();
+  });
+
+  // Start warming cache only after the HTTP port bound cleanly
+  setImmediate(() => {
+    if (shuttingDown) return;
+    void queryReport({ period: "default", source: "all", limit: 400, ensurePageFit: true, includeReconcile: false }).catch(() => {});
+  });
+
+  const stop = () => new Promise((resolve) => {
+    shutdownChildren();
     server.close(() => resolve());
     if (typeof server.closeAllConnections === "function") {
       server.closeAllConnections();

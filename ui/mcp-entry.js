@@ -48,7 +48,7 @@ async function boot() {
     initialPeriod: "default",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, source, device, limit, offset, model, q }) => {
+    fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false }) => {
       const args = { period, limit };
       if (offset && offset > 0) args.offset = offset;
       if (start) args.start = start;
@@ -57,6 +57,7 @@ async function boot() {
       if (device && device !== "all") args.device = device;
       if (model) args.model = model;
       if (q) args.q = q;
+      if (includeReconcile) args.include_reconcile = true;
       const res = await app.callServerTool({
         name: "get_usage_data",
         arguments: args,
@@ -65,13 +66,17 @@ async function boot() {
         const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to load usage data";
         throw new Error(msg);
       }
-      if (res && res.structuredContent && res.structuredContent.totals) {
+      if (res && res.structuredContent && res.structuredContent.totals && Array.isArray(res.structuredContent.requests)) {
         return res.structuredContent;
       }
       if (res && res.content && res.content[0] && res.content[0].text) {
-        return JSON.parse(res.content[0].text);
+        let parsed = null;
+        try { parsed = JSON.parse(res.content[0].text); } catch {}
+        if (parsed && typeof parsed === "object" && parsed.totals && Array.isArray(parsed.requests)) {
+          return parsed;
+        }
       }
-      throw new Error("Empty response from usage server");
+      throw new Error("Incomplete response from usage server");
     },
     saveSettings: async (patch) => {
       const res = await app.callServerTool({
@@ -138,11 +143,11 @@ async function boot() {
       if (args.period) dashboard.getState().period = args.period;
       if (args.source) dashboard.getState().source = args.source;
       if (args.device) dashboard.getState().device = args.device;
-      if (args.start) {
-        dashboard.getState().customStart = args.start;
+      if (args.start) dashboard.getState().customStart = args.start;
+      if (args.end) dashboard.getState().customEnd = args.end;
+      if (args.start || args.end) {
         dashboard.getState().period = "custom";
       }
-      if (args.end) dashboard.getState().customEnd = args.end;
     }
     if (!dashboard.getState().data) {
       dashboard.renderSkeleton();
