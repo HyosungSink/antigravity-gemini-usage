@@ -384,7 +384,6 @@
                 <h2 class="settings-title">${i(n.title)}</h2>
                 <span class="settings-status-pill${E}">${i(g.badge)}</span>
               </div>
-              <p class="settings-subtitle">${i(n.subtitle)}</p>
             </div>
             <div class="recon-top-actions">
               ${L}

@@ -4740,7 +4740,6 @@ export function createUsageDashboard(mount, adapter) {
                 <h2 class="settings-title">${esc(rc.title)}</h2>
                 <span class="settings-status-pill${syncPillCls}">${esc(syncInfo.badge)}</span>
               </div>
-              <p class="settings-subtitle">${esc(rc.subtitle)}</p>
             </div>
             <div class="recon-top-actions">
               ${sampleBtnHtml}
