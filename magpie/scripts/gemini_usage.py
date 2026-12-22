@@ -3879,10 +3879,53 @@ def build_reconciliation(
         pt_anchor_by_id: dict[int, str] = {}
         pt_win_cost_by_id: dict[int, float] = {}
         cost_curve_raw: list[list[Any]] = []
+        idle_jitter_ids: set[int] = set()
 
         for w_idx, win in enumerate(windows):
             w_pts = win["pts"]
             has_following_reset = win["reset_after"] is not None
+
+            # Identify strictly zero-call in-place idle rebounds (e.g. 80.97% -> 80.39% -> 80.97%
+            # with 0 intervening calls) to denoise the chart curve without touching active/non-inplace rebounds.
+            if len(w_pts) >= 3:
+                w_in_flight = [
+                    False if wp.get("is_reset_origin") else _inspect_quiet_at(g_key, wp["ts"])[1]
+                    for wp in w_pts
+                ]
+                seg_lo = 0
+                while seg_lo < len(w_pts):
+                    if w_pts[seg_lo].get("is_reset_origin") or w_in_flight[seg_lo]:
+                        seg_lo += 1
+                        continue
+                    seg_hi = seg_lo
+                    while (
+                        seg_hi + 1 < len(w_pts)
+                        and not w_pts[seg_hi + 1].get("is_reset_origin")
+                        and not w_in_flight[seg_hi + 1]
+                        and not _has_records(g_key, w_pts[seg_hi]["ts"], w_pts[seg_hi + 1]["ts"])
+                    ):
+                        seg_hi += 1
+                    if seg_hi - seg_lo >= 2:
+                        i_j = seg_lo
+                        while i_j < seg_hi:
+                            r_base = w_pts[i_j]["r"]
+                            j_match = -1
+                            for cand in range(i_j + 1, seg_hi + 1):
+                                if abs(w_pts[cand]["r"] - r_base) < QUOTA_DELTA_MIN:
+                                    j_match = cand
+                                    break
+                            if j_match >= i_j + 2 and all(
+                                (r_base - w_pts[k]["r"]) >= QUOTA_DELTA_MIN
+                                and (w_pts[j_match]["r"] - w_pts[k]["r"]) >= QUOTA_DELTA_MIN
+                                for k in range(i_j + 1, j_match)
+                            ):
+                                for k in range(i_j + 1, j_match):
+                                    idle_jitter_ids.add(id(w_pts[k]))
+                                i_j = j_match
+                            else:
+                                i_j += 1
+                    seg_lo = seg_hi + 1
+
             ann: list[dict[str, Any]] = []
 
             for i_pt, wp in enumerate(w_pts):
@@ -3906,6 +3949,8 @@ def build_reconciliation(
                         for k_prev in range(len(ann) - 1, -1, -1):
                             prev_a = ann[k_prev]
                             prev_p = prev_a["pt"]
+                            if id(prev_p) in idle_jitter_ids:
+                                continue
                             if abs(prev_p["r"] - wp["r"]) >= QUOTA_DELTA_MIN:
                                 break
                             if prev_a["in_flight"] or _has_records(g_key, prev_p["ts"], wp["ts"]):
@@ -4314,8 +4359,8 @@ def build_reconciliation(
         ]
         cal_mode = "calibrated" if cal_avg_cpp is not None else ("provisional" if (prov_avg_cpp is not None or avg_cost_per_pct is not None) else "empty")
 
-        # Compact timeline points including synthetic 100% reset origins (max 300 points; keep start, end, anchors, and all change points first)
-        chart_pts_src = [wp for win in windows for wp in win["pts"]]
+        # Compact timeline points including synthetic 100% reset origins (excluding zero-call in-place idle jitter dips)
+        chart_pts_src = [wp for win in windows for wp in win["pts"] if id(wp) not in idle_jitter_ids]
         if len(chart_pts_src) > 300:
             step = max(1, len(chart_pts_src) // 260)
             sampled_pts: list[dict[str, Any]] = []

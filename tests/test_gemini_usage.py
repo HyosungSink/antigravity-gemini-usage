@@ -2961,6 +2961,17 @@ class UsageTests(unittest.TestCase):
                 ep_unacc_w = sw["episodes"][0]
                 self.assertEqual(ep_unacc_w["calibration"], "unaccounted")
                 self.assertAlmostEqual(ep_unacc_w["drop_pct"], 0.05, places=2)
+
+                # Chart points denoise ONLY zero-call in-place idle rebounds (80.97 -> 80.39 -> 80.97 at t0+2100),
+                # while keeping active / non-in-place rebounds (e.g. 82.78 -> 81.92 -> 82.43) intact!
+                sw_chart_pcts = [p[1] for p in sw["points"]]
+                # t0+2100 (80.39% sandwiched between 80.97% at t0+1500 and 80.97% at t0+2400 with 0 calls) is denoised!
+                self.assertNotIn(round((t0 + 2100) * 1000), [p[0] for p in sw["points"]])
+                # Active non-in-place rebound in recon_r5 (82.78 -> 81.92 -> 82.43 with calls) MUST remain in chart points!
+                self.assertIn(81.92, [p[1] for p in s_w["points"]])
+                self.assertIn(82.43, [p[1] for p in s_w["points"]])
+                # Trailing genuine 0-call drop (80.38 -> 80.33, does NOT rebound) MUST remain in chart points!
+                self.assertIn(80.33, sw_chart_pcts)
             finally:
                 module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = orig_retry_delays
                 module._QUOTA_MEM_CACHE = (None, None)
