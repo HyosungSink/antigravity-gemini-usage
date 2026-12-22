@@ -55,11 +55,12 @@ PRICES: dict[str, dict[str, float]] = {
         "cache_read": 0.15,
         "cache_write": 3.0,
     },
+    # Calibrated from Antigravity server quota metering (4x gemini-4-neon across input/output/cache_read)
     "gemini-4-carbon": {
-        "input": 4.0,
-        "output": 20.0,
-        "cache_read": 0.2,
-        "cache_write": 4.0,
+        "input": 12.0,
+        "output": 60.0,
+        "cache_read": 0.6,
+        "cache_write": 12.0,
     },
     "gemini-4-argon": {
         "input": 4.0,
@@ -113,7 +114,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync)-.+\.tmp$")
-CACHE_VERSION = 12
+CACHE_VERSION = 13
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
