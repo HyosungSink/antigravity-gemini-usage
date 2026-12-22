@@ -3473,6 +3473,11 @@ def build_reconciliation(
             diff = curr["r"] - prev["r"]
             prev_rt_dt = parse_time(prev["rt"]) if prev["rt"] else None
             curr_rt_dt = parse_time(curr["rt"]) if curr["rt"] else None
+            same_rt_window = bool(
+                prev_rt_dt is not None
+                and curr_rt_dt is not None
+                and abs((curr_rt_dt - prev_rt_dt).total_seconds()) <= 300
+            )
             rt_jumped = bool(
                 prev_rt_dt is not None
                 and curr_rt_dt is not None
@@ -3487,8 +3492,15 @@ def build_reconciliation(
                     or (curr_rt_dt - prev_rt_dt).total_seconds() > 300
                 )
             )
-
-            is_reset = diff >= 0.005 or rt_jumped or rt_passed
+            # Ignore normal server-side transient quota rebounds/refunds within the same window;
+            # only treat a raw upward jump as a reset when reset_time moved/passed or quota jumped
+            # massively back near full (or >=15% / near-full when reset_time metadata is absent).
+            rebound_is_reset = (
+                (diff >= 0.25 and curr["r"] >= 0.95)
+                if same_rt_window
+                else ((diff >= 0.05 and curr["r"] >= 0.95) or diff >= 0.15)
+            )
+            is_reset = rt_jumped or rt_passed or rebound_is_reset
             if is_reset:
                 has_mid_rt = bool(
                     prev_rt_dt is not None
@@ -3806,7 +3818,8 @@ def build_reconciliation(
                 cur_a = ann[i_cur]
                 drop_frac_w = start_a["pt"]["r"] - cur_a["pt"]["r"]
                 if drop_frac_w < 0.0005:
-                    if cur_a["is_clean"] and not _has_records(g_key, start_a["pt"]["ts"], cur_a["pt"]["ts"]):
+                    # Slide anchor forward only across truly flat zero-call plateaus (never upward on a server rebound)
+                    if abs(drop_frac_w) < 0.0005 and cur_a["is_clean"] and not _has_records(g_key, start_a["pt"]["ts"], cur_a["pt"]["ts"]):
                         ep_start_idx = i_cur
                     i_cur += 1
                     continue

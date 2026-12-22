@@ -2540,6 +2540,33 @@ class UsageTests(unittest.TestCase):
                 ep_cal_fast = recon_fast["series"][0]["episodes"][1]
                 self.assertEqual(ep_cal_fast["end_ts"], round(t0 + 600, 3))
                 self.assertEqual(ep_cal_fast["right_anchor"], "confirmed")  # peeked ahead to t0+920 flat confirmation!
+
+                # 4. Transient server-side quota rebound within same reset_time window (e.g. 82.98% -> 81.92% -> 82.43% -> 82.28%)
+                #    MUST NOT be misclassified as a quota reset; idle-bracketed episode absorbs the dip cleanly!
+                rebound_snaps = [
+                    mk_snap(t0, 0.8298),
+                    mk_snap(t0 + 300, 0.8278),
+                    mk_snap(t0 + 600, 0.8192),  # transient dip
+                    mk_snap(t0 + 900, 0.8243),  # +0.51% server-side rebound inside same reset_time window!
+                    mk_snap(t0 + 1200, 0.8228),
+                    mk_snap(t0 + 1900, 0.8228),  # quiet settled anchor (>= 600s after last call at t0+1100)
+                ]
+                rebound_recs = [
+                    mk_rec(t0 + 100, 3000, "gemini-4-neon", 10.0, "rb1"),
+                    mk_rec(t0 + 500, 3000, "gemini-4-neon", 10.0, "rb2"),
+                    mk_rec(t0 + 1100, 3000, "gemini-4-neon", 8.0, "rb3"),
+                ]
+                recon_rb = module.build_reconciliation(
+                    rebound_recs, rebound_snaps, [], None, "mac-local", "MacBook", settle_sec=600
+                )
+                s_rb = recon_rb["series"][0]
+                self.assertEqual(s_rb["reset_count"], 0)
+                self.assertEqual(len(s_rb["episodes"]), 1)
+                ep_rb = s_rb["episodes"][0]
+                self.assertEqual(ep_rb["calibration"], "calibrated")
+                self.assertAlmostEqual(ep_rb["drop_pct"], 0.70, places=2)  # exact 82.98% - 82.28%!
+                self.assertAlmostEqual(ep_rb["cost"], 28.0, places=2)
+                self.assertAlmostEqual(ep_rb["cost_per_pct"], 40.0, places=2)
             finally:
                 module._QUOTA_HISTORY_MEM_CACHE = (None, [])
                 module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
