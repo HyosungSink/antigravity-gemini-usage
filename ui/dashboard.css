@@ -3442,6 +3442,48 @@ table.req-table tr.detail-row td {
   border-top: 2px solid #d97706;
 }
 
+.recon-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.recon-zoom-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(79, 70, 229, 0.24);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-strong);
+}
+
+.recon-zoom-pill[hidden] {
+  display: none;
+}
+
+.recon-zoom-reset {
+  border: 0;
+  background: var(--surface);
+  color: var(--text-secondary);
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.recon-zoom-reset:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
 .recon-chart-stage {
   position: relative;
   width: 100%;
@@ -3450,6 +3492,25 @@ table.req-table tr.detail-row td {
 
 .recon-chart-stage.is-stacked {
   height: 304px;
+}
+
+.recon-brush-stage {
+  position: relative;
+  width: 100%;
+  height: 38px;
+  margin-top: 2px;
+  user-select: none;
+  touch-action: none;
+}
+
+.recon-brush-stage[hidden] {
+  display: none;
+}
+
+.recon-brush-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .recon-table th.right,

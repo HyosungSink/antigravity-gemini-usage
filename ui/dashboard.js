@@ -566,6 +566,8 @@ const I18N = {
       chartLegendCost: "累计等价消耗",
       chartLegendQuiet: "空白沉降期",
       chartLegendUnacc: "未匹配扣减",
+      zoomReset: "重置全览",
+      brushHint: "左右拖动窗帘手柄缩放时间范围，拖动中间平移，双击重置",
       tableTitle: "空白夹逼校准段",
       tableMeta: (snaps, settleMin) => `${snaps} 个快照 · 静默阈值 ${settleMin} 分钟 · 点击展开过程快照与明细`,
       colWindow: "时间区间",
@@ -944,6 +946,8 @@ const I18N = {
       chartLegendCost: "Cumulative Est. Cost",
       chartLegendQuiet: "Quiet gap",
       chartLegendUnacc: "Unaccounted",
+      zoomReset: "Reset zoom",
+      brushHint: "Drag curtain handles to zoom, drag window to pan, double-click to reset",
       tableTitle: "Idle-Bracketed Calibration Segments",
       tableMeta: (snaps, settleMin) => `${snaps} snapshots · ${settleMin}m settle window · Click row for raw snapshots & breakdown`,
       colWindow: "Time Window",
@@ -1344,6 +1348,7 @@ export function createUsageDashboard(mount, adapter) {
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
     reconcileSeriesKey: "",
+    reconcileZoom: {},
     expandedIntervalKey: null,
     data: null,
     quota: null,
@@ -1382,6 +1387,8 @@ export function createUsageDashboard(mount, adapter) {
   let searchTimer = null;
   let hoverRafId = 0;
   let reconHoverRafId = 0;
+  let reconBrushRafId = 0;
+  let reconActiveDragCleanup = null;
   let isPointerDown = false;
   let pendingBlurCommit = null;
   let darkMediaQuery = null;
@@ -5036,7 +5043,10 @@ export function createUsageDashboard(mount, adapter) {
         </div>
         <div class="card recon-chart-card">
           <div class="recon-card-head">
-            <span class="recon-card-title">${esc(rc.chartTitle)}</span>
+            <div class="recon-head-left">
+              <span class="recon-card-title">${esc(rc.chartTitle)}</span>
+              <span class="recon-zoom-pill" id="reconcile-zoom-pill" hidden></span>
+            </div>
             <div class="recon-chart-legend">
               <span class="recon-leg-item"><span class="recon-leg-line"></span>${esc(rc.chartLegendQuota)}</span>
               ${hasEstQuotaCurve ? `<span class="recon-leg-item" title="${esc(rc.kpiPerPctTip)}"><span class="recon-leg-line est"></span>${esc(rc.chartLegendEstQuota(money(effCpp, true)))}</span>` : ""}
@@ -5048,6 +5058,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
           </div>
           <div class="recon-chart-stage${hasFullQuotaCurve ? " is-stacked" : ""}" id="reconcile-chart-stage"></div>
+          <div class="recon-brush-stage" id="reconcile-brush-stage" title="${esc(rc.brushHint)}"></div>
         </div>
         <div class="card table-card">
           <div class="recon-card-head">
@@ -5120,12 +5131,23 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function renderReconcileChartCanvas() {
+    if (reconActiveDragCleanup) {
+      reconActiveDragCleanup();
+      reconActiveDragCleanup = null;
+    }
     const stage = mount.querySelector("#reconcile-chart-stage");
+    const brushStage = mount.querySelector("#reconcile-brush-stage");
+    const zoomPill = mount.querySelector("#reconcile-zoom-pill");
     if (!stage || !state.data) return;
     const active = getActiveReconcileSeries(state.data);
     const pts = (active && active.points) || [];
     if (!active || !pts.length) {
       stage.innerHTML = `<div class="chart-empty">${esc(t().noChartData)}</div>`;
+      if (brushStage) {
+        brushStage.innerHTML = "";
+        brushStage.hidden = true;
+      }
+      if (zoomPill) zoomPill.hidden = true;
       return;
     }
 
@@ -5238,24 +5260,42 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
-    // Lower-panel Y-axis for implied full-window dollar quota (3 grid intervals so $3.9K maps cleanly to $0..$4.5K)
-    let maxFullCore = 0;
+    // Pre-group cost curve segments once for O(log N) evaluation & fallback rendering
+    const costRawSegments = [];
+    if (costCurveRaw.length >= 2) {
+      let curSegId = null;
+      let curArr = [];
+      for (const cp of costCurveRaw) {
+        const tsMs = Number(cp[0]);
+        const cVal = Number(cp[1] || 0);
+        const segId = cp[2] ?? 0;
+        if (curSegId !== null && segId !== curSegId) {
+          if (curArr.length) costRawSegments.push(curArr);
+          curArr = [];
+        }
+        curSegId = segId;
+        curArr.push({ ts: tsMs, cost: cVal, segId });
+      }
+      if (curArr.length) costRawSegments.push(curArr);
+    }
+
+    // Full-range bounds for implied full-window dollar quota (lower panel)
+    let maxFullCoreAll = 0;
     for (const fp of fullQuotaLineRaw) {
-      if (fp.fullQuota > maxFullCore) maxFullCore = fp.fullQuota;
+      if (fp.fullQuota > maxFullCoreAll) maxFullCoreAll = fp.fullQuota;
     }
     for (const sp of fullQuotaSegPtsRaw) {
-      if (!sp.isSmall && sp.fullQuota > maxFullCore) maxFullCore = sp.fullQuota;
+      if (!sp.isSmall && sp.fullQuota > maxFullCoreAll) maxFullCoreAll = sp.fullQuota;
     }
-    let maxFullAxisRaw = maxFullCore;
+    let maxFullAxisAll = maxFullCoreAll;
     for (const sp of fullQuotaSegPtsRaw) {
-      if (sp.isSmall && sp.fullQuota > maxFullAxisRaw && sp.fullQuota <= maxFullCore * 1.8) {
-        maxFullAxisRaw = sp.fullQuota;
+      if (sp.isSmall && sp.fullQuota > maxFullAxisAll && sp.fullQuota <= maxFullCoreAll * 1.8) {
+        maxFullAxisAll = sp.fullQuota;
       }
     }
-    const useStackedFullPanel = fullQuotaLineRaw.length > 0 && maxFullAxisRaw > 0;
-    const fullAxis = useStackedFullPanel ? computeNiceYAxis(maxFullAxisRaw, { fixedTicks: 3 }) : null;
-    const fallbackCostAxis = !useStackedFullPanel && maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null;
-    const quotaAxis = computeQuotaYAxis(pts, estAllPcts);
+    const useStackedFullPanel = fullQuotaLineRaw.length > 0 && maxFullAxisAll > 0;
+    const fallbackCostAxisBase = !useStackedFullPanel && maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null;
+    const fullQuotaAxisMini = computeQuotaYAxis(pts, []);
 
     stage.classList.toggle("is-stacked", useStackedFullPanel);
     const rect = stage.getBoundingClientRect();
@@ -5264,7 +5304,7 @@ export function createUsageDashboard(mount, adapter) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const padL = 52;
-    const padR = fallbackCostAxis ? 54 : 16;
+    const padR = fallbackCostAxisBase ? 54 : 16;
     const padT = 14;
     const padB = 26;
     const plotW = W - padL - padR;
@@ -5281,15 +5321,12 @@ export function createUsageDashboard(mount, adapter) {
     const fullPlotBottom = botBaseY;
 
     const rawSpan = Math.max(0, maxTs - minTs);
-    const domainStart = rawSpan < 60_000 ? minTs - 180_000 : minTs - rawSpan * 0.03;
-    const domainEnd = rawSpan < 60_000 ? maxTs + 180_000 : maxTs + rawSpan * 0.03;
-    const spanMs = Math.max(1, domainEnd - domainStart);
+    const fullStartMs = rawSpan < 60_000 ? minTs - 180_000 : minTs - rawSpan * 0.02;
+    const fullEndMs = rawSpan < 60_000 ? maxTs + 180_000 : maxTs + rawSpan * 0.02;
+    const fullSpanMs = Math.max(1, fullEndMs - fullStartMs);
+    const canBrush = rawSpan >= 60_000 && pts.length >= 2;
+    const minZoomSpanMs = Math.min(fullSpanMs, Math.max(60_000, fullSpanMs * 0.015));
 
-    const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
-    const pctSpan = Math.max(0.01, quotaAxis.yMax - quotaAxis.yMin);
-    const yPct = (p) => topBaseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * topH;
-    const yFull = (v) => (fullAxis ? botBaseY - (Math.max(0, Math.min(fullAxis.yMax, v)) / fullAxis.yMax) * botH : botBaseY);
-    const yFallbackCost = (c) => (fallbackCostAxis ? topBaseY - (Math.max(0, c) / fallbackCostAxis.yMax) * topH : topBaseY);
     const fmtDollarTick = (v) => {
       if (v <= 0) return "$0";
       if (v >= 1000) return `$${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1).replace(/\.0$/, "")}K`;
@@ -5297,362 +5334,35 @@ export function createUsageDashboard(mount, adapter) {
       return money(v, true);
     };
     const fmtFullDollar = (v) => (v >= 1000 ? `$${Math.round(v).toLocaleString("en-US")}` : money(v, true));
-
-    stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-canvas chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
-    const canvas = stage.querySelector(".chart-canvas");
-    const overlay = stage.querySelector(".chart-overlay");
-    if (!canvas || !overlay) return;
-    const ctx = canvas.getContext("2d");
-    const octx = overlay.getContext("2d");
-    if (!ctx || !octx) return;
-
-    ctx.scale(dpr, dpr);
-    octx.scale(dpr, dpr);
-    const dark = isDarkActive();
-    const gridColor = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.14)";
-    const dividerColor = dark ? "rgba(148,163,184,0.24)" : "rgba(100,116,139,0.22)";
-    const axisColor = dark ? "#8c96ab" : "#747e94";
-    const lineColor = dark ? "#818cf8" : "#4f46e5";
-    const estLineColor = dark ? "#fb923c" : "#ea580c";
-    const costLineColor = dark ? "#34d399" : "#059669";
-    const quietFill = dark ? "rgba(45, 212, 191, 0.085)" : "rgba(13, 148, 136, 0.065)";
-    const quietBorder = dark ? "rgba(45, 212, 191, 0.28)" : "rgba(13, 148, 136, 0.24)";
-    const unaccBarFill = dark ? "rgba(251,191,36,0.18)" : "rgba(245,158,11,0.15)";
-    const unaccBarStroke = dark ? "#fbbf24" : "#d97706";
-
-    // 1. Quiet-gap vertical bands across upper (and lower) panels
-    for (const qs of quietSpans) {
-      const sMs = Number(qs[0]);
-      const eMs = Number(qs[1]);
-      if (eMs < domainStart || sMs > domainEnd) continue;
-      const x1 = Math.max(padL, Math.min(W - padR, xOf(sMs)));
-      const x2 = Math.max(padL, Math.min(W - padR, xOf(eMs)));
-      const qw = Math.max(2, x2 - x1);
-      ctx.fillStyle = quietFill;
-      ctx.fillRect(x1, topY, qw, topH);
-      ctx.fillStyle = quietBorder;
-      ctx.fillRect(x1, topY, qw, 2);
-      if (useStackedFullPanel) {
-        ctx.fillStyle = quietFill;
-        ctx.fillRect(x1, botY, qw, botH);
-      }
-    }
-
-    // 2. Episode hit-boxes & unaccounted vertical highlight bands
-    const epBoxes = [];
-    for (const iv of epDrops) {
-      const startMs = Number(iv.start_ts) * 1000;
-      const endMs = Number(iv.end_ts) * 1000;
-      if (endMs < domainStart || startMs > domainEnd) continue;
-      const x1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
-      const x2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
-      const bw = Math.max(6, x2 - x1);
-      if (iv.status === "unaccounted" || iv.calibration === "unaccounted") {
-        ctx.fillStyle = unaccBarFill;
-        ctx.fillRect(x1, topY, bw, topH);
-        ctx.fillStyle = unaccBarStroke;
-        ctx.fillRect(x1, topY, bw, 2.5);
-        if (useStackedFullPanel) {
-          ctx.fillStyle = unaccBarFill;
-          ctx.fillRect(x1, botY, bw, botH);
-        }
-      }
-      epBoxes.push({ x0: x1, x1: x1 + bw, iv });
-    }
-
-    // 3. Upper Panel grid & Left Quota % Y ticks
-    ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
-    ctx.strokeStyle = gridColor;
-    ctx.lineWidth = 1;
-    const fmtQuotaTick = (v) => {
-      if (quotaAxis.step < 1) return `${Number(v.toFixed(1))}%`;
-      return `${Math.round(v * 10) / 10}%`;
+    const fmtZoomSpan = (sMs, eMs) => {
+      const d1 = new Date(sMs);
+      const d2 = new Date(eMs);
+      const p2 = (n) => String(n).padStart(2, "0");
+      const sameDay = d1.getFullYear() === d2.getFullYear() && d1.getMonth() === d2.getMonth() && d1.getDate() === d2.getDate();
+      const t1 = `${p2(d1.getHours())}:${p2(d1.getMinutes())}`;
+      const t2 = `${p2(d2.getHours())}:${p2(d2.getMinutes())}`;
+      if (sameDay) return `${t1}–${t2}`;
+      return `${p2(d1.getMonth() + 1)}-${p2(d1.getDate())} ${t1}–${p2(d2.getMonth() + 1)}-${p2(d2.getDate())} ${t2}`;
     };
-    for (let i = 0; i <= 4; i++) {
-      const pVal = quotaAxis.yMin + quotaAxis.step * i;
-      const y = Math.round(yPct(pVal)) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(W - padR, y);
-      ctx.stroke();
+    const drawRoundRect = (c2d, x, y, w, h, r) => {
+      const rr = Math.min(r, w / 2, h / 2);
+      c2d.beginPath();
+      c2d.moveTo(x + rr, y);
+      c2d.lineTo(x + w - rr, y);
+      c2d.quadraticCurveTo(x + w, y, x + w, y + rr);
+      c2d.lineTo(x + w, y + h - rr);
+      c2d.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+      c2d.lineTo(x + rr, y + h);
+      c2d.quadraticCurveTo(x, y + h, x, y + h - rr);
+      c2d.lineTo(x, y + rr);
+      c2d.quadraticCurveTo(x, y, x + rr, y);
+      c2d.closePath();
+    };
 
-      ctx.fillStyle = lineColor;
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(fmtQuotaTick(pVal), padL - 7, y);
-
-      if (fallbackCostAxis) {
-        const cVal = (fallbackCostAxis.yMax / 4) * i;
-        ctx.fillStyle = costLineColor;
-        ctx.textAlign = "left";
-        ctx.fillText(fmtDollarTick(cVal), W - padR + 7, y);
-      }
-    }
-
-    // 3b. Lower Panel divider, sub-label, grid & Left Full-Window $ Y ticks
-    if (useStackedFullPanel && fullAxis) {
-      const divY = Math.round(topBaseY + panelGap * 0.36) + 0.5;
-      ctx.save();
-      ctx.strokeStyle = dividerColor;
-      ctx.setLineDash([2, 3]);
-      ctx.beginPath();
-      ctx.moveTo(padL, divY);
-      ctx.lineTo(W - padR, divY);
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.fillStyle = costLineColor;
-      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(t().reconcile.chartSubFullQuota(active.window), padL + 2, botY - 5);
-
-      ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.strokeStyle = gridColor;
-      ctx.lineWidth = 1;
-      for (let i = 0; i <= 3; i++) {
-        const fVal = (fullAxis.yMax / 3) * i;
-        const y = Math.round(yFull(fVal)) + 0.5;
-        ctx.beginPath();
-        ctx.moveTo(padL, y);
-        ctx.lineTo(W - padR, y);
-        ctx.stroke();
-
-        ctx.fillStyle = costLineColor;
-        ctx.textAlign = "right";
-        ctx.textBaseline = "middle";
-        ctx.fillText(fmtDollarTick(fVal), padL - 7, y);
-      }
-    }
-
-    // Build costSegments for tooltip evaluation (and fallback right-axis curve before first tracked drop)
-    const costSegments = [];
-    if (costCurveRaw.length >= 2) {
-      let curSegId = null;
-      let curArr = [];
-      for (const cp of costCurveRaw) {
-        const tsMs = Number(cp[0]);
-        const cVal = Number(cp[1] || 0);
-        const segId = cp[2] ?? 0;
-        const ptObj = { x: xOf(tsMs), y: yFallbackCost(cVal), ts: tsMs, cost: cVal, segId };
-        if (curSegId !== null && segId !== curSegId) {
-          if (curArr.length) costSegments.push(curArr);
-          curArr = [];
-        }
-        curSegId = segId;
-        curArr.push(ptObj);
-      }
-      if (curArr.length) costSegments.push(curArr);
-    }
-
-    // 4. Upper Panel curves: reset lines, fallback cost (if 0 drops), cost-implied % (orange dashed), actual % (indigo solid)
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(padL, topY, plotW, topH);
-    ctx.clip();
-
-    for (const rv of resets) {
-      const rx = xOf(Number(rv.end_ts) * 1000);
-      if (rx < padL || rx > W - padR) continue;
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = costLineColor;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(rx, topY);
-      ctx.lineTo(rx, topBaseY);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    if (!useStackedFullPanel && fallbackCostAxis && costSegments.length) {
-      for (const segPts of costSegments) {
-        if (segPts.length < 2) continue;
-        const cGrad = ctx.createLinearGradient(0, topY, 0, topBaseY);
-        cGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.16 : 0.11));
-        cGrad.addColorStop(1, hexToRgba(costLineColor, 0.008));
-        ctx.beginPath();
-        ctx.moveTo(segPts[0].x, topBaseY);
-        for (const sp of segPts) ctx.lineTo(sp.x, sp.y);
-        ctx.lineTo(segPts[segPts.length - 1].x, topBaseY);
-        ctx.closePath();
-        ctx.fillStyle = cGrad;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.moveTo(segPts[0].x, segPts[0].y);
-        for (let i = 1; i < segPts.length; i++) ctx.lineTo(segPts[i].x, segPts[i].y);
-        ctx.strokeStyle = costLineColor;
-        ctx.lineWidth = 1.9;
-        ctx.lineJoin = "round";
-        ctx.lineCap = "round";
-        ctx.stroke();
-      }
-    }
-
-    const estSegments = estRawSegments.map((seg) =>
-      seg.map((pt) => ({ ...pt, x: xOf(pt.ts), y: yPct(pt.pct) }))
-    );
-    if (estSegments.length) {
-      ctx.save();
-      ctx.setLineDash([5.5, 3.5]);
-      ctx.strokeStyle = estLineColor;
-      ctx.lineWidth = 2;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      for (const segPts of estSegments) {
-        if (segPts.length < 2) continue;
-        ctx.beginPath();
-        ctx.moveTo(segPts[0].x, segPts[0].y);
-        for (let i = 1; i < segPts.length; i++) ctx.lineTo(segPts[i].x, segPts[i].y);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    const pxPts = pts.map((p) => ({
-      x: xOf(Number(p[0])),
-      y: yPct(Number(p[1])),
-      ts: Number(p[0]),
-      pct: Number(p[1]),
-      dev: p[2] || "",
-      anchor: p[3] || "active",
-      winCost: p[4] != null ? Number(p[4]) : null,
-    }));
-    if (pxPts.length >= 2) {
-      ctx.beginPath();
-      ctx.moveTo(pxPts[0].x, pxPts[0].y);
-      for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i].x, pxPts[i].y);
-      ctx.strokeStyle = lineColor;
-      ctx.lineWidth = 2.2;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // Upper Panel anchor dots
-    for (const p of pxPts) {
-      if (p.x < padL - 2 || p.x > W - padR + 2) continue;
-      const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
-      if (isCleanAnchor) {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 4.1, 0, Math.PI * 2);
-        ctx.fillStyle = dark ? "#151822" : "#ffffff";
-        ctx.fill();
-        ctx.strokeStyle = p.anchor === "confirmed" ? costLineColor : lineColor;
-        ctx.lineWidth = 2.1;
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, pxPts.length <= 40 ? 2.8 : 1.9, 0, Math.PI * 2);
-        ctx.fillStyle = lineColor;
-        ctx.fill();
-      }
-    }
-
-    // 5. Lower Panel: Implied Full-Window Equivalent Dollar Quota curve & per-segment diamonds (zero overlap!)
-    const fullQuotaLine = fullQuotaLineRaw.map((fp) => ({
-      ...fp,
-      x: xOf(fp.ts),
-      y: yFull(fp.fullQuota),
-    }));
-    const fullQuotaSegPts = fullQuotaSegPtsRaw.map((sp) => ({
-      ...sp,
-      x: xOf(sp.ts),
-      y: yFull(sp.fullQuota),
-    }));
-
-    if (useStackedFullPanel && fullAxis) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(padL, botY, plotW, botH);
-      ctx.clip();
-
-      for (const rv of resets) {
-        const rx = xOf(Number(rv.end_ts) * 1000);
-        if (rx < padL || rx > W - padR) continue;
-        ctx.save();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = costLineColor;
-        ctx.lineWidth = 1.1;
-        ctx.globalAlpha = 0.7;
-        ctx.beginPath();
-        ctx.moveTo(rx, botY);
-        ctx.lineTo(rx, botBaseY);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      if (fullQuotaLine.length >= 2) {
-        const fGrad = ctx.createLinearGradient(0, botY, 0, botBaseY);
-        fGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.18 : 0.12));
-        fGrad.addColorStop(1, hexToRgba(costLineColor, 0.01));
-        ctx.beginPath();
-        ctx.moveTo(fullQuotaLine[0].x, botBaseY);
-        for (const fp of fullQuotaLine) ctx.lineTo(fp.x, fp.y);
-        ctx.lineTo(fullQuotaLine[fullQuotaLine.length - 1].x, botBaseY);
-        ctx.closePath();
-        ctx.fillStyle = fGrad;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.moveTo(fullQuotaLine[0].x, fullQuotaLine[0].y);
-        for (let i = 1; i < fullQuotaLine.length; i++) ctx.lineTo(fullQuotaLine[i].x, fullQuotaLine[i].y);
-        ctx.strokeStyle = costLineColor;
-        ctx.lineWidth = 2;
-        ctx.lineJoin = "round";
-        ctx.lineCap = "round";
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      for (const sp of fullQuotaSegPts) {
-        if (sp.x < padL - 2 || sp.x > W - padR + 2) continue;
-        const r = sp.isCal && !sp.isSmall ? 4.4 : 3.4;
-        const dy = Math.max(botY + r, Math.min(botBaseY - r, sp.y));
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(sp.x, dy - r);
-        ctx.lineTo(sp.x + r, dy);
-        ctx.lineTo(sp.x, dy + r);
-        ctx.lineTo(sp.x - r, dy);
-        ctx.closePath();
-        if (sp.isCal && !sp.isSmall) {
-          ctx.fillStyle = costLineColor;
-          ctx.fill();
-          ctx.strokeStyle = dark ? "#151822" : "#ffffff";
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        } else {
-          ctx.globalAlpha = 0.82;
-          ctx.fillStyle = dark ? "#151822" : "#ffffff";
-          ctx.fill();
-          ctx.strokeStyle = costLineColor;
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-    }
-
-    // Shared Bottom X-axis ticks
-    const tickCount = Math.min(5, Math.max(2, Math.floor(plotW / 120)));
-    ctx.fillStyle = axisColor;
-    ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
-    ctx.textBaseline = "top";
-    for (let i = 0; i <= tickCount; i++) {
-      const frac = i / tickCount;
-      const tMs = domainStart + spanMs * frac;
-      const x = padL + plotW * frac;
-      ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center";
-      ctx.fillText(formatAxisTime(tMs, spanMs), x, fullPlotBottom + 7);
-    }
-
-    // Helper: evaluate cumulative equivalent cost at timestamp tsMs (for hover tooltip)
+    // Pure time-domain evaluators (independent of current zoom)
     const evalCostAt = (tsMs) => {
-      if (!costSegments.length) return null;
-      for (const seg of costSegments) {
+      if (!costRawSegments.length) return null;
+      for (const seg of costRawSegments) {
         const s0 = seg[0].ts;
         const s1 = seg[seg.length - 1].ts;
         if (tsMs < s0 - 1 || tsMs > s1 + 1) continue;
@@ -5674,33 +5384,31 @@ export function createUsageDashboard(mount, adapter) {
       return null;
     };
 
-    // Helper: evaluate converged implied full-window quota ($) at timestamp tsMs
     const evalFullQuotaAt = (tsMs) => {
-      if (!useStackedFullPanel || !fullQuotaLine.length) return null;
-      if (tsMs < fullQuotaLine[0].ts - 1) return null;
-      if (tsMs >= fullQuotaLine[fullQuotaLine.length - 1].ts) {
-        return fullQuotaLine[fullQuotaLine.length - 1].fullQuota;
+      if (!useStackedFullPanel || !fullQuotaLineRaw.length) return null;
+      if (tsMs < fullQuotaLineRaw[0].ts - 1) return null;
+      if (tsMs >= fullQuotaLineRaw[fullQuotaLineRaw.length - 1].ts) {
+        return fullQuotaLineRaw[fullQuotaLineRaw.length - 1].fullQuota;
       }
       let lo = 0;
-      let hi = fullQuotaLine.length - 1;
+      let hi = fullQuotaLineRaw.length - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (fullQuotaLine[mid].ts < tsMs) lo = mid + 1;
+        if (fullQuotaLineRaw[mid].ts < tsMs) lo = mid + 1;
         else hi = mid;
       }
-      const p1 = fullQuotaLine[lo];
+      const p1 = fullQuotaLineRaw[lo];
       if (lo === 0 || Math.abs(p1.ts - tsMs) < 1) return p1.fullQuota;
-      const p0 = fullQuotaLine[lo - 1];
+      const p0 = fullQuotaLineRaw[lo - 1];
       const dt = p1.ts - p0.ts;
       if (dt <= 0) return p1.fullQuota;
       const f = Math.max(0, Math.min(1, (tsMs - p0.ts) / dt));
       return p0.fullQuota + (p1.fullQuota - p0.fullQuota) * f;
     };
 
-    // Helper: evaluate cost-implied estimated quota % at timestamp tsMs
     const evalEstQuotaAt = (tsMs) => {
-      if (!estSegments.length) return null;
-      for (const seg of estSegments) {
+      if (!estRawSegments.length) return null;
+      for (const seg of estRawSegments) {
         const s0 = seg[0].ts;
         const s1 = seg[seg.length - 1].ts;
         if (tsMs < s0 - 1 || tsMs > s1 + 1) continue;
@@ -5722,29 +5430,977 @@ export function createUsageDashboard(mount, adapter) {
       return null;
     };
 
-    // Helper: evaluate quota % linearly along pxPts at timestamp tsMs
     const evalQuotaAt = (tsMs) => {
-      if (!pxPts.length) return null;
-      if (tsMs <= pxPts[0].ts) return pxPts[0].pct;
-      if (tsMs >= pxPts[pxPts.length - 1].ts) return pxPts[pxPts.length - 1].pct;
+      if (!pts.length) return null;
+      if (tsMs <= Number(pts[0][0])) return Number(pts[0][1]);
+      if (tsMs >= Number(pts[pts.length - 1][0])) return Number(pts[pts.length - 1][1]);
       let lo = 0;
-      let hi = pxPts.length - 1;
+      let hi = pts.length - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (pxPts[mid].ts < tsMs) lo = mid + 1;
+        if (Number(pts[mid][0]) < tsMs) lo = mid + 1;
         else hi = mid;
       }
-      const p1 = pxPts[lo];
-      if (lo === 0 || Math.abs(p1.ts - tsMs) < 1) return p1.pct;
-      const p0 = pxPts[lo - 1];
-      const dt = p1.ts - p0.ts;
-      if (dt <= 0) return p1.pct;
-      const f = Math.max(0, Math.min(1, (tsMs - p0.ts) / dt));
-      return p0.pct + (p1.pct - p0.pct) * f;
+      const p1 = pts[lo];
+      if (lo === 0 || Math.abs(Number(p1[0]) - tsMs) < 1) return Number(p1[1]);
+      const p0 = pts[lo - 1];
+      const dt = Number(p1[0]) - Number(p0[0]);
+      if (dt <= 0) return Number(p1[1]);
+      const f = Math.max(0, Math.min(1, (tsMs - Number(p0[0])) / dt));
+      return Number(p0[1]) + (Number(p1[1]) - Number(p0[1])) * f;
+    };
+
+    const resolveZoomWindow = () => {
+      if (!canBrush) return { startMs: fullStartMs, endMs: fullEndMs, isZoomed: false };
+      const z = state.reconcileZoom && state.reconcileZoom[active.key];
+      if (!z) return { startMs: fullStartMs, endMs: fullEndMs, isZoomed: false };
+      let s = z.leftPinned ? fullStartMs : Math.max(fullStartMs, Math.min(fullEndMs - minZoomSpanMs, Number(z.startTs)));
+      let e = z.rightPinned ? fullEndMs : Math.min(fullEndMs, Math.max(s + minZoomSpanMs, Number(z.endTs)));
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e - s < minZoomSpanMs * 0.9) {
+        delete state.reconcileZoom[active.key];
+        return { startMs: fullStartMs, endMs: fullEndMs, isZoomed: false };
+      }
+      const edgeTol = fullSpanMs * 0.002;
+      const isZoomed = s > fullStartMs + edgeTol || e < fullEndMs - edgeTol;
+      if (!isZoomed) {
+        delete state.reconcileZoom[active.key];
+        return { startMs: fullStartMs, endMs: fullEndMs, isZoomed: false };
+      }
+      return { startMs: s, endMs: e, isZoomed: true };
+    };
+
+    const setZoomWindow = (rawS, rawE) => {
+      if (!canBrush) return;
+      let s = Math.min(rawS, rawE);
+      let e = Math.max(rawS, rawE);
+      s = Math.max(fullStartMs, Math.min(fullEndMs - minZoomSpanMs, s));
+      e = Math.min(fullEndMs, Math.max(s + minZoomSpanMs, e));
+      if (e - s < minZoomSpanMs) {
+        s = Math.max(fullStartMs, e - minZoomSpanMs);
+      }
+      const edgeTol = fullSpanMs * 0.002;
+      const leftPinned = s <= fullStartMs + edgeTol;
+      const rightPinned = e >= fullEndMs - edgeTol;
+      if (!state.reconcileZoom) state.reconcileZoom = {};
+      if (leftPinned && rightPinned) {
+        delete state.reconcileZoom[active.key];
+      } else {
+        state.reconcileZoom[active.key] = {
+          startTs: leftPinned ? fullStartMs : s,
+          endTs: rightPinned ? fullEndMs : e,
+          leftPinned,
+          rightPinned,
+        };
+      }
+    };
+
+    const resetZoomWindow = () => {
+      if (state.reconcileZoom) delete state.reconcileZoom[active.key];
+      scheduleDrawView();
+    };
+
+    stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-canvas chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
+    const canvas = stage.querySelector(".chart-canvas");
+    const overlay = stage.querySelector(".chart-overlay");
+    if (!canvas || !overlay) return;
+    const ctx = canvas.getContext("2d");
+    const octx = overlay.getContext("2d");
+    if (!ctx || !octx) return;
+    ctx.scale(dpr, dpr);
+    octx.scale(dpr, dpr);
+
+    // Setup curtain brush minimap canvas once
+    let brushCanvas = null;
+    let bctx = null;
+    const BH = 38;
+    const trackY = 4;
+    const trackH = BH - 8;
+    if (brushStage) {
+      if (canBrush) {
+        brushStage.hidden = false;
+        brushStage.innerHTML = `<canvas class="recon-brush-canvas" width="${Math.round(W * dpr)}" height="${Math.round(BH * dpr)}" style="width:${W}px;height:${BH}px"></canvas>`;
+        brushCanvas = brushStage.querySelector(".recon-brush-canvas");
+        bctx = brushCanvas ? brushCanvas.getContext("2d") : null;
+        if (bctx) bctx.scale(dpr, dpr);
+      } else {
+        brushStage.innerHTML = "";
+        brushStage.hidden = true;
+      }
+    }
+
+    const dark = isDarkActive();
+    const gridColor = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.14)";
+    const dividerColor = dark ? "rgba(148,163,184,0.24)" : "rgba(100,116,139,0.22)";
+    const axisColor = dark ? "#8c96ab" : "#747e94";
+    const lineColor = dark ? "#818cf8" : "#4f46e5";
+    const estLineColor = dark ? "#fb923c" : "#ea580c";
+    const costLineColor = dark ? "#34d399" : "#059669";
+    const quietFill = dark ? "rgba(45, 212, 191, 0.085)" : "rgba(13, 148, 136, 0.065)";
+    const quietBorder = dark ? "rgba(45, 212, 191, 0.28)" : "rgba(13, 148, 136, 0.24)";
+    const unaccBarFill = dark ? "rgba(251,191,36,0.18)" : "rgba(245,158,11,0.15)";
+    const unaccBarStroke = dark ? "#fbbf24" : "#d97706";
+
+    // Mutable viewport state updated by drawView() and read by hover / drag handlers
+    let view = {
+      domainStart: fullStartMs,
+      domainEnd: fullEndMs,
+      spanMs: fullSpanMs,
+      isZoomed: false,
+      quotaAxis: fullQuotaAxisMini,
+      fullAxis: null,
+      fallbackCostAxis: fallbackCostAxisBase,
+      xOf: (tsMs) => padL + ((tsMs - fullStartMs) / fullSpanMs) * plotW,
+      yPct: () => topBaseY,
+      yFull: () => botBaseY,
+      yFallbackCost: () => topBaseY,
+      pxPts: [],
+      epBoxes: [],
+      selX0: padL,
+      selX1: padL + plotW,
+    };
+    let brushHoverHandle = "";
+    let brushActiveMode = "";
+    let mainBrushDragging = false;
+
+    const xOfFull = (tsMs) => padL + ((tsMs - fullStartMs) / fullSpanMs) * plotW;
+
+    const drawBrushCurtain = () => {
+      if (!bctx || !canBrush) return;
+      bctx.clearRect(0, 0, W, BH);
+      const bx = padL;
+      const bw = plotW;
+      const by = trackY;
+      const bh = trackH;
+      const selX0 = Math.max(bx, Math.min(bx + bw, xOfFull(view.domainStart)));
+      const selX1 = Math.max(selX0 + 4, Math.min(bx + bw, xOfFull(view.domainEnd)));
+      view.selX0 = selX0;
+      view.selX1 = selX1;
+
+      // Track background & border
+      drawRoundRect(bctx, bx, by, bw, bh, 6);
+      bctx.fillStyle = dark ? "rgba(30, 41, 59, 0.42)" : "rgba(241, 245, 249, 0.72)";
+      bctx.fill();
+      bctx.strokeStyle = dark ? "rgba(148, 163, 184, 0.20)" : "rgba(148, 163, 184, 0.30)";
+      bctx.lineWidth = 1;
+      bctx.stroke();
+
+      // Clipped minimap content (quiet bands, resets, sparkline, left/right curtains)
+      bctx.save();
+      drawRoundRect(bctx, bx, by, bw, bh, 6);
+      bctx.clip();
+
+      for (const qs of quietSpans) {
+        const qx1 = Math.max(bx, Math.min(bx + bw, xOfFull(Number(qs[0]))));
+        const qx2 = Math.max(bx, Math.min(bx + bw, xOfFull(Number(qs[1]))));
+        if (qx2 > qx1) {
+          bctx.fillStyle = quietFill;
+          bctx.fillRect(qx1, by, Math.max(1.5, qx2 - qx1), bh);
+        }
+      }
+
+      for (const rv of resets) {
+        const rx = xOfFull(Number(rv.end_ts) * 1000);
+        if (rx < bx || rx > bx + bw) continue;
+        bctx.save();
+        bctx.setLineDash([2, 2]);
+        bctx.strokeStyle = costLineColor;
+        bctx.globalAlpha = 0.55;
+        bctx.lineWidth = 1;
+        bctx.beginPath();
+        bctx.moveTo(rx, by);
+        bctx.lineTo(rx, by + bh);
+        bctx.stroke();
+        bctx.restore();
+      }
+
+      // Mini sparkline across full timeline
+      const mSpan = Math.max(0.01, fullQuotaAxisMini.yMax - fullQuotaAxisMini.yMin);
+      const yMini = (p) => by + bh - 4 - ((Math.max(fullQuotaAxisMini.yMin, Math.min(fullQuotaAxisMini.yMax, p)) - fullQuotaAxisMini.yMin) / mSpan) * (bh - 8);
+      if (pts.length >= 2) {
+        bctx.beginPath();
+        bctx.moveTo(xOfFull(Number(pts[0][0])), by + bh);
+        for (const p of pts) bctx.lineTo(xOfFull(Number(p[0])), yMini(Number(p[1])));
+        bctx.lineTo(xOfFull(Number(pts[pts.length - 1][0])), by + bh);
+        bctx.closePath();
+        bctx.fillStyle = hexToRgba(lineColor, dark ? 0.14 : 0.10);
+        bctx.fill();
+
+        bctx.beginPath();
+        bctx.moveTo(xOfFull(Number(pts[0][0])), yMini(Number(pts[0][1])));
+        for (let i = 1; i < pts.length; i++) bctx.lineTo(xOfFull(Number(pts[i][0])), yMini(Number(pts[i][1])));
+        bctx.strokeStyle = hexToRgba(lineColor, 0.78);
+        bctx.lineWidth = 1.4;
+        bctx.lineJoin = "round";
+        bctx.stroke();
+      }
+
+      // Left & Right frosted curtains (outside selected range)
+      const curtainColor = dark ? "rgba(10, 14, 24, 0.62)" : "rgba(148, 163, 184, 0.30)";
+      if (selX0 > bx + 0.5) {
+        bctx.fillStyle = curtainColor;
+        bctx.fillRect(bx, by, selX0 - bx, bh);
+      }
+      if (selX1 < bx + bw - 0.5) {
+        bctx.fillStyle = curtainColor;
+        bctx.fillRect(selX1, by, bx + bw - selX1, bh);
+      }
+
+      // Subtle highlight tint inside selected window when zoomed
+      if (view.isZoomed) {
+        bctx.fillStyle = dark ? "rgba(129, 140, 248, 0.09)" : "rgba(79, 70, 229, 0.055)";
+        bctx.fillRect(selX0, by, selX1 - selX0, bh);
+      }
+      bctx.restore();
+
+      // Selected window top/bottom rails + vertical curtain rods
+      bctx.strokeStyle = lineColor;
+      bctx.lineWidth = 1.5;
+      bctx.beginPath();
+      bctx.moveTo(selX0, by + 0.75);
+      bctx.lineTo(selX1, by + 0.75);
+      bctx.moveTo(selX0, by + bh - 0.75);
+      bctx.lineTo(selX1, by + bh - 0.75);
+      bctx.stroke();
+
+      bctx.lineWidth = 2;
+      bctx.beginPath();
+      bctx.moveTo(selX0, by);
+      bctx.lineTo(selX0, by + bh);
+      bctx.moveTo(selX1, by);
+      bctx.lineTo(selX1, by + bh);
+      bctx.stroke();
+
+      // Tactile left & right curtain pull handles
+      const drawHandle = (hx, side) => {
+        const hw = 10;
+        const hh = 20;
+        const hy = by + (bh - hh) / 2;
+        const isLit = brushActiveMode === side || brushHoverHandle === side;
+        drawRoundRect(bctx, hx - hw / 2, hy, hw, hh, 4);
+        bctx.fillStyle = isLit ? lineColor : (dark ? "#1b2030" : "#ffffff");
+        bctx.fill();
+        bctx.strokeStyle = lineColor;
+        bctx.lineWidth = 1.5;
+        bctx.stroke();
+
+        // Two subtle grip bars
+        bctx.strokeStyle = isLit ? "#ffffff" : lineColor;
+        bctx.lineWidth = 1.1;
+        bctx.beginPath();
+        bctx.moveTo(hx - 1.5, hy + 5.5);
+        bctx.lineTo(hx - 1.5, hy + hh - 5.5);
+        bctx.moveTo(hx + 1.5, hy + 5.5);
+        bctx.lineTo(hx + 1.5, hy + hh - 5.5);
+        bctx.stroke();
+      };
+      drawHandle(selX0, "left");
+      drawHandle(selX1, "right");
+
+      // Show crisp inline edge timestamps while actively dragging
+      if (brushActiveMode) {
+        const p2 = (n) => String(n).padStart(2, "0");
+        const fmtHm = (ms) => {
+          const d = new Date(ms);
+          return `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+        };
+        const lblL = fmtHm(view.domainStart);
+        const lblR = fmtHm(view.domainEnd);
+        bctx.font = "600 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
+        bctx.textBaseline = "middle";
+        const drawTag = (txt, anchorX, preferRight) => {
+          const tw = bctx.measureText(txt).width + 8;
+          let tx = preferRight ? anchorX + 8 : anchorX - 8 - tw;
+          if (tx < bx + 2) tx = anchorX + 8;
+          if (tx + tw > bx + bw - 2) tx = anchorX - 8 - tw;
+          drawRoundRect(bctx, tx, by + bh / 2 - 8, tw, 16, 4);
+          bctx.fillStyle = dark ? "rgba(15, 23, 42, 0.90)" : "rgba(255, 255, 255, 0.92)";
+          bctx.fill();
+          bctx.strokeStyle = hexToRgba(lineColor, 0.45);
+          bctx.lineWidth = 1;
+          bctx.stroke();
+          bctx.fillStyle = lineColor;
+          bctx.textAlign = "center";
+          bctx.fillText(txt, tx + tw / 2, by + bh / 2 + 0.5);
+        };
+        if (selX1 - selX0 >= 94) {
+          drawTag(lblL, selX0, true);
+          drawTag(lblR, selX1, false);
+        } else {
+          drawTag(`${lblL}–${lblR}`, (selX0 + selX1) / 2, true);
+        }
+      }
+    };
+
+    const drawView = () => {
+      const zWin = resolveZoomWindow();
+      const domainStart = zWin.startMs;
+      const domainEnd = zWin.endMs;
+      const spanMs = Math.max(1, domainEnd - domainStart);
+      const isZoomed = zWin.isZoomed;
+
+      // Dynamic Upper Y-axis fitted strictly to points inside the active zoom viewport
+      const visQuotaPts = [];
+      for (const p of pts) {
+        const tsMs = Number(p[0]);
+        if (tsMs >= domainStart && tsMs <= domainEnd) visQuotaPts.push(p);
+      }
+      if (isZoomed) {
+        const edgeL = evalQuotaAt(domainStart);
+        const edgeR = evalQuotaAt(domainEnd);
+        if (edgeL != null) visQuotaPts.push([domainStart, edgeL]);
+        if (edgeR != null) visQuotaPts.push([domainEnd, edgeR]);
+      }
+      const visEstPcts = [];
+      for (const seg of estRawSegments) {
+        for (const pt of seg) {
+          if (pt.ts >= domainStart && pt.ts <= domainEnd) visEstPcts.push(pt.pct);
+        }
+      }
+      if (isZoomed) {
+        const eL = evalEstQuotaAt(domainStart);
+        const eR = evalEstQuotaAt(domainEnd);
+        if (eL != null) visEstPcts.push(eL);
+        if (eR != null) visEstPcts.push(eR);
+      }
+      const quotaAxis = computeQuotaYAxis(visQuotaPts.length ? visQuotaPts : pts, visEstPcts);
+
+      // Dynamic Lower Y-axis fitted to visible implied full-window values
+      let fullAxis = null;
+      if (useStackedFullPanel) {
+        let visMaxCore = 0;
+        for (const fp of fullQuotaLineRaw) {
+          if (fp.ts >= domainStart && fp.ts <= domainEnd && fp.fullQuota > visMaxCore) {
+            visMaxCore = fp.fullQuota;
+          }
+        }
+        if (isZoomed) {
+          const fL = evalFullQuotaAt(domainStart);
+          const fR = evalFullQuotaAt(domainEnd);
+          if (fL != null && fL > visMaxCore) visMaxCore = fL;
+          if (fR != null && fR > visMaxCore) visMaxCore = fR;
+        }
+        for (const sp of fullQuotaSegPtsRaw) {
+          if (sp.ts >= domainStart && sp.ts <= domainEnd && !sp.isSmall && sp.fullQuota > visMaxCore) {
+            visMaxCore = sp.fullQuota;
+          }
+        }
+        let visMaxRaw = visMaxCore > 0 ? visMaxCore : maxFullAxisAll;
+        for (const sp of fullQuotaSegPtsRaw) {
+          if (sp.ts >= domainStart && sp.ts <= domainEnd && sp.isSmall && sp.fullQuota > visMaxRaw && sp.fullQuota <= visMaxRaw * 1.8) {
+            visMaxRaw = sp.fullQuota;
+          }
+        }
+        fullAxis = computeNiceYAxis(visMaxRaw > 0 ? visMaxRaw : maxFullAxisAll, { fixedTicks: 3 });
+      }
+      const fallbackCostAxis = fallbackCostAxisBase;
+
+      const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
+      const pctSpan = Math.max(0.01, quotaAxis.yMax - quotaAxis.yMin);
+      const yPct = (p) => topBaseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * topH;
+      const yFull = (v) => (fullAxis ? botBaseY - (Math.max(0, Math.min(fullAxis.yMax, v)) / fullAxis.yMax) * botH : botBaseY);
+      const yFallbackCost = (c) => (fallbackCostAxis ? topBaseY - (Math.max(0, c) / fallbackCostAxis.yMax) * topH : topBaseY);
+
+      ctx.clearRect(0, 0, W, H);
+      if (!mainBrushDragging) octx.clearRect(0, 0, W, H);
+
+      // 1. Quiet-gap vertical bands across upper (and lower) panels
+      for (const qs of quietSpans) {
+        const sMs = Number(qs[0]);
+        const eMs = Number(qs[1]);
+        if (eMs < domainStart || sMs > domainEnd) continue;
+        const x1 = Math.max(padL, Math.min(W - padR, xOf(sMs)));
+        const x2 = Math.max(padL, Math.min(W - padR, xOf(eMs)));
+        const qw = Math.max(2, x2 - x1);
+        ctx.fillStyle = quietFill;
+        ctx.fillRect(x1, topY, qw, topH);
+        ctx.fillStyle = quietBorder;
+        ctx.fillRect(x1, topY, qw, 2);
+        if (useStackedFullPanel) {
+          ctx.fillStyle = quietFill;
+          ctx.fillRect(x1, botY, qw, botH);
+        }
+      }
+
+      // 2. Episode hit-boxes & unaccounted vertical highlight bands
+      const epBoxes = [];
+      for (const iv of epDrops) {
+        const startMs = Number(iv.start_ts) * 1000;
+        const endMs = Number(iv.end_ts) * 1000;
+        if (endMs < domainStart || startMs > domainEnd) continue;
+        const x1 = Math.max(padL, Math.min(W - padR, xOf(startMs)));
+        const x2 = Math.max(padL, Math.min(W - padR, xOf(endMs)));
+        const bw = Math.max(6, x2 - x1);
+        if (iv.status === "unaccounted" || iv.calibration === "unaccounted") {
+          ctx.fillStyle = unaccBarFill;
+          ctx.fillRect(x1, topY, bw, topH);
+          ctx.fillStyle = unaccBarStroke;
+          ctx.fillRect(x1, topY, bw, 2.5);
+          if (useStackedFullPanel) {
+            ctx.fillStyle = unaccBarFill;
+            ctx.fillRect(x1, botY, bw, botH);
+          }
+        }
+        epBoxes.push({ x0: x1, x1: x1 + bw, iv });
+      }
+
+      // 3. Upper Panel grid & Left Quota % Y ticks
+      ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = 1;
+      const fmtQuotaTick = (v) => {
+        if (quotaAxis.step < 1) return `${Number(v.toFixed(1))}%`;
+        return `${Math.round(v * 10) / 10}%`;
+      };
+      for (let i = 0; i <= 4; i++) {
+        const pVal = quotaAxis.yMin + quotaAxis.step * i;
+        const y = Math.round(yPct(pVal)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(W - padR, y);
+        ctx.stroke();
+
+        ctx.fillStyle = lineColor;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(fmtQuotaTick(pVal), padL - 7, y);
+
+        if (fallbackCostAxis) {
+          const cVal = (fallbackCostAxis.yMax / 4) * i;
+          ctx.fillStyle = costLineColor;
+          ctx.textAlign = "left";
+          ctx.fillText(fmtDollarTick(cVal), W - padR + 7, y);
+        }
+      }
+
+      // 3b. Lower Panel divider, sub-label, grid & Left Full-Window $ Y ticks
+      if (useStackedFullPanel && fullAxis) {
+        const divY = Math.round(topBaseY + panelGap * 0.36) + 0.5;
+        ctx.save();
+        ctx.strokeStyle = dividerColor;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(padL, divY);
+        ctx.lineTo(W - padR, divY);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = costLineColor;
+        ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(t().reconcile.chartSubFullQuota(active.window), padL + 2, botY - 5);
+
+        ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.strokeStyle = gridColor;
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 3; i++) {
+          const fVal = (fullAxis.yMax / 3) * i;
+          const y = Math.round(yFull(fVal)) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(W - padR, y);
+          ctx.stroke();
+
+          ctx.fillStyle = costLineColor;
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(fmtDollarTick(fVal), padL - 7, y);
+        }
+      }
+
+      // 4. Upper Panel curves: reset lines, fallback cost (if 0 drops), cost-implied % (orange dashed), actual % (indigo solid)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, topY, plotW, topH);
+      ctx.clip();
+
+      for (const rv of resets) {
+        const rx = xOf(Number(rv.end_ts) * 1000);
+        if (rx < padL || rx > W - padR) continue;
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = costLineColor;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(rx, topY);
+        ctx.lineTo(rx, topBaseY);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (!useStackedFullPanel && fallbackCostAxis && costRawSegments.length) {
+        for (const segRaw of costRawSegments) {
+          if (segRaw.length < 2) continue;
+          const segPts = segRaw.map((pt) => ({ x: xOf(pt.ts), y: yFallbackCost(pt.cost) }));
+          const cGrad = ctx.createLinearGradient(0, topY, 0, topBaseY);
+          cGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.16 : 0.11));
+          cGrad.addColorStop(1, hexToRgba(costLineColor, 0.008));
+          ctx.beginPath();
+          ctx.moveTo(segPts[0].x, topBaseY);
+          for (const sp of segPts) ctx.lineTo(sp.x, sp.y);
+          ctx.lineTo(segPts[segPts.length - 1].x, topBaseY);
+          ctx.closePath();
+          ctx.fillStyle = cGrad;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.moveTo(segPts[0].x, segPts[0].y);
+          for (let i = 1; i < segPts.length; i++) ctx.lineTo(segPts[i].x, segPts[i].y);
+          ctx.strokeStyle = costLineColor;
+          ctx.lineWidth = 1.9;
+          ctx.lineJoin = "round";
+          ctx.lineCap = "round";
+          ctx.stroke();
+        }
+      }
+
+      if (estRawSegments.length) {
+        ctx.save();
+        ctx.setLineDash([5.5, 3.5]);
+        ctx.strokeStyle = estLineColor;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        for (const segRaw of estRawSegments) {
+          if (segRaw.length < 2) continue;
+          if (segRaw[segRaw.length - 1].ts < domainStart || segRaw[0].ts > domainEnd) continue;
+          ctx.beginPath();
+          ctx.moveTo(xOf(segRaw[0].ts), yPct(segRaw[0].pct));
+          for (let i = 1; i < segRaw.length; i++) ctx.lineTo(xOf(segRaw[i].ts), yPct(segRaw[i].pct));
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      const pxPts = pts.map((p) => ({
+        x: xOf(Number(p[0])),
+        y: yPct(Number(p[1])),
+        ts: Number(p[0]),
+        pct: Number(p[1]),
+        dev: p[2] || "",
+        anchor: p[3] || "active",
+        winCost: p[4] != null ? Number(p[4]) : null,
+      }));
+      if (pxPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(pxPts[0].x, pxPts[0].y);
+        for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i].x, pxPts[i].y);
+        ctx.strokeStyle = lineColor;
+        ctx.lineWidth = 2.2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Upper Panel anchor dots (only visible points)
+      let visibleDotCount = 0;
+      for (const p of pxPts) {
+        if (p.x >= padL - 2 && p.x <= W - padR + 2) visibleDotCount++;
+      }
+      for (const p of pxPts) {
+        if (p.x < padL - 2 || p.x > W - padR + 2) continue;
+        const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
+        if (isCleanAnchor) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 4.1, 0, Math.PI * 2);
+          ctx.fillStyle = dark ? "#151822" : "#ffffff";
+          ctx.fill();
+          ctx.strokeStyle = p.anchor === "confirmed" ? costLineColor : lineColor;
+          ctx.lineWidth = 2.1;
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, visibleDotCount <= 40 ? 2.8 : 1.9, 0, Math.PI * 2);
+          ctx.fillStyle = lineColor;
+          ctx.fill();
+        }
+      }
+
+      // 5. Lower Panel: Implied Full-Window Equivalent Dollar Quota curve & per-segment diamonds
+      if (useStackedFullPanel && fullAxis) {
+        const fullQuotaLine = fullQuotaLineRaw.map((fp) => ({
+          ...fp,
+          x: xOf(fp.ts),
+          y: yFull(fp.fullQuota),
+        }));
+        const fullQuotaSegPts = fullQuotaSegPtsRaw.map((sp) => ({
+          ...sp,
+          x: xOf(sp.ts),
+          y: yFull(sp.fullQuota),
+        }));
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, botY, plotW, botH);
+        ctx.clip();
+
+        for (const rv of resets) {
+          const rx = xOf(Number(rv.end_ts) * 1000);
+          if (rx < padL || rx > W - padR) continue;
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = costLineColor;
+          ctx.lineWidth = 1.1;
+          ctx.globalAlpha = 0.7;
+          ctx.beginPath();
+          ctx.moveTo(rx, botY);
+          ctx.lineTo(rx, botBaseY);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        if (fullQuotaLine.length >= 2) {
+          const fGrad = ctx.createLinearGradient(0, botY, 0, botBaseY);
+          fGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.18 : 0.12));
+          fGrad.addColorStop(1, hexToRgba(costLineColor, 0.01));
+          ctx.beginPath();
+          ctx.moveTo(fullQuotaLine[0].x, botBaseY);
+          for (const fp of fullQuotaLine) ctx.lineTo(fp.x, fp.y);
+          ctx.lineTo(fullQuotaLine[fullQuotaLine.length - 1].x, botBaseY);
+          ctx.closePath();
+          ctx.fillStyle = fGrad;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.moveTo(fullQuotaLine[0].x, fullQuotaLine[0].y);
+          for (let i = 1; i < fullQuotaLine.length; i++) ctx.lineTo(fullQuotaLine[i].x, fullQuotaLine[i].y);
+          ctx.strokeStyle = costLineColor;
+          ctx.lineWidth = 2;
+          ctx.lineJoin = "round";
+          ctx.lineCap = "round";
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        for (const sp of fullQuotaSegPts) {
+          if (sp.x < padL - 2 || sp.x > W - padR + 2) continue;
+          const r = sp.isCal && !sp.isSmall ? 4.4 : 3.4;
+          const dy = Math.max(botY + r, Math.min(botBaseY - r, sp.y));
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(sp.x, dy - r);
+          ctx.lineTo(sp.x + r, dy);
+          ctx.lineTo(sp.x, dy + r);
+          ctx.lineTo(sp.x - r, dy);
+          ctx.closePath();
+          if (sp.isCal && !sp.isSmall) {
+            ctx.fillStyle = costLineColor;
+            ctx.fill();
+            ctx.strokeStyle = dark ? "#151822" : "#ffffff";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          } else {
+            ctx.globalAlpha = 0.82;
+            ctx.fillStyle = dark ? "#151822" : "#ffffff";
+            ctx.fill();
+            ctx.strokeStyle = costLineColor;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
+
+      // Shared Bottom X-axis ticks for the active viewport
+      const tickCount = Math.min(5, Math.max(2, Math.floor(plotW / 120)));
+      ctx.fillStyle = axisColor;
+      ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textBaseline = "top";
+      for (let i = 0; i <= tickCount; i++) {
+        const frac = i / tickCount;
+        const tMs = domainStart + spanMs * frac;
+        const x = padL + plotW * frac;
+        ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center";
+        ctx.fillText(formatAxisTime(tMs, spanMs), x, fullPlotBottom + 7);
+      }
+
+      view = {
+        domainStart,
+        domainEnd,
+        spanMs,
+        isZoomed,
+        quotaAxis,
+        fullAxis,
+        fallbackCostAxis,
+        xOf,
+        yPct,
+        yFull,
+        yFallbackCost,
+        pxPts,
+        epBoxes,
+        selX0: view.selX0,
+        selX1: view.selX1,
+      };
+
+      drawBrushCurtain();
+
+      // Update zoom badge pill in chart header
+      if (zoomPill) {
+        if (isZoomed) {
+          zoomPill.hidden = false;
+          zoomPill.innerHTML = `<span class="num">${esc(fmtZoomSpan(domainStart, domainEnd))}</span><button type="button" class="recon-zoom-reset">${esc(t().reconcile.zoomReset)}</button>`;
+          const resetBtn = zoomPill.querySelector(".recon-zoom-reset");
+          if (resetBtn) {
+            resetBtn.onclick = (ev) => {
+              ev.stopPropagation();
+              resetZoomWindow();
+            };
+          }
+        } else {
+          zoomPill.hidden = true;
+          zoomPill.innerHTML = "";
+        }
+      }
+    };
+
+    const scheduleDrawView = () => {
+      if (reconBrushRafId) return;
+      reconBrushRafId = requestAnimationFrame(() => {
+        reconBrushRafId = 0;
+        drawView();
+      });
+    };
+
+    // Initial full paint
+    drawView();
+
+    // Curtain Brush interaction (drag left/right handles like curtains, drag center to pan, drag outside to pick new slice, dblclick to reset)
+    if (brushCanvas && canBrush) {
+      const hitBrushMode = (mx) => {
+        const dL = Math.abs(mx - view.selX0);
+        const dR = Math.abs(mx - view.selX1);
+        const hitTol = 11;
+        if (dL <= hitTol && dR <= hitTol) return dL <= dR ? "left" : "right";
+        if (dL <= hitTol) return "left";
+        if (dR <= hitTol) return "right";
+        if (view.isZoomed && mx > view.selX0 + hitTol && mx < view.selX1 - hitTol) return "pan";
+        return "new";
+      };
+
+      brushCanvas.onmousemove = (ev) => {
+        if (brushActiveMode) return;
+        const box = brushCanvas.getBoundingClientRect();
+        const mx = ev.clientX - box.left;
+        if (mx < padL - 12 || mx > W - padR + 12) {
+          brushCanvas.style.cursor = "default";
+          if (brushHoverHandle) {
+            brushHoverHandle = "";
+            drawBrushCurtain();
+          }
+          return;
+        }
+        const m = hitBrushMode(mx);
+        brushCanvas.style.cursor = m === "left" || m === "right" ? "ew-resize" : m === "pan" ? "grab" : "crosshair";
+        const nextHover = m === "left" || m === "right" ? m : "";
+        if (nextHover !== brushHoverHandle) {
+          brushHoverHandle = nextHover;
+          drawBrushCurtain();
+        }
+      };
+
+      brushCanvas.onmouseleave = () => {
+        if (!brushActiveMode && brushHoverHandle) {
+          brushHoverHandle = "";
+          drawBrushCurtain();
+        }
+      };
+
+      brushCanvas.ondblclick = () => resetZoomWindow();
+
+      brushCanvas.onpointerdown = (ev) => {
+        if (ev.button !== 0) return;
+        const box = brushCanvas.getBoundingClientRect();
+        const downX = ev.clientX - box.left;
+        if (downX < padL - 12 || downX > W - padR + 12) return;
+        ev.preventDefault();
+        hideTooltip();
+        octx.clearRect(0, 0, W, H);
+
+        const mode = hitBrushMode(downX);
+        brushActiveMode = mode;
+        const origStart = view.domainStart;
+        const origEnd = view.domainEnd;
+        const origWidth = origEnd - origStart;
+        const clampedDownX = Math.max(padL, Math.min(W - padR, downX));
+        const anchorMs = fullStartMs + ((clampedDownX - padL) / plotW) * fullSpanMs;
+        let moved = false;
+
+        brushCanvas.style.cursor = mode === "pan" ? "grabbing" : mode === "new" ? "crosshair" : "ew-resize";
+        drawBrushCurtain();
+
+        const onMove = (me) => {
+          const b = brushCanvas.getBoundingClientRect();
+          const curX = Math.max(padL, Math.min(W - padR, me.clientX - b.left));
+          if (Math.abs(me.clientX - ev.clientX) >= 3) moved = true;
+          const curMs = fullStartMs + ((curX - padL) / plotW) * fullSpanMs;
+          if (mode === "left") {
+            setZoomWindow(Math.min(curMs, origEnd - minZoomSpanMs), origEnd);
+          } else if (mode === "right") {
+            setZoomWindow(origStart, Math.max(curMs, origStart + minZoomSpanMs));
+          } else if (mode === "pan") {
+            const dxMs = ((me.clientX - ev.clientX) / plotW) * fullSpanMs;
+            let ns = origStart + dxMs;
+            let ne = origEnd + dxMs;
+            if (ns < fullStartMs) {
+              ns = fullStartMs;
+              ne = fullStartMs + origWidth;
+            }
+            if (ne > fullEndMs) {
+              ne = fullEndMs;
+              ns = fullEndMs - origWidth;
+            }
+            setZoomWindow(ns, ne);
+          } else if (mode === "new" && moved) {
+            if (Math.abs(curMs - anchorMs) >= minZoomSpanMs * 0.5) {
+              setZoomWindow(anchorMs, curMs);
+            }
+          }
+          scheduleDrawView();
+        };
+
+        const cleanup = () => {
+          window.removeEventListener("pointermove", onMove, true);
+          window.removeEventListener("pointerup", onUp, true);
+          window.removeEventListener("pointercancel", onUp, true);
+          if (reconActiveDragCleanup === cleanup) reconActiveDragCleanup = null;
+          if (mode === "new" && !moved && view.isZoomed) {
+            // Single click outside window centers current zoomed window on clicked point
+            let ns = anchorMs - origWidth / 2;
+            let ne = anchorMs + origWidth / 2;
+            if (ns < fullStartMs) {
+              ns = fullStartMs;
+              ne = fullStartMs + origWidth;
+            }
+            if (ne > fullEndMs) {
+              ne = fullEndMs;
+              ns = fullEndMs - origWidth;
+            }
+            setZoomWindow(ns, ne);
+          }
+          brushActiveMode = "";
+          brushCanvas.style.cursor = "default";
+          scheduleDrawView();
+        };
+        const onUp = () => cleanup();
+
+        reconActiveDragCleanup = cleanup;
+        window.addEventListener("pointermove", onMove, true);
+        window.addEventListener("pointerup", onUp, true);
+        window.addEventListener("pointercancel", onUp, true);
+      };
+    }
+
+    // Main-chart direct drag-to-zoom (curtain preview on overlay) + Synchronized Hover
+    const drawMainDragCurtain = (x0, x1) => {
+      const lx = Math.max(padL, Math.min(x0, x1));
+      const rx = Math.min(W - padR, Math.max(x0, x1));
+      octx.clearRect(0, 0, W, H);
+      const curtain = dark ? "rgba(10, 14, 24, 0.48)" : "rgba(148, 163, 184, 0.22)";
+      // Left & right dimmed curtains across both panels
+      octx.fillStyle = curtain;
+      if (lx > padL) {
+        octx.fillRect(padL, topY, lx - padL, topH);
+        if (useStackedFullPanel) octx.fillRect(padL, botY, lx - padL, botH);
+      }
+      if (rx < W - padR) {
+        octx.fillRect(rx, topY, W - padR - rx, topH);
+        if (useStackedFullPanel) octx.fillRect(rx, botY, W - padR - rx, botH);
+      }
+      // Subtle tint inside selected slice + crisp rails
+      octx.fillStyle = dark ? "rgba(129, 140, 248, 0.10)" : "rgba(79, 70, 229, 0.06)";
+      octx.fillRect(lx, topY, rx - lx, topH);
+      if (useStackedFullPanel) octx.fillRect(lx, botY, rx - lx, botH);
+      octx.strokeStyle = lineColor;
+      octx.lineWidth = 1.6;
+      octx.beginPath();
+      octx.moveTo(lx, topY);
+      octx.lineTo(lx, topBaseY);
+      octx.moveTo(rx, topY);
+      octx.lineTo(rx, topBaseY);
+      if (useStackedFullPanel) {
+        octx.moveTo(lx, botY);
+        octx.lineTo(lx, botBaseY);
+        octx.moveTo(rx, botY);
+        octx.lineTo(rx, botBaseY);
+      }
+      octx.stroke();
+
+      // Time range pill centered at top of selection
+      const tA = view.domainStart + ((lx - padL) / plotW) * view.spanMs;
+      const tB = view.domainStart + ((rx - padL) / plotW) * view.spanMs;
+      const label = fmtZoomSpan(tA, tB);
+      octx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = octx.measureText(label).width + 14;
+      const midX = Math.max(padL + tw / 2 + 2, Math.min(W - padR - tw / 2 - 2, (lx + rx) / 2));
+      drawRoundRect(octx, midX - tw / 2, topY + 6, tw, 20, 999);
+      octx.fillStyle = dark ? "rgba(15, 23, 42, 0.92)" : "rgba(255, 255, 255, 0.95)";
+      octx.fill();
+      octx.strokeStyle = lineColor;
+      octx.lineWidth = 1.2;
+      octx.stroke();
+      octx.fillStyle = lineColor;
+      octx.textAlign = "center";
+      octx.textBaseline = "middle";
+      octx.fillText(label, midX, topY + 16.5);
+    };
+
+    overlay.ondblclick = () => {
+      if (canBrush && view.isZoomed) resetZoomWindow();
+    };
+
+    overlay.onpointerdown = (ev) => {
+      if (ev.button !== 0 || !canBrush) return;
+      const box = overlay.getBoundingClientRect();
+      const downX = ev.clientX - box.left;
+      const downY = ev.clientY - box.top;
+      if (downX < padL || downX > W - padR || downY < topY || downY > fullPlotBottom) return;
+      ev.preventDefault();
+      let curX = downX;
+      mainBrushDragging = false;
+
+      const onMove = (me) => {
+        const b = overlay.getBoundingClientRect();
+        curX = Math.max(padL, Math.min(W - padR, me.clientX - b.left));
+        if (!mainBrushDragging && Math.abs(curX - downX) >= 8) {
+          mainBrushDragging = true;
+          overlay.style.cursor = "ew-resize";
+          hideTooltip();
+        }
+        if (mainBrushDragging) {
+          drawMainDragCurtain(downX, curX);
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove, true);
+        window.removeEventListener("pointerup", onUp, true);
+        window.removeEventListener("pointercancel", onUp, true);
+        if (reconActiveDragCleanup === cleanup) reconActiveDragCleanup = null;
+        const wasDrag = mainBrushDragging;
+        mainBrushDragging = false;
+        overlay.style.cursor = "";
+        octx.clearRect(0, 0, W, H);
+        if (wasDrag && Math.abs(curX - downX) >= 10) {
+          const lx = Math.min(downX, curX);
+          const rx = Math.max(downX, curX);
+          const tA = view.domainStart + ((lx - padL) / plotW) * view.spanMs;
+          const tB = view.domainStart + ((rx - padL) / plotW) * view.spanMs;
+          setZoomWindow(tA, tB);
+          scheduleDrawView();
+        }
+      };
+      const onUp = () => cleanup();
+
+      reconActiveDragCleanup = cleanup;
+      window.addEventListener("pointermove", onMove, true);
+      window.addEventListener("pointerup", onUp, true);
+      window.addEventListener("pointercancel", onUp, true);
     };
 
     // Synchronized Interactive Hover across both Upper & Lower panels (RAF-throttled)
     const drawReconHover = (clientX, clientY) => {
+      if (mainBrushDragging || brushActiveMode) return;
       const box = overlay.getBoundingClientRect();
       const mx = clientX - box.left;
       const my = clientY - box.top;
@@ -5753,7 +6409,9 @@ export function createUsageDashboard(mount, adapter) {
         hideTooltip();
         return;
       }
-      let nearest = pxPts[0];
+      const { domainStart, spanMs, pxPts, epBoxes, yPct, yFull, yFallbackCost, fallbackCostAxis } = view;
+      const cursorTs = domainStart + ((mx - padL) / plotW) * spanMs;
+      let nearest = null;
       let bestDist = Infinity;
       for (const p of pxPts) {
         const d = Math.abs(p.x - mx);
@@ -5762,12 +6420,12 @@ export function createUsageDashboard(mount, adapter) {
           nearest = p;
         }
       }
-      const cursorTs = domainStart + ((mx - padL) / plotW) * spanMs;
       const pastLastSnap = pxPts.length > 0 && cursorTs > pxPts[pxPts.length - 1].ts + 1000;
-      const snapToPoint = !pastLastSnap && (bestDist <= 18 || (!useStackedFullPanel && !fallbackCostAxis && !estSegments.length) || (!costSegments.length && !fullQuotaLine.length));
+      const inViewSnap = Boolean(nearest) && nearest.x >= padL - 2 && nearest.x <= W - padR + 2 && bestDist <= 18;
+      const snapToPoint = inViewSnap && !pastLastSnap;
       const hoverX = snapToPoint ? nearest.x : mx;
       const hoverTs = snapToPoint ? nearest.ts : cursorTs;
-      const hoverPct = snapToPoint ? nearest.pct : (pastLastSnap ? null : (evalQuotaAt(cursorTs) ?? nearest.pct));
+      const hoverPct = snapToPoint ? nearest.pct : (pastLastSnap ? null : (evalQuotaAt(cursorTs) ?? (nearest ? nearest.pct : null)));
       const hoverY = hoverPct != null ? (snapToPoint ? nearest.y : yPct(hoverPct)) : null;
       const hoveredEp = epBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
       const cumCostVal = snapToPoint
@@ -5846,7 +6504,7 @@ export function createUsageDashboard(mount, adapter) {
       let html = `<div class="tip-title"><span>${esc(formatFullTipTime(hoverTs))}</span><span class="tip-val">${pctTitleStr}</span></div>`;
       if (snapToPoint) {
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipAnchor)}</span><span class="tip-val">${esc(rc.anchorLabel(nearest.anchor))}</span></div>`;
-      } else {
+      } else if (nearest) {
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipNearestSnap)}</span><span class="tip-val">${nearest.pct}% (${esc(formatFullTipTime(nearest.ts))})</span></div>`;
       }
       if (estQuotaVal != null) {
@@ -5885,6 +6543,7 @@ export function createUsageDashboard(mount, adapter) {
       showTooltip(html, clientX, clientY);
     };
     overlay.onmousemove = (ev) => {
+      if (mainBrushDragging || brushActiveMode) return;
       const cx = ev.clientX;
       const cy = ev.clientY;
       if (reconHoverRafId) return;
@@ -5898,8 +6557,10 @@ export function createUsageDashboard(mount, adapter) {
         cancelAnimationFrame(reconHoverRafId);
         reconHoverRafId = 0;
       }
-      octx.clearRect(0, 0, W, H);
-      hideTooltip();
+      if (!mainBrushDragging) {
+        octx.clearRect(0, 0, W, H);
+        hideTooltip();
+      }
     };
   }
 
@@ -7181,6 +7842,11 @@ export function createUsageDashboard(mount, adapter) {
     clearTimeout(searchTimer);
     if (hoverRafId) cancelAnimationFrame(hoverRafId);
     if (reconHoverRafId) cancelAnimationFrame(reconHoverRafId);
+    if (reconBrushRafId) cancelAnimationFrame(reconBrushRafId);
+    if (reconActiveDragCleanup) {
+      reconActiveDragCleanup();
+      reconActiveDragCleanup = null;
+    }
     if (resizeObserver) resizeObserver.disconnect();
     if (darkMediaQuery && onDarkMediaChange && darkMediaQuery.removeEventListener) {
       try { darkMediaQuery.removeEventListener("change", onDarkMediaChange); } catch {}
