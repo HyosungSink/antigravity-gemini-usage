@@ -5187,7 +5187,7 @@ export function createUsageDashboard(mount, adapter) {
     const yPct = (p) => baseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * plotH;
     const yCost = (c) => (costAxis ? baseY - (Math.max(0, c) / costAxis.yMax) * plotH : baseY);
 
-    stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
+    stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-canvas chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
     const canvas = stage.querySelector(".chart-canvas");
     const overlay = stage.querySelector(".chart-overlay");
     if (!canvas || !overlay) return;
