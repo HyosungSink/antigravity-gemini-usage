@@ -4764,14 +4764,12 @@ export function createUsageDashboard(mount, adapter) {
           const label = `${s.group_name} · ${rc.winLabel(s.window)}`;
           const sUnacc = s.calibration_summary?.unaccounted_count ?? s.unaccounted_count ?? 0;
           const unaccDot = sUnacc > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
-          return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
+          const resetTip = s.current_reset_time && s.current_pct < 99.9
+            ? formatQuotaResetFull(s.current_reset_time)
+            : rc.kpiCurrentSub(s.snapshot_count || 0);
+          return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}" title="${esc(resetTip)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
         })
         .join("");
-
-      const resetSub = active.current_reset_time && active.current_pct < 99.9
-        ? formatQuotaResetFull(active.current_reset_time)
-        : rc.kpiCurrentSub(active.snapshot_count || 0);
-      const curTier = active.current_pct >= 50 ? "lat-fast" : active.current_pct >= 20 ? "lat-med" : "lat-slow";
 
       const cal = active.calibration_summary || {};
       const settleSec = Number(active.settle_sec || cal.settle_sec || state.settings.reconcile_settle_sec || 600);
@@ -4786,25 +4784,6 @@ export function createUsageDashboard(mount, adapter) {
       const effCpp = calMode === "calibrated"
         ? cal.calibrated_avg_cost_per_pct
         : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
-      const effFullCost = calMode === "calibrated"
-        ? cal.calibrated_est_full_window_cost
-        : (cal.provisional_est_full_window_cost ?? active.est_full_window_cost);
-      const effTpp = calMode === "calibrated"
-        ? cal.calibrated_avg_tokens_per_pct
-        : (cal.provisional_avg_tokens_per_pct ?? active.avg_tokens_per_pct);
-      const rangeStr = cal.cost_per_pct_min != null && cal.cost_per_pct_max != null
-        ? `${money(cal.cost_per_pct_min, true)}–${money(cal.cost_per_pct_max, true)}`
-        : "";
-      const perPctVal = effCpp != null ? `~${money(effCpp)} / 1%` : rc.kpiPerPctEmpty;
-      const perPctSub = effCpp != null
-        ? rc.kpiPerPctSub(money(effFullCost || 0), effTpp ? compact(effTpp) : "", rangeStr)
-        : rc.kpiPerPctEmptySub;
-      const perPctCaveatText = calMode === "calibrated"
-        ? rc.kpiPerPctCaveatCal(cal.calibrated_count || 1)
-        : calMode === "provisional"
-          ? rc.kpiPerPctCaveatProv(settleMin)
-          : "";
-      const perPctCaveatCls = calMode === "calibrated" ? " is-cal" : calMode === "provisional" ? " is-prov" : "";
 
       const tail = active.since_last_change;
       const tailBannerHtml = tail && tail.requests > 0
@@ -5013,12 +4992,6 @@ export function createUsageDashboard(mount, adapter) {
         </div>
         <div class="recon-summary-line">
           <span class="recon-sum-item">
-            <span class="recon-sum-label">${esc(rc.kpiCurrent)}</span>
-            <strong class="recon-sum-val num ${curTier}">${active.current_pct}%</strong>
-            <span class="recon-sum-detail">${esc(resetSub)}</span>
-          </span>
-          <span class="recon-sum-sep" aria-hidden="true">·</span>
-          <span class="recon-sum-item">
             <span class="recon-sum-label">${esc(rc.kpiTrackedDrop)}</span>
             <strong class="recon-sum-val num">-${epTotalDrop}%</strong>
             <span class="recon-sum-detail${epUnaccDrop > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(epMatchedDrop, epUnaccDrop, cal.calibrated_drop_pct || 0, cal.calibrated_count || 0))}</span>
@@ -5028,13 +5001,6 @@ export function createUsageDashboard(mount, adapter) {
             <span class="recon-sum-label">${esc(rc.kpiReconciled)}</span>
             <strong class="recon-sum-val num money">${esc(money(epTotalCost))}</strong>
             <span class="recon-sum-detail">${esc(rc.kpiReconciledSub(epTotalReqs, compact(epTotalTok)))}</span>
-          </span>
-          <span class="recon-sum-sep" aria-hidden="true">·</span>
-          <span class="recon-sum-item" title="${esc(rc.kpiPerPctTip)}">
-            <span class="recon-sum-label">${esc(rc.kpiPerPct)}</span>
-            <strong class="recon-sum-val num">${esc(perPctVal)}</strong>
-            <span class="recon-sum-detail">${esc(perPctSub)}</span>
-            ${perPctCaveatText ? `<span class="recon-sum-caveat${perPctCaveatCls}">${esc(perPctCaveatText)}</span>` : ""}
           </span>
         </div>
         <div class="card recon-chart-card">
