@@ -3388,11 +3388,27 @@ table.req-table tr.detail-row td {
   border-top-color: #fb923c;
 }
 
-.recon-leg-line.cost {
+.recon-leg-line.cost,
+.recon-leg-line.full-q {
   background: #059669;
+  position: relative;
 }
 
-[data-theme="dark"] .recon-leg-line.cost {
+.recon-leg-line.full-q::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 5.5px;
+  height: 5.5px;
+  background: #059669;
+  border: 1px solid var(--surface);
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+[data-theme="dark"] .recon-leg-line.cost,
+[data-theme="dark"] .recon-leg-line.full-q,
+[data-theme="dark"] .recon-leg-line.full-q::after {
   background: #34d399;
 }
 

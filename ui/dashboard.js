@@ -556,9 +556,13 @@ const I18N = {
       kpiPerPctEmpty: "待采集下次下降",
       kpiPerPctEmptySub: "至少观察到 1 次额度下降后自动校准",
       tailNote: (reqs, tok, cost) => `距上次额度变化后，已累计 ${reqs} 次请求（${tok} Token · ${cost}），尚未触发下一次百分比变动`,
-      chartTitle: "额度变化与等价消耗曲线",
+      chartTitle: "额度变化与等价满窗额度曲线",
       chartLegendQuota: "剩余额度 %（左轴）",
       chartLegendEstQuota: (cppStr) => `费用反推估算 %${cppStr ? `（~${cppStr}/1%）` : ""}（左轴）`,
+      chartLegendFullQuota: (win, fullStr = "") => {
+        const name = win === "weekly" ? "反推等价周额度" : win === "5h" ? "反推等价 5h 额度" : "反推满窗等价额度";
+        return `${name}${fullStr ? `（~${fullStr}）` : ""}（右轴）`;
+      },
       chartLegendCost: "累计等价消耗（右轴）",
       chartLegendQuiet: "空白沉降期",
       chartLegendUnacc: "未匹配扣减",
@@ -603,6 +607,8 @@ const I18N = {
       subColPerPct: "过程比值",
       subColSampler: "采样设备",
       tipCumCost: "窗口累计等价消耗",
+      tipFullQuota: (win) => (win === "weekly" ? "反推等价周额度（收敛）" : win === "5h" ? "反推等价 5h 额度（收敛）" : "反推满窗等价额度（收敛）"),
+      tipSegFullQuota: (win) => (win === "weekly" ? "本段反推周额度" : win === "5h" ? "本段反推 5h 额度" : "本段反推满窗"),
       tipEstQuota: "费用反推剩余额度",
       tipEstDiff: (d) => `${d >= 0 ? "+" : ""}${d.toFixed(2)}%`,
       tipAnchor: "快照类型",
@@ -928,9 +934,13 @@ const I18N = {
       kpiPerPctEmpty: "Awaiting next drop",
       kpiPerPctEmptySub: "Calibrates automatically after the first tracked drop",
       tailNote: (reqs, tok, cost) => `Since last quota change: ${reqs} requests (${tok} tokens · ${cost}) not yet reflected in a % drop`,
-      chartTitle: "Quota Trajectory & Equivalent Cost Curve",
+      chartTitle: "Quota Trajectory & Implied Dollar Budget",
       chartLegendQuota: "Remaining % (L)",
       chartLegendEstQuota: (cppStr) => `Cost-Implied %${cppStr ? ` (~${cppStr}/1%)` : ""} (L)`,
+      chartLegendFullQuota: (win, fullStr = "") => {
+        const name = win === "weekly" ? "Implied Weekly Quota" : win === "5h" ? "Implied 5h Quota" : "Implied Full Quota";
+        return `${name}${fullStr ? ` (~${fullStr})` : ""} (R)`;
+      },
       chartLegendCost: "Cumulative Est. Cost (R)",
       chartLegendQuiet: "Quiet gap",
       chartLegendUnacc: "Unaccounted",
@@ -975,6 +985,8 @@ const I18N = {
       subColPerPct: "Raw / 1%",
       subColSampler: "Sampled by",
       tipCumCost: "Window cum. equiv. cost",
+      tipFullQuota: (win) => (win === "weekly" ? "Implied weekly quota" : win === "5h" ? "Implied 5h quota" : "Implied full quota"),
+      tipSegFullQuota: (win) => (win === "weekly" ? "Segment implied weekly" : win === "5h" ? "Segment implied 5h" : "Segment implied full"),
       tipEstQuota: "Cost-implied remaining",
       tipEstDiff: (d) => `${d >= 0 ? "+" : ""}${d.toFixed(2)}%`,
       tipAnchor: "Sample type",
@@ -4981,6 +4993,12 @@ export function createUsageDashboard(mount, adapter) {
       const hasQuietSpans = Array.isArray(active.quiet_spans) && active.quiet_spans.length > 0;
       const hasUnaccEp = (cal.unaccounted_count ?? active.unaccounted_count ?? 0) > 0;
       const hasEstQuotaCurve = Boolean(effCpp && Number(effCpp) > 0 && Array.isArray(active.cost_curve) && active.cost_curve.length >= 2);
+      const effFullQuotaStr = effCpp && Number(effCpp) > 0
+        ? (Number(effCpp) * 100 >= 1000
+          ? `$${Math.round(Number(effCpp) * 100).toLocaleString("en-US")}`
+          : money(Number(effCpp) * 100, true))
+        : "";
+      const hasFullQuotaCurve = Boolean(effCpp && Number(effCpp) > 0);
 
       bodyHtml = `
         <div class="recon-series-bar">
@@ -5006,7 +5024,9 @@ export function createUsageDashboard(mount, adapter) {
             <div class="recon-chart-legend">
               <span class="recon-leg-item"><span class="recon-leg-line"></span>${esc(rc.chartLegendQuota)}</span>
               ${hasEstQuotaCurve ? `<span class="recon-leg-item" title="${esc(rc.kpiPerPctTip)}"><span class="recon-leg-line est"></span>${esc(rc.chartLegendEstQuota(money(effCpp, true)))}</span>` : ""}
-              <span class="recon-leg-item"><span class="recon-leg-line cost"></span>${esc(rc.chartLegendCost)}</span>
+              ${hasFullQuotaCurve
+                ? `<span class="recon-leg-item" title="${esc(rc.kpiPerPctTip)}"><span class="recon-leg-line full-q"></span>${esc(rc.chartLegendFullQuota(active.window, effFullQuotaStr))}</span>`
+                : `<span class="recon-leg-item"><span class="recon-leg-line cost"></span>${esc(rc.chartLegendCost)}</span>`}
               ${hasQuietSpans ? `<span class="recon-leg-item"><span class="recon-leg-band quiet"></span>${esc(rc.chartLegendQuiet)}</span>` : ""}
               ${hasUnaccEp ? `<span class="recon-leg-item"><span class="recon-leg-bar unacc"></span>${esc(rc.chartLegendUnacc)}</span>` : ""}
             </div>
@@ -5120,6 +5140,38 @@ export function createUsageDashboard(mount, adapter) {
       }
     }
 
+    // Build chronological implied full-window equivalent dollar quota curve (cumulative convergence + per-segment markers)
+    const pricedEpsAsc = epDrops
+      .filter((ep) => ep.requests > 0 && Number(ep.drop_pct || 0) >= 0.05 && ep.cost_per_pct != null && Number(ep.cost_per_pct) > 0 && Number(ep.cost || 0) > 0)
+      .sort((a, b) => Number(a.end_ts) - Number(b.end_ts));
+    const fullQuotaLineRaw = [];
+    const fullQuotaSegPtsRaw = [];
+    let runCostAll = 0;
+    let runDropAll = 0;
+    for (let i = 0; i < pricedEpsAsc.length; i++) {
+      const ep = pricedEpsAsc[i];
+      const sMs = Math.round(Number(ep.start_ts) * 1000);
+      const eMs = Math.round(Number(ep.end_ts) * 1000);
+      const segFull = Number(ep.cost_per_pct) * 100;
+      const isCal = ep.calibration === "calibrated" || ep.calibration === "confirmed";
+      const isSmall = Boolean(ep.small_drop);
+      runCostAll += Number(ep.cost);
+      runDropAll += Number(ep.drop_pct);
+      const cumFull = runDropAll > 0 ? (runCostAll / runDropAll) * 100 : segFull;
+      if (i === 0 && eMs > sMs) {
+        fullQuotaLineRaw.push({ ts: sMs, fullQuota: cumFull });
+      }
+      fullQuotaLineRaw.push({ ts: eMs, fullQuota: cumFull });
+      fullQuotaSegPtsRaw.push({
+        ts: Math.round((sMs + eMs) / 2),
+        endTs: eMs,
+        fullQuota: segFull,
+        isCal,
+        isSmall,
+        ep,
+      });
+    }
+
     // Build cost-implied estimated remaining quota % values per window: est(t) = clamp(0, 100, q0[w] - cost(t) / effCpp)
     const fallbackQ0 = (segId, firstTsMs) => {
       if (segId >= 0 && segId < windowStarts.length && Number.isFinite(Number(windowStarts[segId]))) {
@@ -5160,20 +5212,44 @@ export function createUsageDashboard(mount, adapter) {
       if (curArr.length) estRawSegments.push(curArr);
     }
 
-    const costAxis = maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null;
+    const minTs = Number(pts[0][0]);
+    const maxCurveTs = costCurveRaw.length ? Number(costCurveRaw[costCurveRaw.length - 1][0]) : 0;
+    const maxTs = Math.max(Number(pts[pts.length - 1][0]), maxCurveTs);
+    if (fullQuotaLineRaw.length) {
+      const lastFq = fullQuotaLineRaw[fullQuotaLineRaw.length - 1];
+      if (maxTs > lastFq.ts + 1000) {
+        fullQuotaLineRaw.push({ ts: maxTs, fullQuota: lastFq.fullQuota });
+      }
+    }
+
+    // Compute Right Y-axis: Implied Full-Window Equivalent Dollar Quota (when available), else fallback to cumulative cost
+    let maxFullCore = 0;
+    for (const fp of fullQuotaLineRaw) {
+      if (fp.fullQuota > maxFullCore) maxFullCore = fp.fullQuota;
+    }
+    for (const sp of fullQuotaSegPtsRaw) {
+      if (!sp.isSmall && sp.fullQuota > maxFullCore) maxFullCore = sp.fullQuota;
+    }
+    let maxFullAxisRaw = maxFullCore;
+    for (const sp of fullQuotaSegPtsRaw) {
+      if (sp.isSmall && sp.fullQuota > maxFullAxisRaw && sp.fullQuota <= maxFullCore * 1.8) {
+        maxFullAxisRaw = sp.fullQuota;
+      }
+    }
+    const useFullQuotaRightAxis = fullQuotaLineRaw.length > 0 && maxFullAxisRaw > 0;
+    const rightAxis = useFullQuotaRightAxis
+      ? computeNiceYAxis(maxFullAxisRaw, { fixedTicks: 4 })
+      : (maxCurveCost > 0 ? computeNiceYAxis(maxCurveCost, { fixedTicks: 4 }) : null);
     const quotaAxis = computeQuotaYAxis(pts, estAllPcts);
 
     const padL = 48;
-    const padR = costAxis ? 56 : 18;
+    const padR = rightAxis ? 56 : 18;
     const padT = 18;
     const padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const baseY = padT + plotH;
 
-    const minTs = Number(pts[0][0]);
-    const maxCurveTs = costCurveRaw.length ? Number(costCurveRaw[costCurveRaw.length - 1][0]) : 0;
-    const maxTs = Math.max(Number(pts[pts.length - 1][0]), maxCurveTs);
     const rawSpan = Math.max(0, maxTs - minTs);
     const domainStart = rawSpan < 60_000 ? minTs - 180_000 : minTs - rawSpan * 0.03;
     const domainEnd = rawSpan < 60_000 ? maxTs + 180_000 : maxTs + rawSpan * 0.03;
@@ -5182,7 +5258,14 @@ export function createUsageDashboard(mount, adapter) {
     const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
     const pctSpan = Math.max(0.01, quotaAxis.yMax - quotaAxis.yMin);
     const yPct = (p) => baseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * plotH;
-    const yCost = (c) => (costAxis ? baseY - (Math.max(0, c) / costAxis.yMax) * plotH : baseY);
+    const yRight = (v) => (rightAxis ? baseY - (Math.max(0, Math.min(rightAxis.yMax, v)) / rightAxis.yMax) * plotH : baseY);
+    const fmtRightTick = (v) => {
+      if (v <= 0) return "$0";
+      if (v >= 1000) return `$${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1).replace(/\.0$/, "")}K`;
+      if (v >= 100) return `$${Math.round(v)}`;
+      return money(v, true);
+    };
+    const fmtFullDollar = (v) => (v >= 1000 ? `$${Math.round(v).toLocaleString("en-US")}` : money(v, true));
 
     stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-canvas chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
     const canvas = stage.querySelector(".chart-canvas");
@@ -5258,15 +5341,15 @@ export function createUsageDashboard(mount, adapter) {
       ctx.textBaseline = "middle";
       ctx.fillText(fmtQuotaTick(pVal), padL - 7, y);
 
-      if (costAxis) {
-        const cVal = (costAxis.yMax / 4) * i;
+      if (rightAxis) {
+        const rVal = (rightAxis.yMax / 4) * i;
         ctx.fillStyle = costLineColor;
         ctx.textAlign = "left";
-        ctx.fillText(i === 0 ? "$0" : money(cVal, true), W - padR + 7, y);
+        ctx.fillText(fmtRightTick(rVal), W - padR + 7, y);
       }
     }
 
-    // 4. Reset vertical markers + 5. Cost curve + 6. Quota curve (clipped to plot area)
+    // 4. Reset vertical markers + 5. Right-axis curve + 5b. Cost-implied % curve + 6. Quota % curve (clipped to plot area)
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL, padT, plotW, plotH);
@@ -5286,16 +5369,16 @@ export function createUsageDashboard(mount, adapter) {
       ctx.restore();
     }
 
-    // 5. Draw Cumulative Equivalent Cost Curve per quota window (Right Y-axis, emerald)
+    // Build costSegments for tooltip evaluation (and fallback right-axis curve before first tracked drop)
     const costSegments = [];
-    if (costAxis && costCurveRaw.length >= 2) {
+    if (costCurveRaw.length >= 2) {
       let curSegId = null;
       let curArr = [];
       for (const cp of costCurveRaw) {
         const tsMs = Number(cp[0]);
         const cVal = Number(cp[1] || 0);
         const segId = cp[2] ?? 0;
-        const ptObj = { x: xOf(tsMs), y: yCost(cVal), ts: tsMs, cost: cVal, segId };
+        const ptObj = { x: xOf(tsMs), y: yRight(cVal), ts: tsMs, cost: cVal, segId };
         if (curSegId !== null && segId !== curSegId) {
           if (curArr.length) costSegments.push(curArr);
           curArr = [];
@@ -5304,11 +5387,47 @@ export function createUsageDashboard(mount, adapter) {
         curArr.push(ptObj);
       }
       if (curArr.length) costSegments.push(curArr);
+    }
 
+    // 5. Draw Implied Full-Window Equivalent Dollar Quota Curve (Right Y-axis $, emerald)
+    //    Falls back to cumulative equivalent cost curve only when 0 drops have occurred yet.
+    const fullQuotaLine = fullQuotaLineRaw.map((fp) => ({
+      ...fp,
+      x: xOf(fp.ts),
+      y: yRight(fp.fullQuota),
+    }));
+    const fullQuotaSegPts = fullQuotaSegPtsRaw.map((sp) => ({
+      ...sp,
+      x: xOf(sp.ts),
+      y: yRight(sp.fullQuota),
+      clamped: rightAxis ? sp.fullQuota > rightAxis.yMax : false,
+    }));
+
+    if (useFullQuotaRightAxis && fullQuotaLine.length >= 2) {
+      const fGrad = ctx.createLinearGradient(0, padT, 0, baseY);
+      fGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.14 : 0.095));
+      fGrad.addColorStop(1, hexToRgba(costLineColor, 0.008));
+      ctx.beginPath();
+      ctx.moveTo(fullQuotaLine[0].x, baseY);
+      for (const fp of fullQuotaLine) ctx.lineTo(fp.x, fp.y);
+      ctx.lineTo(fullQuotaLine[fullQuotaLine.length - 1].x, baseY);
+      ctx.closePath();
+      ctx.fillStyle = fGrad;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(fullQuotaLine[0].x, fullQuotaLine[0].y);
+      for (let i = 1; i < fullQuotaLine.length; i++) ctx.lineTo(fullQuotaLine[i].x, fullQuotaLine[i].y);
+      ctx.strokeStyle = costLineColor;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke();
+    } else if (!useFullQuotaRightAxis && rightAxis && costSegments.length) {
       for (const segPts of costSegments) {
         if (segPts.length < 2) continue;
         const cGrad = ctx.createLinearGradient(0, padT, 0, baseY);
-        cGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.13 : 0.09));
+        cGrad.addColorStop(0, hexToRgba(costLineColor, dark ? 0.16 : 0.11));
         cGrad.addColorStop(1, hexToRgba(costLineColor, 0.008));
         ctx.beginPath();
         ctx.moveTo(segPts[0].x, baseY);
@@ -5321,8 +5440,8 @@ export function createUsageDashboard(mount, adapter) {
         ctx.beginPath();
         ctx.moveTo(segPts[0].x, segPts[0].y);
         for (let i = 1; i < segPts.length; i++) ctx.lineTo(segPts[i].x, segPts[i].y);
-        ctx.strokeStyle = hexToRgba(costLineColor, estRawSegments.length ? 0.72 : 1.0);
-        ctx.lineWidth = estRawSegments.length ? 1.6 : 2;
+        ctx.strokeStyle = costLineColor;
+        ctx.lineWidth = 1.9;
         ctx.lineJoin = "round";
         ctx.lineCap = "round";
         ctx.stroke();
@@ -5372,6 +5491,37 @@ export function createUsageDashboard(mount, adapter) {
     }
     ctx.restore();
 
+    // Draw discrete per-segment implied full-window quota diamonds (emerald)
+    if (useFullQuotaRightAxis && fullQuotaSegPts.length) {
+      for (const sp of fullQuotaSegPts) {
+        if (sp.x < padL - 2 || sp.x > W - padR + 2) continue;
+        const r = sp.isCal && !sp.isSmall ? 4.4 : 3.4;
+        const dy = Math.max(padT + r, Math.min(baseY - r, sp.y));
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(sp.x, dy - r);
+        ctx.lineTo(sp.x + r, dy);
+        ctx.lineTo(sp.x, dy + r);
+        ctx.lineTo(sp.x - r, dy);
+        ctx.closePath();
+        if (sp.isCal && !sp.isSmall) {
+          ctx.fillStyle = costLineColor;
+          ctx.fill();
+          ctx.strokeStyle = dark ? "#151822" : "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        } else {
+          ctx.globalAlpha = 0.82;
+          ctx.fillStyle = dark ? "#151822" : "#ffffff";
+          ctx.fill();
+          ctx.strokeStyle = costLineColor;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
     for (const p of pxPts) {
       if (p.x < padL - 2 || p.x > W - padR + 2) continue;
       const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
@@ -5403,14 +5553,13 @@ export function createUsageDashboard(mount, adapter) {
       ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 7);
     }
 
-    // Helper: evaluate cumulative equivalent cost at timestamp tsMs
+    // Helper: evaluate cumulative equivalent cost at timestamp tsMs (for hover tooltip)
     const evalCostAt = (tsMs) => {
-      if (!costAxis || !costSegments.length) return null;
+      if (!costSegments.length) return null;
       for (const seg of costSegments) {
         const s0 = seg[0].ts;
         const s1 = seg[seg.length - 1].ts;
         if (tsMs < s0 - 1 || tsMs > s1 + 1) continue;
-        // Binary search in seg
         let lo = 0;
         let hi = seg.length - 1;
         while (lo < hi) {
@@ -5427,6 +5576,29 @@ export function createUsageDashboard(mount, adapter) {
         return p0.cost + (p1.cost - p0.cost) * f;
       }
       return null;
+    };
+
+    // Helper: evaluate converged implied full-window quota ($) at timestamp tsMs
+    const evalFullQuotaAt = (tsMs) => {
+      if (!useFullQuotaRightAxis || !fullQuotaLine.length) return null;
+      if (tsMs < fullQuotaLine[0].ts - 1) return null;
+      if (tsMs >= fullQuotaLine[fullQuotaLine.length - 1].ts) {
+        return fullQuotaLine[fullQuotaLine.length - 1].fullQuota;
+      }
+      let lo = 0;
+      let hi = fullQuotaLine.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (fullQuotaLine[mid].ts < tsMs) lo = mid + 1;
+        else hi = mid;
+      }
+      const p1 = fullQuotaLine[lo];
+      if (lo === 0 || Math.abs(p1.ts - tsMs) < 1) return p1.fullQuota;
+      const p0 = fullQuotaLine[lo - 1];
+      const dt = p1.ts - p0.ts;
+      if (dt <= 0) return p1.fullQuota;
+      const f = Math.max(0, Math.min(1, (tsMs - p0.ts) / dt));
+      return p0.fullQuota + (p1.fullQuota - p0.fullQuota) * f;
     };
 
     // Helper: evaluate cost-implied estimated quota % at timestamp tsMs
@@ -5496,7 +5668,7 @@ export function createUsageDashboard(mount, adapter) {
       }
       const cursorTs = domainStart + ((mx - padL) / plotW) * spanMs;
       const pastLastSnap = pxPts.length > 0 && cursorTs > pxPts[pxPts.length - 1].ts + 1000;
-      const snapToPoint = !pastLastSnap && (bestDist <= 18 || (!costAxis && !estSegments.length) || !costSegments.length);
+      const snapToPoint = !pastLastSnap && (bestDist <= 18 || (!rightAxis && !estSegments.length) || (!costSegments.length && !fullQuotaLine.length));
       const hoverX = snapToPoint ? nearest.x : mx;
       const hoverTs = snapToPoint ? nearest.ts : cursorTs;
       const hoverPct = snapToPoint ? nearest.pct : (pastLastSnap ? null : (evalQuotaAt(cursorTs) ?? nearest.pct));
@@ -5506,6 +5678,7 @@ export function createUsageDashboard(mount, adapter) {
         ? (nearest.winCost != null ? nearest.winCost : evalCostAt(nearest.ts))
         : evalCostAt(cursorTs);
       const estQuotaVal = evalEstQuotaAt(hoverTs);
+      const fullQuotaVal = evalFullQuotaAt(hoverTs);
 
       octx.clearRect(0, 0, W, H);
       if (hoveredEp) {
@@ -5519,9 +5692,18 @@ export function createUsageDashboard(mount, adapter) {
       octx.lineTo(hoverX, baseY);
       octx.stroke();
 
-      // Highlight equivalent cost dot along cost curve
-      if (costAxis && cumCostVal != null) {
-        const cy = yCost(cumCostVal);
+      // Highlight right-axis dot (implied full-window quota $, or fallback cumulative cost $)
+      if (useFullQuotaRightAxis && fullQuotaVal != null) {
+        const fy = yRight(fullQuotaVal);
+        octx.beginPath();
+        octx.arc(hoverX, fy, 4.5, 0, Math.PI * 2);
+        octx.fillStyle = costLineColor;
+        octx.fill();
+        octx.strokeStyle = dark ? "#151822" : "#ffffff";
+        octx.lineWidth = 1.8;
+        octx.stroke();
+      } else if (!useFullQuotaRightAxis && rightAxis && cumCostVal != null) {
+        const cy = yRight(cumCostVal);
         octx.beginPath();
         octx.arc(hoverX, cy, 4.2, 0, Math.PI * 2);
         octx.fillStyle = costLineColor;
@@ -5568,6 +5750,9 @@ export function createUsageDashboard(mount, adapter) {
         const diffPart = hoverPct != null ? ` (${rc.tipEstDiff(estQuotaVal - hoverPct)})` : "";
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipEstQuota)}</span><span class="tip-val">${Number(estQuotaVal.toFixed(2))}%${esc(diffPart)}</span></div>`;
       }
+      if (fullQuotaVal != null) {
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipFullQuota(active.window))}</span><span class="tip-val">~${esc(fmtFullDollar(fullQuotaVal))}</span></div>`;
+      }
       if (cumCostVal != null) {
         html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipCumCost)}</span><span class="tip-val">${esc(money(cumCostVal))}</span></div>`;
       }
@@ -5589,6 +5774,9 @@ export function createUsageDashboard(mount, adapter) {
         if (grade !== "unaccounted") {
           html += `<div class="tip-row"><span class="tip-name">${esc(rc.colUsage)}</span><span class="tip-val">${iv.requests} · ${esc(compact(iv.tokens))}</span></div>`;
           html += `<div class="tip-row"><span class="tip-name">${esc(rc.colCost)}</span><span class="tip-val">${esc(money(iv.cost))}${iv.cost_per_pct != null ? ` (~${esc(money(iv.cost_per_pct))}/1%)` : ""}</span></div>`;
+          if (iv.cost_per_pct != null && Number(iv.cost_per_pct) > 0) {
+            html += `<div class="tip-row"><span class="tip-name">${esc(rc.tipSegFullQuota(active.window))}</span><span class="tip-val">~${esc(fmtFullDollar(Number(iv.cost_per_pct) * 100))}</span></div>`;
+          }
         }
       }
       showTooltip(html, clientX, clientY);
