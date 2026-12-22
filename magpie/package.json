@@ -1,9 +1,18 @@
 {
   "name": "antigravity-gemini-usage-magpie",
   "version": "1.1.0",
-  "description": "A read-only Magpie page for local Antigravity Gemini usage",
+  "description": "Magpie page plugin for local and multi-device Antigravity Gemini usage, speed telemetry, and server quota reconciliation",
   "type": "module",
   "main": "./index.mjs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HyosungSink/antigravity-gemini-usage.git",
+    "directory": "magpie"
+  },
+  "homepage": "https://github.com/HyosungSink/antigravity-gemini-usage#readme",
+  "bugs": {
+    "url": "https://github.com/HyosungSink/antigravity-gemini-usage/issues"
+  },
   "files": [
     "index.mjs",
     "service.mjs",
@@ -16,8 +25,8 @@
   "magpie": {
     "name": "Antigravity Gemini 用量 / Usage",
     "summary": {
-      "zh": "读取本机 Antigravity 会话文件，统计 Gemini 请求、Token、缓存命中率、实际模型和耗时。",
-      "en": "Read-only local Antigravity Gemini usage with models, tokens, cache hit rate and timings."
+      "zh": "只读统计本机及多设备 Antigravity Gemini 请求、Token、缓存命中率、测速、费用与服务端额度对账。",
+      "en": "Read-only local and multi-device Antigravity Gemini usage, speed telemetry, cost estimate, and server quota reconciliation."
     },
     "page": {
       "title": "Antigravity Gemini 用量",

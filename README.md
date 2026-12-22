@@ -1,76 +1,114 @@
-# Gemini 用量
+# Antigravity Gemini Usage（Gemini 用量）
 
-这是一个同时支持 **Antigravity 原生插件** 和 **Magpie 页面插件** 的项目。
+一个同时支持 **Antigravity 原生插件（MCP App + Skill）** 与 **Magpie 页面插件** 的 Gemini 用量观测与多设备额度对账工具。
 
-Antigravity 版本会出现在 Antigravity App 的 Plugins 侧栏，提供一个 Gemini 用量 MCP App，可从 Plugins 侧栏打开全页视图，也可在会话旁打开侧栏视图。它同时包含 `/antigravity-local-usage` Skill 命令，把统计结果直接显示在当前会话里。
+- **默认只读、零凭据接触**：只读解析本机 Antigravity 会话日志与 SQLite 数据库，绝不读取 OAuth/API Key，也不写入 Antigravity 数据；
+- **高精度本地指标**：支持逐请求曲线、缓存命中率高区展开、思考/正文 Token 拆分稳态测速、周期表元素图标与语义着色、服务端滑窗分页；
+- **可选服务端额度与多设备对账**：严格委托官方 `agy` / `gdrive` CLI 查询 5 小时与周额度油箱，并通过 Google Drive 同步**纯计量元数据**（零对话正文），还原多台设备的消耗占比与每 `1%` 额度的真实折算成本。
 
-它读取以下本地会话目录中的 `transcript_full.jsonl`，并只读打开对应的 `conversations/<id>.db` 补充模型和耗时：
+> **相关文档**：
+> - [多设备同步与个人 Google Cloud OAuth 配置指南](docs/multi-device-sync.md)（含单机授权、接入第二台机器、隐私与排查）
+> - [仓库结构与架构说明](docs/architecture.md)（含目录结构、WAL 只读安全与开发者命令）
+> - [更新日志](CHANGELOG.md)
+
+---
+
+## 核心功能
+
+- **四标签独立视图**：顶部提供「概览」「请求明细」「额度对账」「设置」四个独立视图，支持 `近 1 小时 / 今天 / 近 7 天 / 近 30 天 / 全部 / 自定义日期` 与多设备筛选。
+- **缓存命中率与分模型测速**：概览 Bento 卡片融合分模型缓存命中率与输出速度、Token 构成交互环形图、估算费用与服务端额度油箱、近 12 周热力图。
+- **逐请求高精度图表**：支持 Token、费用、请求、缓存命中率（90–100% 高区展开）、输出速度、首字/总耗时双轴对照；支持「累计 / 单次」切换与「压缩空闲 / 真实时间」横轴模式。
+- **稳态测速与思考 Token 拆分**：解析本地 protobuf 中的思考 Token 与正文 Token 拆分；无思考摘要的常规回复按正文 Token 计算解码速度以避免静默思考虚高；纯工具调用与短尾解码（解码 `< 1s`、首字占比 `> 90%` 或短思考摘要 `< 1.5s`）在明细中保留端到端吞吐，不污染稳态均速与速度曲线。
+- **元素周期表图标与语义着色**：请求明细支持「元素图标 / 图标 + 名称 / 经典圆点」三种风格，并为推理档位（`minimal` / `low` / `medium` / `high` / `xhigh`）、缓存命中率、首字耗时与总耗时提供可开关的语义着色；支持自定义每页条数（`1–500`，默认 `15`）与 `←` / `→` 方向键快速翻页。
+- **服务端额度与多设备对账（可选）**：
+  - 通过官方 `agy usage --json` 异步查询并展示 Gemini 与 Claude/GPT 模型组的 5 小时/周剩余额度与重置倒计时，按 `5 / 10 / 15 分钟` 周期在页面打开时记录变化台账（无后台常驻守护进程）；
+  - 通过官方 `gdrive` CLI 以毫秒级 v2 列式差分 + gzip-9 分片同步多台机器的**纯计量元数据**（约 `17 B/请求`，零对话正文、零写冲突），自动对齐每次额度下降的设备贡献与每 `1%` 折算费用。
+
+---
+
+## 快速安装
+
+仓库已预构建 `assets/usage-app.html` 与 `magpie/static/*`，终端用户安装**无需执行 `npm install`**。
+
+### 1. 安装为 Antigravity 插件
+
+```sh
+git clone https://github.com/HyosungSink/antigravity-gemini-usage.git
+agy plugin install ./antigravity-gemini-usage
+agy plugin list
+```
+
+也可直接放到工作区的 `.agents/plugins/` 或全局的 `~/.gemini/config/plugins/`。安装后：
+- 可从 Antigravity Plugins 侧栏打开全页视图，或在对话右上角侧栏查看；
+- 可在对话中输入 `/antigravity-local-usage` 或自然语言（如「查看最近 7 天的 Antigravity Gemini 用量」）输出 Markdown 统计表。
+
+### 2. 安装为 Magpie 页面插件
+
+```sh
+magpie plugin add ./antigravity-gemini-usage/magpie
+```
+
+安装后会在 Magpie 侧栏提供独立的 Gemini 用量页面，与 Antigravity 共用同一份本地设置、设备 ID 与同步缓存（不安装 Magpie 亦可完全独立在 Antigravity 中使用）。
+
+---
+
+## 多设备同步与额度对账（简明步骤）
+
+1. 在 Antigravity 插件市场安装官方 **Google Drive** 插件；
+2. 强烈建议创建一次个人 Google Cloud 桌面 OAuth 客户端（启用 Google Drive API、将 OAuth 应用发布为**生产模式**避免 7 天过期），在终端运行一次 `gdrive auth login`（仅申请最小 3 个 scope：`drive`、`userinfo.email`、`openid`）；
+3. 接入第二台机器时，安装本插件与官方 Google Drive 插件，用**同一套个人桌面 OAuth Client ID/Secret** 跑一次 `gdrive auth login` 登录同一 Google 账号，保持云盘目录名为默认 `AntigravityGeminiUsage`，打开插件即可自动双向合并与对账。
+
+完整图文级操作步骤、验证命令与排查指南见：**[docs/multi-device-sync.md](docs/multi-device-sync.md)**。
+
+---
+
+## 读取范围与命令行用法
+
+本插件默认只读扫描以下本机 Antigravity 目录的 `transcript_full.jsonl` 与对应 `conversations/<id>.db`：
 
 - `~/.gemini/antigravity/brain`
 - `~/.gemini/antigravity-insiders/brain`
 - `~/.gemini/antigravity-cli/brain`
 - `~/.gemini/antigravity-acp/brain`
 
-默认只读解析本地会话数据，不触碰任何 OAuth、API Key 或凭据文件，也不写入 Antigravity 数据库；可选的服务端剩余额度与多设备对账严格委托给官方 `agy` / `gdrive` CLI（云盘同步仅上传高压缩比计量元数据与匿名会话哈希，绝不上传任何对话正文）。统计内容包括请求数、输入/输出 Token、缓存命中率、加权输出速度、首字耗时、按模型拆分、近 12 周每日用量热力图、分页请求明细（支持周期表元素图标、推理档位着色与 `←` / `→` 方向键快速翻页）、多设备额度对账、独立设置页与本地费用估算。
-
-## 功能与设置
-
-- **四标签独立视图**：顶部导航提供「概览」「请求明细」「额度对账」「设置」四个页面，支持「近 1 小时 / 今天 / 近 7 天 / 近 30 天 / 全部 / 自定义日期」及多设备筛选。
-- **稳态测速与思考 Token 拆分**：解析本地 protobuf 中的思考 Token 与正文 Token 拆分；无思考摘要的常规回复按正文 Token 计算解码速度以避免静默思考虚高，纯工具调用与短尾解码（解码 `< 1s`、首字占比 `> 90%` 或短思考摘要 `< 1.5s`）在明细中保留端到端吞吐（保留普通回复的真实首字耗时），不计入稳态均速与速度曲线。
-- **周期表元素图标与语义着色**：请求明细支持「元素图标 / 图标 + 名称 / 经典圆点」三种展示风格，并为推理档位（`minimal` / `low` / `medium` / `high` / `xhigh`）、缓存命中率、首字耗时与总耗时提供可开关的语义着色。
-- **服务端滑窗分页**：支持自由输入每页显示条数（`1–500`，默认 `15`）、页码快速跳转与 `←` / `→` 方向键翻页。
-- **智能静默自动刷新**：默认每 `10 秒`（设置页支持 `关闭 / 5 秒 / 10 秒 / 30 秒`）及切回前台时静默拉取最新数据；数据未变化时不重绘界面，页面隐藏、切至设置页或正在输入时自动暂停。
-- **服务端剩余额度显示与多设备对账（可选）**：在概览「估算费用」卡片内通过独立后台进程调用官方 `agy usage --json` 异步查询并展示 Gemini 与 Claude/GPT 模型组的 5 小时/周剩余额度油箱与重置倒计时（页面打开时按 `5 / 10 / 15 分钟` 周期自动检查并记录额度变化台账，无后台常驻任务，零凭据接触；未安装新版 `agy` CLI 时自动静默隐藏）。
-- **Google Drive 多设备元数据云同步（可选）**：委托官方 Google Drive 插件的 `gdrive` CLI 将各机器的用量与额度台账按设备与月份分片写入同一云盘目录（默认 `AntigravityGeminiUsage`），采用毫秒级 v2 列式差分 + gzip-9 压缩，仅同步计量元数据、零对话正文、零冲突合并，自动还原每段额度下降的各设备占比与每 `1%` 额度折算消耗。
-- **本地设置持久化**：偏好设置原子保存于 `~/.config/antigravity-gemini-usage/settings.json`，稳定设备标识持久化于 `~/.config/antigravity-gemini-usage/device-id`；不依赖 Magpie 即可在 Antigravity 中独立使用，同时安装 Magpie 时自动共用同一份配置与缓存。
-
-## 性能与缓存
-
-- 按会话维护增量解析缓存（默认位于 `~/.cache/antigravity-gemini-usage/`，校验 `transcript_full.jsonl`、`.db` 及 `.db-wal` 的修改时间与大小），结合内存预排序与 `bisect` 二分切片，只重解析发生变化的活跃会话。
-- 趋势图支持**逐请求绘点**（区分累加指标的累计/单次走势与瞬时指标的无归零采样），采用列式差分编码、HiDPI 双层 Canvas、像素列 Min-Max 峰值保真压缩与 `O(log N)` 二分悬停追踪，全量数千请求下切换与交互仅需数毫秒。
-- Antigravity MCP 服务与 Magpie 本地服务均采用常驻异步 Python Worker、请求合并与后台预热，视图打开与范围切换通常在数十毫秒内完成。
-
-## 开发与构建 UI
-
-`assets/usage-app.html` 与 `magpie/static/*` 已预构建提交在仓库中，终端用户安装无需执行 `npm install`。修改 `ui/` 源码后重新构建：
+命令行常用示例：
 
 ```sh
-npm --prefix ui install
-node scripts/build_ui.mjs
+# 查看最近 7 天汇总（支持 1h / today / 7d / 30d / all / custom）
+python3 skills/antigravity-local-usage/scripts/gemini_usage.py --period 7d
+
+# 按自定义日期或设备筛选（all / local / <device_id>）
+python3 skills/antigravity-local-usage/scripts/gemini_usage.py --period custom --start 2026-12-01 --end 2026-12-22 --device all
+
+# 采样服务端额度 / 触发云盘同步 / 输出多设备额度对账表
+python3 skills/antigravity-local-usage/scripts/gemini_usage.py --quota
+python3 skills/antigravity-local-usage/scripts/gemini_usage.py --sync-drive --force
+python3 skills/antigravity-local-usage/scripts/gemini_usage.py --reconcile
 ```
 
-## 安装
+---
 
-从插件目录运行：
-
-```sh
-agy plugin validate --strict /path/to/gemini-antigravity-usage-plugin
-agy plugin install /path/to/gemini-antigravity-usage-plugin
-agy plugin list
-```
-
-也可以把插件目录放进当前工作区的 `.agents/plugins/`，或全局的 `~/.gemini/config/plugins/`。
-
-## Magpie 页面插件
-
-Magpie 版本位于 `magpie/`，共享同一份本地读取和 Side question 去重脚本：
-
-```sh
-magpie plugin add /path/to/gemini-antigravity-usage-plugin/magpie
-```
-
-安装后会在 Magpie 的插件侧栏提供独立用量页面。
-
-## 使用
-
-在 Antigravity 会话中输入：
+## 项目结构与本地开发
 
 ```text
-/antigravity-local-usage
+├── plugin.json / mcp_config.json         # Antigravity 插件与 MCP 清单
+├── skills/antigravity-local-usage/       # Skill 定义与核心单源 Python 引擎
+├── scripts/                              # MCP stdio 服务、UI 构建与本地同步脚本
+├── ui/                                   # 共享前端源码（dashboard.js / dashboard.css）
+├── assets/                               # 预构建单文件 MCP App HTML 与图标
+├── magpie/                               # Magpie 页面插件（service.mjs + 预构建产物）
+├── docs/                                 # 多设备同步指南与架构文档
+└── tests/                                # 单元测试与端到端集成测试
 ```
 
-也可以输入“查看最近 7 天的 Antigravity Gemini 用量”“统计今天的 Gemini 缓存命中率”等自然语言请求。Skill 会把 Markdown 统计表显示在当前会话中。
+本地开发与验证命令（详见 [docs/architecture.md](docs/architecture.md)）：
 
-在 Antigravity 的 Plugins 侧栏打开「Gemini 用量」即可进入独立统计页面。MCP App 也会在工具调用后提供会话旁的侧栏视图。
+```sh
+npm run ui:install   # 首次安装 esbuild 等构建依赖
+npm run check        # 语法检查 + 重建双端产物 + 跑完 18 项单元测试
+npm run sync:local   # 同步最新产物到 ~/.gemini/config/plugins/antigravity-gemini-usage
+```
 
-支持 `1h`、`today`、`7d`、`30d`、`all` 以及自主选择起止日期（`--start YYYY-MM-DD` / `--end YYYY-MM-DD`），并支持 `--device all|local|<device_id>`、`--quota`、`--sync-drive` 与 `--reconcile` 多设备对账命令。
+## License
+
+[MIT](LICENSE)

@@ -1,6 +1,22 @@
+# Python
 __pycache__/
-*.pyc
-.DS_Store
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Node / UI builder
 node_modules/
 ui/node_modules/
 ui/package-lock.json
+
+# OS & temp artifacts
+.DS_Store
+*.tmp
+*.log
+
+# Local credentials & OAuth secrets (never commit)
+token.json
+credentials.json
+client_secret*.json
+.env
+.env.*
