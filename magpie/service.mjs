@@ -29,6 +29,9 @@ let workerSeq = 0;
 let quotaProc = null;
 let quotaInflight = null;
 let quotaInflightForced = false;
+let syncProc = null;
+let syncInflight = null;
+let syncInflightForced = false;
 const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
@@ -175,11 +178,12 @@ async function sendWorkerWithRetry(req) {
   }
 }
 
-async function queryReport({ period = "default", start = "", end = "", source = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false } = {}) {
+async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
+  const selectedDevice = typeof device === "string" && device.trim() ? device.trim().slice(0, 64) : "all";
   const numLimit = Number(limit);
   const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.min(5000, Math.floor(numLimit)) : 400;
   const numOffset = Number(offset);
@@ -187,7 +191,7 @@ async function queryReport({ period = "default", start = "", end = "", source = 
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const fitFlag = ensurePageFit ? 1 : 0;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
 
   const cached = getMicroCache(key);
   if (cached) return cached;
@@ -201,6 +205,7 @@ async function queryReport({ period = "default", start = "", end = "", source = 
       start: selectedStart || undefined,
       end: selectedEnd || undefined,
       source: selectedSource,
+      device: selectedDevice !== "all" ? selectedDevice : undefined,
       limit: selectedLimit,
       offset: selectedOffset || undefined,
       ensure_page_fit: ensurePageFit || undefined,
@@ -292,6 +297,75 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   return run;
 }
 
+function stopSyncProc(targetProc = syncProc) {
+  if (!targetProc) return;
+  if (!targetProc.killed) {
+    try { targetProc.kill(); } catch {}
+  }
+  if (syncProc === targetProc) {
+    syncProc = null;
+  }
+}
+
+function runDriveSync({ force = false } = {}) {
+  const forced = Boolean(force);
+  if (syncInflight && (!forced || syncInflightForced)) {
+    return syncInflight;
+  }
+  if (forced && syncProc) {
+    stopSyncProc();
+  }
+  const run = new Promise((resolve, reject) => {
+    const args = [REPORTER, "--sync-drive"];
+    if (forced) args.push("--force");
+    let proc;
+    try {
+      proc = spawn("python3", args, { cwd: HERE, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    syncProc = proc;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (syncProc === proc) syncProc = null;
+      if (syncInflight === run) {
+        syncInflight = null;
+        syncInflightForced = false;
+      }
+      if (err) reject(err);
+      else {
+        microCache.clear();
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => {
+      stopSyncProc(proc);
+      finish(new Error("drive sync timed out"));
+    }, 60000);
+    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.on("error", (err) => finish(err));
+    proc.on("close", (code) => {
+      if (settled) return;
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        finish(null, parsed);
+      } catch {
+        finish(new Error((stderr || `drive sync helper exited (${code})`).trim()));
+      }
+    });
+  });
+  syncInflight = run;
+  syncInflightForced = forced;
+  return run;
+}
+
 // --- Static asset memory cache (mtime-checked) ---
 const staticCache = new Map();
 
@@ -354,6 +428,7 @@ async function sendHydratedIndex(res, url, headOnly = false) {
     const start = url.searchParams.get("start") || "";
     const end = url.searchParams.get("end") || "";
     const source = url.searchParams.get("source") || "all";
+    const device = url.searchParams.get("device") || "all";
     const model = url.searchParams.get("model") || "";
     const q = url.searchParams.get("q") || "";
     const limit = url.searchParams.get("limit") || 400;
@@ -363,7 +438,7 @@ async function sendHydratedIndex(res, url, headOnly = false) {
     let bootTimer = null;
     try {
       bootData = await Promise.race([
-        queryReport({ period, start, end, source, model, q, limit, ensurePageFit: true }),
+        queryReport({ period, start, end, source, device, model, q, limit, ensurePageFit: true }),
         new Promise((resolve) => {
           bootTimer = setTimeout(() => resolve(null), 220);
         }),
@@ -514,6 +589,35 @@ export async function startServer({ port = 3498 } = {}) {
       sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "GET, HEAD, POST" });
       return;
     }
+    if (url.pathname === "/api/sync") {
+      if (method === "POST") {
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
+          sendJson(res, 403, { error: "forbidden origin" });
+          return;
+        }
+        let body = {};
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (ct.includes("application/json")) {
+          try {
+            body = await readJsonBody(req);
+          } catch (error) {
+            const status = /too large/i.test(error?.message) ? 413 : 400;
+            sendJson(res, status, { error: error?.message || String(error) }, reqOrigin);
+            return;
+          }
+        }
+        try {
+          const data = await runDriveSync({ force: Boolean(body && body.force) });
+          sendJson(res, 200, data, reqOrigin);
+        } catch (error) {
+          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+        }
+        return;
+      }
+      sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "POST" });
+      return;
+    }
     if (method !== "GET" && method !== "HEAD") {
       sendJson(res, 405, { error: "method not allowed" }, reqOrigin, false, { Allow: "GET, HEAD" });
       return;
@@ -525,6 +629,7 @@ export async function startServer({ port = 3498 } = {}) {
           start: url.searchParams.get("start") || "",
           end: url.searchParams.get("end") || "",
           source: url.searchParams.get("source") || "all",
+          device: url.searchParams.get("device") || "all",
           model: url.searchParams.get("model") || "",
           q: url.searchParams.get("q") || "",
           limit: url.searchParams.get("limit") || 400,
@@ -566,12 +671,13 @@ export async function startServer({ port = 3498 } = {}) {
     sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
 
-  const onProcessExit = () => { stopWorker(); stopQuotaProc(); };
+  const onProcessExit = () => { stopWorker(); stopQuotaProc(); stopSyncProc(); };
   process.once("exit", onProcessExit);
   server.on("close", () => {
     process.removeListener("exit", onProcessExit);
     stopWorker();
     stopQuotaProc();
+    stopSyncProc();
   });
 
   await new Promise((resolve, reject) => {
@@ -589,6 +695,7 @@ export async function startServer({ port = 3498 } = {}) {
   const stop = () => new Promise((resolve) => {
     stopWorker();
     stopQuotaProc();
+    stopSyncProc();
     server.close(() => resolve());
     if (typeof server.closeAllConnections === "function") {
       server.closeAllConnections();

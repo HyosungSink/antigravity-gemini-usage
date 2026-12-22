@@ -48,12 +48,13 @@ async function boot() {
     initialPeriod: "default",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, source, limit, offset, model, q }) => {
+    fetchData: async ({ period, start, end, source, device, limit, offset, model, q }) => {
       const args = { period, limit };
       if (offset && offset > 0) args.offset = offset;
       if (start) args.start = start;
       if (end) args.end = end;
       if (source && source !== "all") args.source = source;
+      if (device && device !== "all") args.device = device;
       if (model) args.model = model;
       if (q) args.q = q;
       const res = await app.callServerTool({
@@ -99,6 +100,25 @@ async function boot() {
       });
       if (res && res.isError) {
         const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to load server quota";
+        throw new Error(msg);
+      }
+      if (res && res.structuredContent) {
+        return res.structuredContent;
+      }
+      if (res && res.content && res.content[0] && res.content[0].text) {
+        return JSON.parse(res.content[0].text);
+      }
+      return null;
+    },
+    syncDrive: async ({ force = false } = {}) => {
+      const args = {};
+      if (force) args.force = true;
+      const res = await app.callServerTool({
+        name: "sync_drive",
+        arguments: args,
+      });
+      if (res && res.isError) {
+        const msg = (res.content && res.content[0] && res.content[0].text) || "Failed to sync Google Drive";
         throw new Error(msg);
       }
       if (res && res.structuredContent) {

@@ -10,6 +10,12 @@ const DEFAULT_SETTINGS = {
   default_additive_mode: "cumulative",
   semantic_colors: true,
   show_server_quota: true,
+  quota_refresh_sec: 300,
+  device_id: "",
+  device_name: "",
+  drive_sync_enabled: true,
+  drive_sync_folder: "AntigravityGeminiUsage",
+  drive_sync_interval_sec: 600,
 };
 
 const LS_SETTINGS_KEY = "antigravity_gemini_usage_settings_v1";
@@ -94,6 +100,36 @@ function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   }
   if (typeof raw.show_server_quota === "boolean") {
     out.show_server_quota = raw.show_server_quota;
+  }
+  if (raw.quota_refresh_sec !== undefined && raw.quota_refresh_sec !== null && typeof raw.quota_refresh_sec !== "boolean") {
+    const qr = Number(raw.quota_refresh_sec);
+    if (qr === 300 || qr === 600 || qr === 900) {
+      out.quota_refresh_sec = qr;
+    }
+  }
+  if (typeof raw.device_id === "string") {
+    const did = raw.device_id.trim().toLowerCase();
+    if (did === "" || /^[a-z0-9_-]{2,48}$/.test(did)) {
+      out.device_id = did;
+    }
+  }
+  if (typeof raw.device_name === "string") {
+    out.device_name = raw.device_name.trim().slice(0, 48);
+  }
+  if (typeof raw.drive_sync_enabled === "boolean") {
+    out.drive_sync_enabled = raw.drive_sync_enabled;
+  }
+  if (typeof raw.drive_sync_folder === "string") {
+    const folder = raw.drive_sync_folder.replace(/[\\/:\r\n\t]+/g, "").trim().slice(0, 64);
+    if (folder) {
+      out.drive_sync_folder = folder;
+    }
+  }
+  if (raw.drive_sync_interval_sec !== undefined && raw.drive_sync_interval_sec !== null && typeof raw.drive_sync_interval_sec !== "boolean") {
+    const dsi = Number(raw.drive_sync_interval_sec);
+    if (dsi === 0 || dsi === 300 || dsi === 600 || dsi === 1800) {
+      out.drive_sync_interval_sec = dsi;
+    }
   }
   return out;
 }
@@ -207,8 +243,12 @@ const I18N = {
     title: "Antigravity Gemini 本地用量",
     tabOverview: "概览",
     tabRequests: "请求明细",
+    tabReconcile: "额度对账",
     tabSettings: "设置",
     allModels: "全部模型",
+    allDevices: (n) => `全部设备 (${n})`,
+    localDeviceOnly: (name) => `仅本机 · ${name}`,
+    multiDeviceBadge: (n) => `多设备 · ${n} 台`,
     localOnly: "仅本地数据",
     updatedAt: (t, ms) => `更新于 ${t}${ms != null ? ` · ${ms}ms` : ""}`,
     autoRefreshTip: (s) => (s > 0 ? `每 ${s} 秒自动静默刷新（切回前台时也会自动同步）` : "自动刷新已关闭（可点击刷新按钮或在设置页开启）"),
@@ -324,6 +364,7 @@ const I18N = {
     },
     detail: {
       fullTime: "完整时间",
+      device: "来源设备",
       conversation: "会话 ID",
       step: "Step 序号",
       servedModel: "实际模型",
@@ -411,13 +452,37 @@ const I18N = {
       autoRefreshOff: "关闭",
       autoRefreshSec: (n) => `${n} 秒`,
       serverQuotaLabel: "服务端剩余额度显示",
-      serverQuotaDesc: "在「估算费用」卡片内后台异步调用官方 agy usage --json 展示 Gemini 与 Claude/GPT 5 小时/周剩余额度（5 分钟间隔，仅在有新增会话记录时自动刷新，无新增时只刷一次不空转；零凭据接触、不阻塞首屏）",
+      serverQuotaDesc: "在「估算费用」卡片内后台异步调用官方 agy usage --json 展示 Gemini 与 Claude/GPT 5 小时/周剩余额度；页面打开时按下方周期定期检查并记录额度变化台账（支持多设备消耗感知，零凭据接触、不阻塞首屏）",
       quotaStatusOk: (tStr) => `已连接 agy CLI${tStr ? ` · 上次更新 ${tStr}` : ""}`,
       quotaStatusLoading: "正在后台调用 agy usage 查询…",
       quotaStatusMissing: "未检测到 agy CLI，已自动隐藏",
       quotaStatusOutdated: "当前 agy CLI 版本不支持 usage 子命令，请运行 agy update 升级至 v1.5.22+",
       quotaStatusAuth: "当前登录方式不支持服务端额度查询（如纯 API Key），已自动隐藏",
       quotaStatusError: "上次查询失败，将在下次间隔自动重试",
+      secSync: "多设备与 Google Drive 同步",
+      deviceNameLabel: "本机设备名称",
+      deviceNameDesc: "用于在多设备汇总与额度对账中区分不同机器（留空则自动使用主机名）",
+      deviceIdTag: (id) => `设备标识：${id}`,
+      quotaRefreshLabel: "额度自动检查周期",
+      quotaRefreshDesc: "仅在插件页面打开时定时检查服务端额度变化（无后台常驻任务），用于及时捕获其他设备引起的额度下降",
+      quotaMin: (m) => `${m} 分钟`,
+      driveSyncLabel: "Google Drive 多设备云同步",
+      driveSyncDesc: "通过官方 gdrive 插件 CLI 仅同步计量元数据（时间戳、模型、Token、估算费用、额度快照），绝不上传任何对话正文或提示词；按设备与月份分片写入，零冲突合并",
+      driveFolderLabel: "云盘同步目录",
+      driveFolderDesc: "所有设备共用同一个 Google Drive 文件夹名（默认 AntigravityGeminiUsage）",
+      driveIntervalLabel: "自动同步间隔",
+      driveIntervalDesc: "仅在页面打开且可见时触发；未变动分片自动跳过上传，已缓存远端分片跳过下载",
+      driveIntervalManual: "仅手动",
+      driveSyncNow: "立即同步",
+      driveSyncing: "同步中…",
+      driveStatusOk: (tStr, peers) => `已同步${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · 发现 ${peers} 台其他设备` : " · 仅本机"}`,
+      driveStatusIdle: "尚未同步，点击「立即同步」初始化云盘目录",
+      driveStatusDisabled: "云盘同步已关闭",
+      driveStatusCliMissing: "未检测到官方 gdrive CLI，请先在插件市场添加官方 Google Drive 插件",
+      driveStatusAuth: "当前后台子进程未检测到独立 gdrive 凭据：可让 Antigravity 对话助手执行同步（复用已登录的官方插件），或在终端运行一次 gdrive auth login",
+      driveStatusPerm: "需要确认 Google Drive 写入权限后再同步",
+      driveStatusRate: (sec) => `Google Drive API 触发限流，已保留本地缓存（约 ${Math.max(1, Math.ceil(sec / 60))} 分钟后自动重试）`,
+      driveStatusError: (msg) => `同步失败：${msg || "请稍后重试"}`,
       defaultXScaleLabel: "默认时间轴模式",
       defaultXScaleDesc: "「压缩空闲」自动折叠长时间无请求的空白区间，聚焦活跃时段波动",
       defaultAdditiveLabel: "累加指标默认曲线",
@@ -426,8 +491,8 @@ const I18N = {
       additivePerCall: "单次用量",
       semanticColorsLabel: "明细表语义着色",
       semanticColorsDesc: "按阈值或档位着色：推理档位（minimal 灰 / low 蓝 / medium 绿 / high 橙 / xhigh 红）、缓存命中率（≥90% / 50–90% / <50%）、首字（<6s / 6–15s / ≥15s）与总耗时（<10s / 10–25s / ≥25s）",
-      aboutReadTitle: "本地只读解析",
-      aboutReadDesc: "默认只读解析本机 Antigravity 会话日志与 SQLite，不修改原始数据、不读取 OAuth 或 API Key；开启服务端额度时仅调用官方 agy usage CLI。",
+      aboutReadTitle: "本地只读与隐私同步",
+      aboutReadDesc: "默认只读解析本机 Antigravity 会话日志与 SQLite，不读取 OAuth 或 API Key；服务端额度调用官方 agy CLI，多设备云同步调用官方 gdrive CLI 且只同步不含对话正文的计量元数据。",
       aboutSpeedTitle: "输出速度口径",
       aboutSpeedDesc: "稳态回复按解码阶段计算 tok/s，无思考摘要时仅计正文 Token 避免静默思考虚高；纯工具调用与短尾解码（解码 < 1s、首字占比 > 90% 或短思考摘要 < 1.5s）在明细保留端到端速度，不计入均速与速度图表。",
       aboutCostTitle: "费用估算口径",
@@ -435,13 +500,65 @@ const I18N = {
       aboutConfigTitle: "配置文件位置",
       aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
     },
+    reconcile: {
+      title: "多设备额度对账",
+      subtitle: "将所有已同步设备的调用记录按时间对齐到每次服务端额度变化区间，还原各设备贡献与每 1% 额度的真实消耗",
+      syncNow: "同步云盘",
+      syncing: "同步中…",
+      sampleQuota: "采样额度",
+      sampling: "采样中…",
+      localTag: "本机",
+      devicesCount: (n) => `${n} 台设备`,
+      recordsShort: (n) => `${n} 次调用`,
+      kpiCurrent: "当前剩余额度",
+      kpiCurrentSub: (n) => `已记录 ${n} 个额度快照`,
+      kpiTrackedDrop: "已追踪扣减",
+      kpiTrackedSub: (matched, unacc) => unacc > 0 ? `已对账 ${matched}% · 未匹配 ${unacc}%` : `全部 ${matched}% 已对齐调用记录`,
+      kpiReconciled: "对账区间消耗",
+      kpiReconciledSub: (reqs, tok) => `${reqs} 次请求 · ${tok} Token`,
+      kpiPerPct: "每 1% 额度折算",
+      kpiPerPctSub: (fullCost, tokPerPct) => `满窗估算 ≈ ${fullCost}${tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
+      kpiPerPctEmpty: "待采集下次下降",
+      kpiPerPctEmptySub: "至少观察到 1 次额度下降后自动校准",
+      tailNote: (reqs, tok, cost) => `距上次额度变化后，已累计 ${reqs} 次请求（${tok} Token · ${cost}），尚未触发下一次百分比变动`,
+      chartTitle: "额度变化与区间消耗曲线",
+      chartLegendQuota: "剩余额度 %（左轴）",
+      chartLegendCost: "区间估算费用（右轴）",
+      chartLegendUnacc: "未匹配扣减",
+      tableTitle: "额度变化对账明细",
+      colWindow: "时间区间",
+      colChange: "额度变化",
+      colDevices: "涉及设备",
+      colModels: "主要模型",
+      colUsage: "请求 / Token",
+      colCost: "估算费用",
+      colPerPct: "每 1% 折算",
+      colStatus: "状态",
+      statusMatched: "已对账",
+      statusUnaccounted: "疑似未同步设备",
+      statusReset: "额度重置",
+      unaccountedTip: "该区间内服务端额度发生下降，但所有已同步设备均无对应模型调用记录，通常意味着另一台尚未安装或尚未同步的设备在此期间产生了消耗",
+      resetDesc: (fromP, toP) => `窗口额度从 ${fromP}% 恢复至 ${toP}%`,
+      emptyNoSnapTitle: "尚无额度快照记录",
+      emptyNoSnapDesc: "点击右上角「采样额度」记录首个基准点。页面保持打开时，插件会按设定间隔（默认 5 分钟）自动采样并追踪额度变化。",
+      emptyBaselineTitle: "已记录基准额度，等待下一次变化",
+      emptyBaselineDesc: "当本机或其他设备消耗额度使百分比下降（或窗口重置）时，这里会自动生成逐区间多设备对账明细与每 1% 额度折算值。",
+      winLabel: (w) => (w === "5h" ? "5h 窗口" : w === "weekly" ? "周窗口" : w),
+      detailDevices: "按设备拆分",
+      detailModels: "按模型拆分",
+      detailMeta: (by, outTok) => `采样设备：${by} · 输出 Token：${outTok}`,
+    },
   },
   en: {
     title: "Antigravity Gemini Usage",
     tabOverview: "Overview",
     tabRequests: "Requests",
+    tabReconcile: "Reconcile",
     tabSettings: "Settings",
     allModels: "All models",
+    allDevices: (n) => `All devices (${n})`,
+    localDeviceOnly: (name) => `This device · ${name}`,
+    multiDeviceBadge: (n) => `${n} devices`,
     localOnly: "Local only",
     updatedAt: (t, ms) => `Updated ${t}${ms != null ? ` · ${ms}ms` : ""}`,
     autoRefreshTip: (s) => (s > 0 ? `Auto-refreshes silently every ${s}s (and when returning to foreground)` : "Auto-refresh is off (use Refresh or enable in Settings)"),
@@ -557,6 +674,7 @@ const I18N = {
     },
     detail: {
       fullTime: "Timestamp",
+      device: "Device",
       conversation: "Conversation ID",
       step: "Step Index",
       servedModel: "Served Model",
@@ -644,13 +762,37 @@ const I18N = {
       autoRefreshOff: "Off",
       autoRefreshSec: (n) => `${n}s`,
       serverQuotaLabel: "Server quota display",
-      serverQuotaDesc: "Asynchronously runs official `agy usage --json` in the background (5-min interval; refreshes once and only re-fetches when new local requests occur — zero idle polling, zero credential access, non-blocking)",
+      serverQuotaDesc: "Asynchronously runs official `agy usage --json` in the background while the page is open, recording quota changes to track drops across all devices (zero credential access, non-blocking)",
       quotaStatusOk: (tStr) => `Connected via agy CLI${tStr ? ` · Updated ${tStr}` : ""}`,
       quotaStatusLoading: "Querying agy usage in background…",
       quotaStatusMissing: "agy CLI not found — hidden automatically",
       quotaStatusOutdated: "agy CLI is outdated — run `agy update` to v1.5.22+ to enable",
       quotaStatusAuth: "Current sign-in method does not expose quota (e.g. raw API key) — hidden automatically",
       quotaStatusError: "Last quota check failed; will retry automatically",
+      secSync: "Multi-Device & Google Drive Sync",
+      deviceNameLabel: "This device name",
+      deviceNameDesc: "Label shown across multi-device summaries and quota reconciliation (blank = hostname)",
+      deviceIdTag: (id) => `Device ID: ${id}`,
+      quotaRefreshLabel: "Quota check interval",
+      quotaRefreshDesc: "Periodic server quota polling while the dashboard is open (no OS daemon), catching consumption from other devices",
+      quotaMin: (m) => `${m}m`,
+      driveSyncLabel: "Google Drive multi-device sync",
+      driveSyncDesc: "Uses the official gdrive CLI to sync strictly metering metadata (timestamps, models, tokens, cost, quota snapshots — zero prompt/response text) in conflict-free per-device monthly shards",
+      driveFolderLabel: "Drive folder name",
+      driveFolderDesc: "Shared Google Drive folder used by all your machines (default: AntigravityGeminiUsage)",
+      driveIntervalLabel: "Auto-sync interval",
+      driveIntervalDesc: "Runs only while visible; skips unchanged uploads via SHA-256 and skips unchanged remote downloads",
+      driveIntervalManual: "Manual",
+      driveSyncNow: "Sync now",
+      driveSyncing: "Syncing…",
+      driveStatusOk: (tStr, peers) => `Synced${tStr ? ` · ${tStr}` : ""}${peers > 0 ? ` · ${peers} peer${peers > 1 ? "s" : ""}` : " · local only"}`,
+      driveStatusIdle: "Not synced yet — click Sync now to initialize Drive folder",
+      driveStatusDisabled: "Drive sync is turned off",
+      driveStatusCliMissing: "Official gdrive CLI not found — add the official Google Drive plugin first",
+      driveStatusAuth: "Background subprocess has no standalone gdrive credentials: trigger sync via the Antigravity agent (uses the signed-in Google Drive plugin), or run `gdrive auth login` once",
+      driveStatusPerm: "Google Drive write permission is required before syncing",
+      driveStatusRate: (sec) => `Google Drive API rate-limited; cached peers preserved (retrying in ~${Math.max(1, Math.ceil(sec / 60))}m)`,
+      driveStatusError: (msg) => `Sync failed: ${msg || "please retry"}`,
       defaultXScaleLabel: "Default X-axis scale",
       defaultXScaleDesc: "Active time folds long idle periods so bursts stay readable",
       defaultAdditiveLabel: "Default additive curve",
@@ -659,14 +801,62 @@ const I18N = {
       additivePerCall: "Per call",
       semanticColorsLabel: "Table semantic colors",
       semanticColorsDesc: "Color-code Effort (minimal / low / medium / high / xhigh), Cache Hit (≥90% / 50–90% / <50%), TTFT (<6s / 6–15s / ≥15s), and Duration (<10s / 10–25s / ≥25s)",
-      aboutReadTitle: "Local read-only access",
-      aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without touching session files, OAuth tokens, or API keys; optional server quota delegates strictly to the official agy CLI.",
+      aboutReadTitle: "Local read-only & metadata sync",
+      aboutReadDesc: "Reads local Antigravity transcripts and read-only SQLite safely without touching OAuth tokens or API keys; optional quota & multi-device sync delegate strictly to the official agy and gdrive CLIs (metering metadata only, zero conversation text).",
       aboutSpeedTitle: "Speed methodology",
       aboutSpeedDesc: "Steady-state replies measure decode-phase tok/s using answer tokens only when thinking is silent; tool-only and short-tail calls (<1s decode, >90% TTFT, or <1.5s after a thinking summary) keep E2E speed in Requests only and are excluded from speed aggregates.",
       aboutCostTitle: "Cost estimation",
       aboutCostDesc: "Estimated locally with list prices and >200K tiered pricing, including cache tokens and system compaction calls.",
       aboutConfigTitle: "Settings file",
       aboutConfigDesc: "~/.config/antigravity-gemini-usage/settings.json",
+    },
+    reconcile: {
+      title: "Multi-Device Quota Reconciliation",
+      subtitle: "Aligns merged multi-device usage against every server quota drop interval to attribute per-device share and real cost per 1% quota",
+      syncNow: "Sync Drive",
+      syncing: "Syncing…",
+      sampleQuota: "Sample Quota",
+      sampling: "Sampling…",
+      localTag: "This device",
+      devicesCount: (n) => `${n} devices`,
+      recordsShort: (n) => `${n} calls`,
+      kpiCurrent: "Current Remaining",
+      kpiCurrentSub: (n) => `${n} quota snapshots recorded`,
+      kpiTrackedDrop: "Tracked Consumption",
+      kpiTrackedSub: (matched, unacc) => unacc > 0 ? `${matched}% matched · ${unacc}% unaccounted` : `All ${matched}% reconciled`,
+      kpiReconciled: "Reconciled Usage",
+      kpiReconciledSub: (reqs, tok) => `${reqs} reqs · ${tok} tokens`,
+      kpiPerPct: "Implied Cost / 1%",
+      kpiPerPctSub: (fullCost, tokPerPct) => `Full window ≈ ${fullCost}${tokPerPct ? ` · ${tokPerPct} tok/1%` : ""}`,
+      kpiPerPctEmpty: "Awaiting next drop",
+      kpiPerPctEmptySub: "Calibrates automatically after the first tracked drop",
+      tailNote: (reqs, tok, cost) => `Since last quota change: ${reqs} requests (${tok} tokens · ${cost}) not yet reflected in a % drop`,
+      chartTitle: "Quota Trajectory & Interval Consumption",
+      chartLegendQuota: "Remaining % (L)",
+      chartLegendCost: "Interval Est. Cost (R)",
+      chartLegendUnacc: "Unaccounted Drop",
+      tableTitle: "Quota Change Ledger",
+      colWindow: "Time Window",
+      colChange: "Quota Delta",
+      colDevices: "Devices",
+      colModels: "Top Models",
+      colUsage: "Reqs / Tokens",
+      colCost: "Est. Cost",
+      colPerPct: "Per 1%",
+      colStatus: "Status",
+      statusMatched: "Matched",
+      statusUnaccounted: "Unsynced Device?",
+      statusReset: "Quota Reset",
+      unaccountedTip: "Server quota dropped during this interval with 0 matching calls from any synced device — another device not yet synced likely consumed quota here",
+      resetDesc: (fromP, toP) => `Quota window reset from ${fromP}% to ${toP}%`,
+      emptyNoSnapTitle: "No quota snapshots yet",
+      emptyNoSnapDesc: "Click Sample Quota above to capture your first baseline. While open, the dashboard periodically checks and logs quota changes across devices.",
+      emptyBaselineTitle: "Baseline captured — waiting for next quota change",
+      emptyBaselineDesc: "As soon as quota drops (from this or another device) or resets, reconciled multi-device intervals and $/1% calibration will appear here.",
+      winLabel: (w) => (w === "5h" ? "5h Window" : w === "weekly" ? "Weekly Window" : w),
+      detailDevices: "By Device",
+      detailModels: "By Model",
+      detailMeta: (by, outTok) => `Sampled by: ${by} · Output tokens: ${outTok}`,
     },
   },
 };
@@ -956,6 +1146,9 @@ const ICONS = {
   brand: `<svg width="17" height="17" viewBox="0 0 128 128" fill="none"><path d="M23 90l30-38c10-12 21-18 34-18h18" stroke="currentColor" stroke-width="13" stroke-linecap="round"/><path d="M96 90 65 52" stroke="#f59553" stroke-width="13" stroke-linecap="round"/><circle cx="32" cy="90" r="11" fill="currentColor"/><circle cx="96" cy="90" r="11" fill="#f59553"/></svg>`,
   overview: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
   list: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>`,
+  reconcile: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M5 7h14"/><path d="M3 15l3-8 3 8a3 3 0 0 1-6 0z"/><path d="M15 15l3-8 3 8a3 3 0 0 1-6 0z"/></svg>`,
+  cloud: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>`,
+  device: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`,
   settings: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
   check: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
   refresh: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
@@ -979,7 +1172,7 @@ export function createUsageDashboard(mount, adapter) {
 
   const state = {
     lang: initialSettings.lang === "auto" ? hostLang : initialSettings.lang,
-    activeTab: "overview", // "overview" | "requests" | "settings"
+    activeTab: "overview", // "overview" | "requests" | "reconcile" | "settings"
     settings: initialSettings,
     settingsHydrated: false,
     settingsSaveState: "", // "" | "saving" | "saved" | "error"
@@ -989,6 +1182,7 @@ export function createUsageDashboard(mount, adapter) {
     prevCustomStart: "",
     prevCustomEnd: "",
     source: adapter.initialSource || "all",
+    device: adapter.initialDevice || "all",
     customStart: adapter.initialStart || "",
     customEnd: adapter.initialEnd || "",
     rangeOpen: adapter.initialPeriod === "custom",
@@ -1006,9 +1200,13 @@ export function createUsageDashboard(mount, adapter) {
     fetchOffset: 0,
     fetchLimit: defaultFetchLimit,
     expandedKey: null,
+    reconcileSeriesKey: "",
+    expandedIntervalKey: null,
     data: null,
     quota: null,
     quotaLoading: false,
+    driveSync: null,
+    driveSyncLoading: false,
     decodedSeries: null,
     decodedRawRef: null,
     loading: false,
@@ -1024,10 +1222,13 @@ export function createUsageDashboard(mount, adapter) {
   let fetchSeq = 0;
   let quotaFetchSeq = 0;
   let quotaBootSynced = false;
+  let syncFetchSeq = 0;
+  let driveSyncAutoAttempted = false;
   let saveSeq = 0;
   let savedBadgeTimer = null;
   let pageFetchTimer = null;
   let autoRefreshTimer = null;
+  let multiDeviceTimer = null;
   let silentRefreshInFlight = false;
   let lastDataFingerprint = "";
   let lastFetchCompletedAt = 0;
@@ -1053,11 +1254,19 @@ export function createUsageDashboard(mount, adapter) {
     const sTail = sCount > 0
       ? `${ser.t0 || 0}:${ser.dt?.[sCount - 1] ?? 0}:${ser.tok?.[sCount - 1] ?? 0}:${ser.sp?.[sCount - 1] ?? 0}:${ser.tf?.[sCount - 1] ?? 0}:${ser.dur?.[sCount - 1] ?? 0}:${ser.ch?.[sCount - 1] ?? ""}`
       : "0";
+    const recon = data.reconciliation || {};
+    const reconSig = `${recon.snapshots_total ?? 0}:${recon.unaccounted_total ?? 0}:${(recon.series || []).map((s) => `${s.key}:${s.current_pct}:${s.interval_count}:${s.reconciled_cost}`).join(",")}`;
+    const ds = data.drive_sync || {};
+    const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.backoff_remaining_sec || 0}`;
+    const devSig = `${data.device || "all"}:${(data.devices || []).map((d) => `${d.device_id}:${d.device_name}:${d.records}`).join(",")}`;
     return [
       data.period || "",
       data.start_date || "",
       data.end_date || "",
       data.source || "",
+      devSig,
+      reconSig,
+      dsSig,
       data.requests_total ?? 0,
       data.requests_matched ?? 0,
       data.requests_offset ?? 0,
@@ -1164,8 +1373,13 @@ export function createUsageDashboard(mount, adapter) {
     if (!q) return true;
     const nowSec = Date.now() / 1000;
     const attemptTs = Number(q.last_attempt_at || q.fetched_at || 0);
-    const ttlSec = Number(q.ttl_sec || 300);
-    // Strictly respect 5-minute cooldown (or 10-minute unavailable backoff)
+    const cfgTtl = Number(state.settings.quota_refresh_sec || 300);
+    const ttlSec = q.status === "ok" && !q.stale ? cfgTtl : Number(q.ttl_sec || cfgTtl);
+    // Always refresh if a reset boundary has already passed since last fetch
+    if (hasPassedQuotaReset(q) && (attemptTs <= 0 || nowSec - attemptTs >= 30)) {
+      return true;
+    }
+    // Strictly respect configured cooldown (default 5m) so we never over-poll
     if (attemptTs > 0 && nowSec - attemptTs < ttlSec) {
       quotaBootSynced = true;
       return false;
@@ -1174,22 +1388,18 @@ export function createUsageDashboard(mount, adapter) {
     if (q.status === "unavailable") {
       return !quotaBootSynced;
     }
-    const curSig = state.data?.activity_sig || "";
-    const cachedSig = q.activity_sig || "";
-    // If we already fetched once for the exact same local session activity and no reset
-    // boundary has crossed, stay idle (zero redundant polling — even across reopens).
-    if (q.status === "ok" && curSig && cachedSig && curSig === cachedSig && !hasPassedQuotaReset(q)) {
-      quotaBootSynced = true;
-      return false;
-    }
-    // Refresh once when stale on first check (e.g. cache predates activity_sig) or after error backoff
-    if (!quotaBootSynced) {
-      return true;
-    }
-    if (curSig && (!cachedSig || curSig !== cachedSig)) {
-      return true;
-    }
-    if (hasPassedQuotaReset(q)) {
+    // Multi-device aware: once cooldown elapses while page is open, check again even if
+    // THIS device had no new calls — so drops from other devices are detected & logged!
+    return true;
+  }
+
+  function adoptDriveSyncStatus(ds) {
+    if (!ds || typeof ds !== "object") return false;
+    const cur = state.driveSync;
+    const curTs = Number(cur?.last_attempt_at || cur?.last_sync_at || 0);
+    const nextTs = Number(ds.last_attempt_at || ds.last_sync_at || 0);
+    if (!cur || nextTs >= curTs || cur.status !== ds.status || cur.enabled !== ds.enabled || cur.folder_name !== ds.folder_name) {
+      state.driveSync = ds;
       return true;
     }
     return false;
@@ -1220,22 +1430,44 @@ export function createUsageDashboard(mount, adapter) {
         const nextEl = tpl.content.firstElementChild;
         if (nextEl) statusEl.replaceWith(nextEl);
       }
+      const syncStatusEl = mount.querySelector("#settings-drive-status");
+      if (syncStatusEl) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = renderSettingsDriveStatus().trim();
+        const nextEl = tpl.content.firstElementChild;
+        if (nextEl) syncStatusEl.replaceWith(nextEl);
+      }
+    } else if (state.activeTab === "reconcile") {
+      render();
     }
+  }
+
+  function quotaBucketFingerprint(q) {
+    if (!q || q.status !== "ok" || !Array.isArray(q.groups)) return "";
+    return q.groups
+      .map((g) => `${g.short_name || g.name}:${(g.buckets || []).map((b) => `${b.window || b.id}=${b.remaining_fraction}@${b.reset_time || ""}`).join(",")}`)
+      .join("|");
   }
 
   async function refreshQuota({ force = false } = {}) {
     if (!adapter.fetchQuota || !state.settings.show_server_quota) return;
     if (state.quotaLoading && !force) return;
     const seq = ++quotaFetchSeq;
+    const prevFp = quotaBucketFingerprint(state.quota);
     quotaBootSynced = true;
     state.quotaLoading = true;
     updateQuotaViewsInPlace();
     const activitySig = state.data?.activity_sig || "";
+    let shouldReloadReport = false;
     try {
       const res = await adapter.fetchQuota({ force, activitySig });
       if (seq !== quotaFetchSeq) return;
       if (res && typeof res === "object") {
         state.quota = res;
+        const nextFp = quotaBucketFingerprint(res);
+        if (res.status === "ok" && (force || nextFp !== prevFp || state.activeTab === "reconcile")) {
+          shouldReloadReport = true;
+        }
       }
     } catch {
       if (seq !== quotaFetchSeq) return;
@@ -1260,6 +1492,10 @@ export function createUsageDashboard(mount, adapter) {
       if (seq === quotaFetchSeq) {
         state.quotaLoading = false;
         updateQuotaViewsInPlace();
+        scheduleMultiDeviceTimer();
+        if (shouldReloadReport && state.data) {
+          void refresh({ keepScroll: true, silent: !force });
+        }
       }
     }
   }
@@ -1268,6 +1504,97 @@ export function createUsageDashboard(mount, adapter) {
     if (typeof document !== "undefined" && document.hidden) return;
     if (!quotaNeedsRefresh()) return;
     void refreshQuota({ force: false });
+  }
+
+  function driveSyncNeedsAutoRun() {
+    if (!adapter.syncDrive || !state.settings.drive_sync_enabled) return false;
+    if (state.driveSyncLoading) return false;
+    const intervalSec = Number(state.settings.drive_sync_interval_sec ?? 600);
+    if (intervalSec <= 0) return false;
+    const ds = state.driveSync || state.data?.drive_sync;
+    if (!ds || !ds.cli_available) return false;
+    if (ds.status === "cli_missing" || ds.status === "disabled") return false;
+    if ((ds.status === "auth_required" || ds.status === "permission_required") && driveSyncAutoAttempted) {
+      return false;
+    }
+    if ((ds.backoff_remaining_sec || 0) > 0) return false;
+    const nowSec = Date.now() / 1000;
+    const lastAttempt = Number(ds.last_attempt_at || 0);
+    if (lastAttempt > 0 && nowSec - lastAttempt < intervalSec) return false;
+    return true;
+  }
+
+  async function triggerDriveSync({ force = false } = {}) {
+    if (!adapter.syncDrive) return;
+    if (state.driveSyncLoading && !force) return;
+    const seq = ++syncFetchSeq;
+    driveSyncAutoAttempted = true;
+    state.driveSyncLoading = true;
+    updateQuotaViewsInPlace();
+    let shouldReload = false;
+    try {
+      const res = await adapter.syncDrive({ force });
+      if (seq !== syncFetchSeq) return;
+      if (res && typeof res === "object") {
+        state.driveSync = res;
+        if (state.data) state.data.drive_sync = res;
+        if (res.status === "ok" && (force || (res.stats && (res.stats.downloaded > 0 || res.stats.peers > 0)))) {
+          shouldReload = true;
+        }
+      }
+    } catch (err) {
+      if (seq !== syncFetchSeq) return;
+      state.driveSync = {
+        ...(state.driveSync || {}),
+        status: "error",
+        reason: "exec_error",
+        message: err?.message || String(err),
+        last_attempt_at: Date.now() / 1000,
+      };
+    } finally {
+      if (seq === syncFetchSeq) {
+        state.driveSyncLoading = false;
+        updateQuotaViewsInPlace();
+        scheduleMultiDeviceTimer();
+        if (shouldReload && state.data) {
+          void refresh({ keepScroll: true, silent: !force });
+        }
+      }
+    }
+  }
+
+  function maybeAutoSyncDrive() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!driveSyncNeedsAutoRun()) return;
+    void triggerDriveSync({ force: false });
+  }
+
+  function scheduleMultiDeviceTimer() {
+    clearTimeout(multiDeviceTimer);
+    multiDeviceTimer = null;
+    if (typeof document !== "undefined" && document.hidden) return;
+    const nowSec = Date.now() / 1000;
+    let nextDelaySec = Infinity;
+    if (state.settings.show_server_quota && adapter.fetchQuota && state.quota?.status !== "unavailable") {
+      const qTtl = Number(state.settings.quota_refresh_sec || 300);
+      const qAttempt = Number(state.quota?.last_attempt_at || state.quota?.fetched_at || 0);
+      const qRem = qAttempt > 0 ? Math.max(15, qTtl - (nowSec - qAttempt) + 2) : 15;
+      nextDelaySec = Math.min(nextDelaySec, qRem);
+    }
+    const dInt = Number(state.settings.drive_sync_interval_sec ?? 600);
+    const ds = state.driveSync || state.data?.drive_sync;
+    if (state.settings.drive_sync_enabled && adapter.syncDrive && dInt > 0 && ds?.cli_available && ds?.status !== "auth_required") {
+      const dAttempt = Number(ds.last_attempt_at || 0);
+      const dRem = Math.max(20, (ds.backoff_remaining_sec || 0), dAttempt > 0 ? dInt - (nowSec - dAttempt) + 2 : 20);
+      nextDelaySec = Math.min(nextDelaySec, dRem);
+    }
+    if (!Number.isFinite(nextDelaySec) || nextDelaySec > 3600) return;
+    multiDeviceTimer = setTimeout(() => {
+      multiDeviceTimer = null;
+      maybeRefreshQuota();
+      maybeAutoSyncDrive();
+      scheduleMultiDeviceTimer();
+    }, Math.round(nextDelaySec * 1000));
   }
 
   function applySettingsToRuntime(nextSettings, { isHydration = false } = {}) {
@@ -1286,6 +1613,7 @@ export function createUsageDashboard(mount, adapter) {
     if (state.settings.show_server_quota && prevShowQuota === false) {
       maybeRefreshQuota();
     }
+    scheduleMultiDeviceTimer();
   }
 
   function hydrateSettingsFromData(data) {
@@ -1368,7 +1696,11 @@ export function createUsageDashboard(mount, adapter) {
   if (typeof window !== "undefined" && window.matchMedia) {
     try {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      const onSchemeChange = () => { if (state.data) renderChartCanvas(); };
+      const onSchemeChange = () => {
+        if (!state.data) return;
+        if (state.activeTab === "overview") renderChartCanvas();
+        else if (state.activeTab === "reconcile") renderReconcileChartCanvas();
+      };
       if (mq.addEventListener) mq.addEventListener("change", onSchemeChange);
     } catch {}
   }
@@ -1675,6 +2007,7 @@ export function createUsageDashboard(mount, adapter) {
         start: state.period === "custom" ? state.customStart : "",
         end: state.period === "custom" ? state.customEnd : "",
         source: state.source,
+        device: state.device,
         limit: state.fetchLimit,
         offset: state.fetchOffset,
         model: wantFilter.model,
@@ -1698,16 +2031,21 @@ export function createUsageDashboard(mount, adapter) {
         if (data.quota && adoptCachedQuota(data.quota)) {
           updateQuotaViewsInPlace();
         }
+        if (data.drive_sync) adoptDriveSyncStatus(data.drive_sync);
         const subEl = mount.querySelector(".brand-sub");
         if (subEl) {
           subEl.textContent = t().updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs);
         }
         maybeRefreshQuota();
+        maybeAutoSyncDrive();
         scheduleAutoRefresh();
+        scheduleMultiDeviceTimer();
         return;
       }
       hydrateSettingsFromData(data);
       if (data.quota) adoptCachedQuota(data.quota);
+      if (data.drive_sync) adoptDriveSyncStatus(data.drive_sync);
+      if (data.device) state.device = data.device;
       if (data.period && state.period === "default") {
         state.period = data.period;
       }
@@ -1741,7 +2079,9 @@ export function createUsageDashboard(mount, adapter) {
       render();
       if (keepScroll && scrollY > 0) window.scrollTo(0, scrollY);
       maybeRefreshQuota();
+      maybeAutoSyncDrive();
       scheduleAutoRefresh();
+      scheduleMultiDeviceTimer();
     } catch (err) {
       if (seq !== fetchSeq) return;
       if (silent) {
@@ -1769,6 +2109,8 @@ export function createUsageDashboard(mount, adapter) {
     lastFetchCompletedAt = Date.now();
     hydrateSettingsFromData(data);
     if (data.quota) adoptCachedQuota(data.quota);
+    if (data.drive_sync) adoptDriveSyncStatus(data.drive_sync);
+    if (data.device) state.device = data.device;
     if (data.period) state.period = data.period;
     if (data.source) state.source = data.source;
     if (data.period === "custom") {
@@ -1795,7 +2137,9 @@ export function createUsageDashboard(mount, adapter) {
     state.loading = false;
     render();
     maybeRefreshQuota();
+    maybeAutoSyncDrive();
     scheduleAutoRefresh();
+    scheduleMultiDeviceTimer();
   }
 
   function setLang(lang) {
@@ -2210,6 +2554,54 @@ export function createUsageDashboard(mount, adapter) {
       return `<div id="settings-quota-status"><span class="settings-status-pill warn">${esc(st.quotaStatusError)}</span></div>`;
     }
     return `<div id="settings-quota-status"></div>`;
+  }
+
+  function formatSyncAge(ds) {
+    if (!ds || !ds.last_sync_at) return "";
+    const ageSec = Math.max(0, Math.round(Date.now() / 1000 - Number(ds.last_sync_at)));
+    if (ageSec < 60) return t().kpi.quotaJustNow;
+    const mins = Math.round(ageSec / 60);
+    if (mins < 60) return state.lang === "zh" ? `${mins} 分钟前` : `${mins}m ago`;
+    const hrs = Math.round(mins / 60);
+    if (hrs < 24) return state.lang === "zh" ? `${hrs} 小时前` : `${hrs}h ago`;
+    return formatUpdatedTime(ds.last_sync_iso);
+  }
+
+  function describeDriveSyncStatus() {
+    const st = t().settings;
+    const ds = state.driveSync || state.data?.drive_sync;
+    if (state.driveSyncLoading) {
+      return { kind: "info", text: st.driveSyncing };
+    }
+    if (!state.settings.drive_sync_enabled) {
+      return { kind: "muted", text: st.driveStatusDisabled };
+    }
+    if (!ds || !ds.cli_available || ds.status === "cli_missing") {
+      return { kind: "warn", text: st.driveStatusCliMissing };
+    }
+    if (ds.status === "ok") {
+      const peers = Number(ds.stats?.peers ?? Math.max(0, (state.data?.devices?.length || 1) - 1));
+      return { kind: "ok", text: st.driveStatusOk(formatSyncAge(ds), peers) };
+    }
+    if (ds.status === "auth_required") {
+      return { kind: "warn", text: st.driveStatusAuth };
+    }
+    if (ds.status === "permission_required") {
+      return { kind: "warn", text: st.driveStatusPerm };
+    }
+    if (ds.status === "rate_limited") {
+      return { kind: "warn", text: st.driveStatusRate(ds.backoff_remaining_sec || 300) };
+    }
+    if (ds.status === "error") {
+      return { kind: "warn", text: st.driveStatusError(ds.message || ds.reason) };
+    }
+    return { kind: "muted", text: st.driveStatusIdle };
+  }
+
+  function renderSettingsDriveStatus() {
+    const info = describeDriveSyncStatus();
+    const cls = info.kind === "ok" ? " ok" : info.kind === "warn" ? " warn" : "";
+    return `<div id="settings-drive-status"><span class="settings-status-pill${cls}">${esc(info.text)}</span></div>`;
   }
 
   function describeDonutSlice(cx, cy, rOuter, rInner, startDeg, endDeg) {
@@ -3894,11 +4286,13 @@ export function createUsageDashboard(mount, adapter) {
               const outputSplitDisplay = thinkTok > 0 || ansTok > 0
                 ? tr.detail.outputSplitVal(thinkTok, ansTok)
                 : "—";
+              const devLabel = r.device_name || data.local_device_name || "";
               detailHtml = `
                 <tr class="detail-row">
                   <td colspan="10">
                     <div class="detail-grid">
                       <div><div class="detail-item-label">${esc(tr.detail.fullTime)}</div><div class="detail-item-val">${esc(r.time)}</div></div>
+                      ${devLabel ? `<div><div class="detail-item-label">${esc(tr.detail.device)}</div><div class="detail-item-val">${esc(devLabel)}</div></div>` : ""}
                       <div><div class="detail-item-label">${esc(tr.detail.conversation)}</div><div class="detail-item-val">${esc(r.conversation)}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.step)}</div><div class="detail-item-val">${esc(r.step != null ? `#${r.step}` : "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.servedModel)}</div><div class="detail-item-val">${esc(r.model || "—")}</div></div>
@@ -3928,10 +4322,12 @@ export function createUsageDashboard(mount, adapter) {
               speedCell = `<td class="num">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
             }
 
+            const showPeerTag = (data.devices || []).length > 1 && r.device_id && data.local_device_id && r.device_id !== data.local_device_id;
+            const peerTagHtml = showPeerTag ? `<span class="peer-dev-tag" title="${esc(r.device_name || r.device_id)}">${esc(r.device_name || r.device_id)}</span>` : "";
             return `
               <tr class="req-row${isExpanded ? " expanded" : ""}" data-row="${esc(rowKey)}">
                 <td class="left num">${esc(formatReqTime(r.time))}</td>
-                <td class="left"><span class="agent-cell">${agentIcon}<span>${esc(r.agent || "Antigravity")}</span></span></td>
+                <td class="left"><span class="agent-cell">${agentIcon}<span>${esc(r.agent || "Antigravity")}</span>${peerTagHtml}</span></td>
                 <td class="left">${renderRequestModelCell(r)}</td>
                 <td class="num">${esc(compact(inputAll))}</td>
                 <td class="num">${esc(compact(r.output || 0))}</td>
@@ -4037,6 +4433,512 @@ export function createUsageDashboard(mount, adapter) {
           ${paginationBar}
         </div>
       </section>`;
+  }
+
+  function formatReconSpan(startIso, endIso) {
+    const d1 = new Date(startIso);
+    const d2 = new Date(endIso);
+    if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) {
+      return `${String(startIso || "").slice(5, 16)} ~ ${String(endIso || "").slice(5, 16)}`;
+    }
+    const fmtD = (d) => `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const fmtT = (d) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    const sameDay = d1.getFullYear() === d2.getFullYear() && d1.getMonth() === d2.getMonth() && d1.getDate() === d2.getDate();
+    if (sameDay) {
+      return `${fmtD(d1)} ${fmtT(d1)}–${fmtT(d2)}`;
+    }
+    return `${fmtD(d1)} ${fmtT(d1)} ~ ${fmtD(d2)} ${fmtT(d2)}`;
+  }
+
+  function getActiveReconcileSeries(data) {
+    const series = (data && data.reconciliation && data.reconciliation.series) || [];
+    if (!series.length) return null;
+    if (state.reconcileSeriesKey) {
+      const found = series.find((s) => s.key === state.reconcileSeriesKey);
+      if (found) return found;
+    }
+    state.reconcileSeriesKey = series[0].key;
+    return series[0];
+  }
+
+  function renderReconcileSection(data) {
+    const tr = t();
+    const rc = tr.reconcile;
+    const recon = data.reconciliation || { snapshots_total: 0, local_snapshots: 0, peer_snapshots: 0, unaccounted_total: 0, series: [] };
+    const seriesList = recon.series || [];
+    const active = getActiveReconcileSeries(data);
+    const devices = data.devices || [];
+    const syncInfo = describeDriveSyncStatus();
+    const syncPillCls = syncInfo.kind === "ok" ? " ok" : syncInfo.kind === "warn" ? " warn" : "";
+    const ds = state.driveSync || data.drive_sync || {};
+    const showSyncAlert = !state.driveSyncLoading && (ds.status === "auth_required" || ds.status === "permission_required" || ds.status === "rate_limited" || ds.status === "cli_missing" || ds.status === "error");
+
+    const devicesChipsHtml = devices
+      .map((d) => {
+        const isLocal = Boolean(d.is_local);
+        const recTxt = rc.recordsShort(d.records || 0);
+        return `
+          <span class="recon-dev-chip${isLocal ? " is-local" : ""}" title="${esc(`${d.device_name} (${d.device_id})${d.platform ? ` · ${d.platform}` : ""}`)}">
+            ${ICONS.device}
+            <span class="recon-dev-name">${esc(d.device_name || d.device_id)}</span>
+            ${isLocal ? `<span class="recon-local-tag">${esc(rc.localTag)}</span>` : ""}
+            <span class="recon-dev-cnt num">${esc(recTxt)}</span>
+          </span>`;
+      })
+      .join("");
+
+    const syncBtnHtml = adapter.syncDrive
+      ? `<button class="primary-btn recon-action-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading ? "disabled" : ""}>
+           ${ICONS.cloud}<span>${esc(state.driveSyncLoading ? rc.syncing : rc.syncNow)}</span>
+         </button>`
+      : "";
+    const sampleBtnHtml = adapter.fetchQuota && state.settings.show_server_quota
+      ? `<button class="more-btn recon-action-btn${state.quotaLoading ? " spinning" : ""}" type="button" data-action="refresh-quota" ${state.quotaLoading ? "disabled" : ""}>
+           ${ICONS.refreshSm}<span>${esc(state.quotaLoading ? rc.sampling : rc.sampleQuota)}</span>
+         </button>`
+      : "";
+
+    const alertHtml = showSyncAlert
+      ? `<div class="recon-sync-callout">${esc(syncInfo.text)}</div>`
+      : "";
+
+    let bodyHtml = "";
+    if (!active) {
+      bodyHtml = `
+        <div class="card recon-empty-card">
+          <div class="recon-empty-title">${esc(rc.emptyNoSnapTitle)}</div>
+          <div class="recon-empty-desc">${esc(rc.emptyNoSnapDesc)}</div>
+        </div>`;
+    } else {
+      const seriesTabsHtml = seriesList
+        .map((s) => {
+          const isAct = s.key === active.key;
+          const label = `${s.group_name} · ${rc.winLabel(s.window)}`;
+          const unaccDot = s.unaccounted_count > 0 ? `<span class="recon-unacc-dot" title="${esc(rc.unaccountedTip)}"></span>` : "";
+          return `<button class="seg-btn${isAct ? " active" : ""}" data-recon-series="${esc(s.key)}">${esc(label)} <span class="recon-tab-pct num">${s.current_pct}%</span>${unaccDot}</button>`;
+        })
+        .join("");
+
+      const resetSub = active.current_reset_time && active.current_pct < 99.9
+        ? formatQuotaResetFull(active.current_reset_time)
+        : rc.kpiCurrentSub(active.snapshot_count || 0);
+      const curTier = active.current_pct >= 50 ? "lat-fast" : active.current_pct >= 20 ? "lat-med" : "lat-slow";
+
+      const perPctVal = active.avg_cost_per_pct != null ? `${money(active.avg_cost_per_pct)} / 1%` : rc.kpiPerPctEmpty;
+      const perPctSub = active.avg_cost_per_pct != null
+        ? rc.kpiPerPctSub(money(active.est_full_window_cost || 0), active.avg_tokens_per_pct ? compact(active.avg_tokens_per_pct) : "")
+        : rc.kpiPerPctEmptySub;
+
+      const tail = active.since_last_change;
+      const tailBannerHtml = tail && tail.requests > 0
+        ? `<div class="recon-tail-note">${esc(rc.tailNote(tail.requests, compact(tail.tokens || 0), money(tail.cost || 0)))}</div>`
+        : "";
+
+      const intervals = active.intervals || [];
+      let tableHtml = "";
+      if (!intervals.length) {
+        tableHtml = `
+          <div class="recon-empty-inline">
+            <div class="recon-empty-title">${esc(rc.emptyBaselineTitle)}</div>
+            <div class="recon-empty-desc">${esc(rc.emptyBaselineDesc)}</div>
+          </div>`;
+      } else {
+        const rowsHtml = intervals
+          .map((iv, idx) => {
+            const ivKey = `${active.key}:${iv.kind}:${iv.start_ts}:${iv.end_ts}:${idx}`;
+            const timeTxt = formatReconSpan(iv.start_iso, iv.end_iso);
+            if (iv.kind === "reset") {
+              return `
+                <tr class="recon-row-reset">
+                  <td class="left num">${esc(timeTxt)}</td>
+                  <td class="left num"><span class="recon-delta-reset">${iv.from_pct}% → ${iv.to_pct}%</span></td>
+                  <td class="left" colspan="5"><span class="muted-cell">${esc(rc.resetDesc(iv.from_pct, iv.to_pct))}</span></td>
+                  <td class="right"><span class="recon-status-pill reset">${esc(rc.statusReset)}</span></td>
+                </tr>`;
+            }
+            const isExp = state.expandedIntervalKey === ivKey;
+            const isUnacc = iv.status === "unaccounted";
+            const devsSummary = (iv.devices || []).length
+              ? (iv.devices || [])
+                  .slice(0, 2)
+                  .map((d) => `<span class="recon-mini-dev">${esc(d.device_name)}${iv.devices.length > 1 ? ` ${money(d.cost, true)}` : ""}</span>`)
+                  .join("") + ((iv.devices || []).length > 2 ? `<span class="muted-cell">+${iv.devices.length - 2}</span>` : "")
+              : `<span class="muted-cell">—</span>`;
+            const modelsSummary = (iv.models || []).length
+              ? (iv.models || [])
+                  .slice(0, 3)
+                  .map((m) => {
+                    const el = parseModelElement(m.model);
+                    return el ? renderElementTile(el, { size: "xs", title: `${m.model} (${m.requests})` }) : `<span class="recon-mini-model">${esc(shortModelLabel(m.model))}</span>`;
+                  })
+                  .join("")
+              : `<span class="muted-cell">—</span>`;
+            const perPctCell = iv.cost_per_pct != null ? money(iv.cost_per_pct) : "—";
+            const statusPill = isUnacc
+              ? `<span class="recon-status-pill unacc" title="${esc(rc.unaccountedTip)}">${esc(rc.statusUnaccounted)}</span>`
+              : `<span class="recon-status-pill ok">${esc(rc.statusMatched)}</span>`;
+
+            let detailRow = "";
+            if (isExp) {
+              const devBreakdown = (iv.devices || []).length
+                ? (iv.devices || [])
+                    .map((d) => `<div class="recon-detail-line"><span>${esc(d.device_name)}${d.is_local ? ` (${esc(rc.localTag)})` : ""}</span><span class="num">${d.requests} req · ${esc(compact(d.tokens))} · ${esc(money(d.cost))}</span></div>`)
+                    .join("")
+                : `<div class="muted-cell">${esc(rc.unaccountedTip)}</div>`;
+              const modelBreakdown = (iv.models || []).length
+                ? (iv.models || [])
+                    .map((m) => `<div class="recon-detail-line"><span>${esc(m.model)}</span><span class="num">${m.requests} req · ${esc(compact(m.tokens))} · ${esc(money(m.cost))}</span></div>`)
+                    .join("")
+                : `<div class="muted-cell">—</div>`;
+              detailRow = `
+                <tr class="detail-row">
+                  <td colspan="8">
+                    <div class="recon-detail-grid">
+                      <div>
+                        <div class="detail-item-label">${esc(rc.detailDevices)}</div>
+                        <div class="recon-detail-list">${devBreakdown}</div>
+                      </div>
+                      <div>
+                        <div class="detail-item-label">${esc(rc.detailModels)}</div>
+                        <div class="recon-detail-list">${modelBreakdown}</div>
+                      </div>
+                    </div>
+                    <div class="recon-detail-meta">${esc(rc.detailMeta(iv.sampled_by || "—", compact(iv.output || 0)))}</div>
+                  </td>
+                </tr>`;
+            }
+
+            return `
+              <tr class="recon-row${isUnacc ? " is-unacc" : ""}${isExp ? " expanded" : ""}" data-recon-iv="${esc(ivKey)}">
+                <td class="left num">${esc(timeTxt)}</td>
+                <td class="left num"><span class="recon-delta-drop">${iv.from_pct}% → ${iv.to_pct}% <strong>(-${iv.drop_pct}%)</strong></span></td>
+                <td class="left"><div class="recon-cell-chips">${devsSummary}</div></td>
+                <td class="left"><div class="recon-cell-chips">${modelsSummary}</div></td>
+                <td class="num">${iv.requests > 0 ? `${iv.requests} · ${esc(compact(iv.tokens))}` : "0"}</td>
+                <td class="num cost-cell">${iv.cost > 0 ? esc(money(iv.cost)) : "—"}</td>
+                <td class="num">${esc(perPctCell)}</td>
+                <td class="right">${statusPill}</td>
+              </tr>${detailRow}`;
+          })
+          .join("");
+
+        tableHtml = `
+          <div class="table-scroll">
+            <table class="req-table recon-table">
+              <thead>
+                <tr>
+                  <th class="left">${esc(rc.colWindow)}</th>
+                  <th class="left">${esc(rc.colChange)}</th>
+                  <th class="left">${esc(rc.colDevices)}</th>
+                  <th class="left">${esc(rc.colModels)}</th>
+                  <th>${esc(rc.colUsage)}</th>
+                  <th>${esc(rc.colCost)}</th>
+                  <th>${esc(rc.colPerPct)}</th>
+                  <th class="right">${esc(rc.colStatus)}</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>`;
+      }
+
+      bodyHtml = `
+        <div class="recon-series-bar">
+          <div class="seg" role="tablist">${seriesTabsHtml}</div>
+          ${tailBannerHtml}
+        </div>
+        <div class="recon-kpi-grid">
+          <div class="card recon-kpi-card">
+            <div class="kpi-label">${esc(rc.kpiCurrent)}</div>
+            <div class="kpi-value ${curTier}">${active.current_pct}%</div>
+            <div class="kpi-sub">${esc(resetSub)}</div>
+          </div>
+          <div class="card recon-kpi-card">
+            <div class="kpi-label">${esc(rc.kpiTrackedDrop)}</div>
+            <div class="kpi-value">-${active.total_drop_pct}%</div>
+            <div class="kpi-sub${active.unaccounted_drop_pct > 0 ? " warn-text" : ""}">${esc(rc.kpiTrackedSub(active.matched_drop_pct, active.unaccounted_drop_pct))}</div>
+          </div>
+          <div class="card recon-kpi-card">
+            <div class="kpi-label">${esc(rc.kpiReconciled)}</div>
+            <div class="kpi-value money">${esc(money(active.reconciled_cost || 0))}</div>
+            <div class="kpi-sub">${esc(rc.kpiReconciledSub(active.reconciled_requests || 0, compact(active.reconciled_tokens || 0)))}</div>
+          </div>
+          <div class="card recon-kpi-card">
+            <div class="kpi-label">${esc(rc.kpiPerPct)}</div>
+            <div class="kpi-value">${esc(perPctVal)}</div>
+            <div class="kpi-sub">${esc(perPctSub)}</div>
+          </div>
+        </div>
+        <div class="card recon-chart-card">
+          <div class="recon-card-head">
+            <span class="recon-card-title">${esc(rc.chartTitle)}</span>
+            <div class="recon-chart-legend">
+              <span class="recon-leg-item"><span class="recon-leg-line"></span>${esc(rc.chartLegendQuota)}</span>
+              <span class="recon-leg-item"><span class="recon-leg-bar ok"></span>${esc(rc.chartLegendCost)}</span>
+              ${active.unaccounted_count > 0 ? `<span class="recon-leg-item"><span class="recon-leg-bar unacc"></span>${esc(rc.chartLegendUnacc)}</span>` : ""}
+            </div>
+          </div>
+          <div class="recon-chart-stage" id="reconcile-chart-stage"></div>
+        </div>
+        <div class="card table-card">
+          <div class="recon-card-head">
+            <span class="recon-card-title">${esc(rc.tableTitle)}</span>
+            <span class="recon-card-meta num">${esc(rc.kpiCurrentSub(active.snapshot_count || 0))}</span>
+          </div>
+          ${tableHtml}
+        </div>`;
+    }
+
+    return `
+      <section class="reconcile-page">
+        <div class="card recon-top-card">
+          <div class="recon-top-main">
+            <div class="recon-top-text">
+              <div class="recon-title-row">
+                <h2 class="settings-title">${esc(rc.title)}</h2>
+                <span class="settings-status-pill${syncPillCls}">${esc(syncInfo.text)}</span>
+              </div>
+              <p class="settings-subtitle">${esc(rc.subtitle)}</p>
+            </div>
+            <div class="recon-top-actions">
+              ${sampleBtnHtml}
+              ${syncBtnHtml}
+            </div>
+          </div>
+          <div class="recon-devices-row">${devicesChipsHtml}</div>
+          ${alertHtml}
+        </div>
+        ${bodyHtml}
+      </section>`;
+  }
+
+  function renderReconcileChartCanvas() {
+    const stage = mount.querySelector("#reconcile-chart-stage");
+    if (!stage || !state.data) return;
+    const active = getActiveReconcileSeries(state.data);
+    const pts = (active && active.points) || [];
+    if (!active || !pts.length) {
+      stage.innerHTML = `<div class="chart-empty">${esc(t().noChartData)}</div>`;
+      return;
+    }
+
+    const rect = stage.getBoundingClientRect();
+    const W = Math.max(320, Math.round(rect.width || 640));
+    const H = Math.max(196, Math.round(rect.height || 226));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    const drops = (active.intervals || []).filter((iv) => iv.kind === "drop");
+    const resets = (active.intervals || []).filter((iv) => iv.kind === "reset");
+    const maxCost = drops.reduce((m, iv) => Math.max(m, Number(iv.cost || 0)), 0);
+    const costAxis = maxCost > 0 ? computeNiceYAxis(maxCost, { fixedTicks: 4 }) : null;
+
+    const padL = 44;
+    const padR = costAxis ? 52 : 18;
+    const padT = 18;
+    const padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const baseY = padT + plotH;
+
+    const minTs = Number(pts[0][0]);
+    const maxTs = Number(pts[pts.length - 1][0]);
+    const rawSpan = Math.max(0, maxTs - minTs);
+    const domainStart = rawSpan < 60_000 ? minTs - 180_000 : minTs - rawSpan * 0.03;
+    const domainEnd = rawSpan < 60_000 ? maxTs + 180_000 : maxTs + rawSpan * 0.03;
+    const spanMs = Math.max(1, domainEnd - domainStart);
+
+    const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
+    const yPct = (p) => baseY - (Math.max(0, Math.min(100, p)) / 100) * plotH;
+    const yCost = (c) => (costAxis ? baseY - (Math.max(0, c) / costAxis.yMax) * plotH : baseY);
+
+    stage.innerHTML = `<canvas class="chart-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="chart-overlay" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
+    const canvas = stage.querySelector(".chart-canvas");
+    const overlay = stage.querySelector(".chart-overlay");
+    if (!canvas || !overlay) return;
+    const ctx = canvas.getContext("2d");
+    const octx = overlay.getContext("2d");
+    if (!ctx || !octx) return;
+
+    ctx.scale(dpr, dpr);
+    octx.scale(dpr, dpr);
+    const dark = isDarkActive();
+    const gridColor = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.14)";
+    const axisColor = dark ? "#8c96ab" : "#747e94";
+    const lineColor = dark ? "#818cf8" : "#4f46e5";
+    const costBarFill = dark ? "rgba(52,211,153,0.28)" : "rgba(16,185,129,0.22)";
+    const costBarStroke = dark ? "#34d399" : "#059669";
+    const unaccBarFill = dark ? "rgba(251,191,36,0.25)" : "rgba(245,158,11,0.22)";
+    const unaccBarStroke = dark ? "#fbbf24" : "#d97706";
+
+    // Horizontal grid & Y ticks (0%, 25%, 50%, 75%, 100%)
+    ctx.font = "10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const pVal = i * 25;
+      const y = Math.round(yPct(pVal)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+
+      ctx.fillStyle = axisColor;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${pVal}%`, padL - 7, y);
+
+      if (costAxis) {
+        const cVal = (costAxis.yMax / 4) * i;
+        ctx.fillStyle = costBarStroke;
+        ctx.textAlign = "left";
+        ctx.fillText(i === 0 ? "$0" : money(cVal, true), W - padR + 7, y);
+      }
+    }
+
+    // Draw consumption bars per drop interval (right axis)
+    const barBoxes = [];
+    for (const iv of drops) {
+      const x1 = xOf(Number(iv.start_ts) * 1000);
+      const x2 = xOf(Number(iv.end_ts) * 1000);
+      const rawW = x2 - x1;
+      const bw = Math.max(8, Math.min(plotW * 0.45, rawW));
+      const bx = rawW < 8 ? Math.max(padL, Math.min(W - padR - bw, (x1 + x2) / 2 - bw / 2)) : Math.max(padL, x1);
+      const isUnacc = iv.status === "unaccounted";
+      let bh = 0;
+      if (isUnacc) {
+        bh = Math.max(14, (Math.min(100, iv.drop_pct) / 100) * plotH * 0.75);
+      } else if (costAxis && iv.cost > 0) {
+        bh = Math.max(4, baseY - yCost(iv.cost));
+      } else {
+        bh = 6;
+      }
+      const by = baseY - bh;
+      ctx.fillStyle = isUnacc ? unaccBarFill : costBarFill;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = isUnacc ? unaccBarStroke : costBarStroke;
+      ctx.fillRect(bx, by, bw, 2);
+      barBoxes.push({ x0: bx, x1: bx + bw, iv });
+    }
+
+    // Draw reset vertical markers
+    for (const rv of resets) {
+      const rx = xOf(Number(rv.end_ts) * 1000);
+      if (rx < padL || rx > W - padR) continue;
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = costBarStroke;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(rx, padT);
+      ctx.lineTo(rx, baseY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw quota remaining % step/line + area gradient
+    const pxPts = pts.map((p) => ({ x: xOf(Number(p[0])), y: yPct(Number(p[1])), ts: Number(p[0]), pct: Number(p[1]), dev: p[2] || "" }));
+    if (pxPts.length >= 2) {
+      const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+      grad.addColorStop(0, hexToRgba(lineColor, dark ? 0.24 : 0.16));
+      grad.addColorStop(1, hexToRgba(lineColor, 0.01));
+      ctx.beginPath();
+      ctx.moveTo(pxPts[0].x, baseY);
+      for (const p of pxPts) ctx.lineTo(p.x, p.y);
+      ctx.lineTo(pxPts[pxPts.length - 1].x, baseY);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(pxPts[0].x, pxPts[0].y);
+      for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i].x, pxPts[i].y);
+      ctx.strokeStyle = lineColor;
+      ctx.lineWidth = 2.2;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke();
+    }
+    for (const p of pxPts) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, pxPts.length <= 40 ? 3.2 : 2.1, 0, Math.PI * 2);
+      ctx.fillStyle = lineColor;
+      ctx.fill();
+      if (pxPts.length <= 40) {
+        ctx.strokeStyle = dark ? "#151822" : "#ffffff";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+    }
+
+    // X-axis ticks
+    const tickCount = Math.min(5, Math.max(2, Math.floor(plotW / 120)));
+    ctx.fillStyle = axisColor;
+    ctx.textBaseline = "top";
+    for (let i = 0; i <= tickCount; i++) {
+      const frac = i / tickCount;
+      const tMs = domainStart + spanMs * frac;
+      const x = padL + plotW * frac;
+      ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center";
+      ctx.fillText(formatAxisTime(tMs, spanMs), x, baseY + 7);
+    }
+
+    // Interactive hover tooltip
+    overlay.onmousemove = (ev) => {
+      const box = overlay.getBoundingClientRect();
+      const mx = ev.clientX - box.left;
+      const my = ev.clientY - box.top;
+      if (mx < padL || mx > W - padR || my < padT || my > baseY) {
+        octx.clearRect(0, 0, W, H);
+        hideTooltip();
+        return;
+      }
+      let nearest = pxPts[0];
+      let bestDist = Infinity;
+      for (const p of pxPts) {
+        const d = Math.abs(p.x - mx);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = p;
+        }
+      }
+      const hoveredBar = barBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
+      octx.clearRect(0, 0, W, H);
+      octx.strokeStyle = dark ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.35)";
+      octx.lineWidth = 1;
+      octx.beginPath();
+      octx.moveTo(nearest.x, padT);
+      octx.lineTo(nearest.x, baseY);
+      octx.stroke();
+      octx.beginPath();
+      octx.arc(nearest.x, nearest.y, 5, 0, Math.PI * 2);
+      octx.fillStyle = lineColor;
+      octx.fill();
+      octx.strokeStyle = dark ? "#151822" : "#ffffff";
+      octx.lineWidth = 2;
+      octx.stroke();
+
+      const rc = t().reconcile;
+      let html = `<div class="tip-title"><span>${esc(formatFullTipTime(nearest.ts))}</span><span class="tip-val">${nearest.pct}%</span></div>`;
+      if (nearest.dev) {
+        html += `<div class="tip-row"><span class="tip-name">${esc(t().detail.device)}</span><span class="tip-val">${esc(nearest.dev)}</span></div>`;
+      }
+      if (hoveredBar) {
+        const iv = hoveredBar.iv;
+        html += `<div class="tip-sep"></div>`;
+        html += `<div class="tip-row"><span class="tip-name">${esc(rc.colChange)}</span><span class="tip-val">-${iv.drop_pct}% (${iv.from_pct}% → ${iv.to_pct}%)</span></div>`;
+        if (iv.status === "unaccounted") {
+          html += `<div class="tip-row"><span class="tip-name">${esc(rc.colStatus)}</span><span class="tip-val">${esc(rc.statusUnaccounted)}</span></div>`;
+        } else {
+          html += `<div class="tip-row"><span class="tip-name">${esc(rc.colUsage)}</span><span class="tip-val">${iv.requests} · ${esc(compact(iv.tokens))}</span></div>`;
+          html += `<div class="tip-row"><span class="tip-name">${esc(rc.colCost)}</span><span class="tip-val">${esc(money(iv.cost))}${iv.cost_per_pct != null ? ` (${esc(money(iv.cost_per_pct))}/1%)` : ""}</span></div>`;
+        }
+      }
+      showTooltip(html, ev.clientX, ev.clientY);
+    };
+    overlay.onmouseleave = () => {
+      octx.clearRect(0, 0, W, H);
+      hideTooltip();
+    };
   }
 
   function renderSettingsSection() {
@@ -4186,6 +5088,86 @@ export function createUsageDashboard(mount, adapter) {
         </div>
 
         <div class="card settings-card">
+          <div class="settings-card-head">${esc(st.secSync)}</div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.deviceNameLabel)}</div>
+              <div class="settings-row-desc">${esc(st.deviceNameDesc)}${state.data?.local_device_id ? ` · <span class="mono">${esc(st.deviceIdTag(state.data.local_device_id))}</span>` : ""}</div>
+            </div>
+            <input
+              class="text-setting-input"
+              id="setting-device-name"
+              type="text"
+              maxlength="48"
+              value="${esc(cfg.device_name || "")}"
+              placeholder="${esc(state.data?.local_device_name || "MacBook")}"
+              aria-label="${esc(st.deviceNameLabel)}"
+            />
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.quotaRefreshLabel)}</div>
+              <div class="settings-row-desc">${esc(st.quotaRefreshDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.quotaRefreshLabel)}">
+              ${[300, 600, 900]
+                .map((s) => `<button class="seg-btn${(cfg.quota_refresh_sec || 300) === s ? " active" : ""}" data-setting="quota_refresh_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
+                .join("")}
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.driveSyncLabel)}</div>
+              <div class="settings-row-desc">${esc(st.driveSyncDesc)}</div>
+              ${renderSettingsDriveStatus()}
+            </div>
+            <div class="sync-setting-actions">
+              ${adapter.syncDrive ? `<button class="more-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading ? "disabled" : ""}>${esc(state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow)}</button>` : ""}
+              <button
+                class="toggle-switch${cfg.drive_sync_enabled ? " on" : ""}"
+                type="button"
+                role="switch"
+                aria-checked="${cfg.drive_sync_enabled ? "true" : "false"}"
+                aria-label="${esc(st.driveSyncLabel)}"
+                data-setting-toggle="drive_sync_enabled"
+              >
+                <span class="toggle-knob"></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.driveFolderLabel)}</div>
+              <div class="settings-row-desc">${esc(st.driveFolderDesc)}</div>
+            </div>
+            <input
+              class="text-setting-input"
+              id="setting-drive-folder"
+              type="text"
+              maxlength="64"
+              value="${esc(cfg.drive_sync_folder || "AntigravityGeminiUsage")}"
+              placeholder="AntigravityGeminiUsage"
+              aria-label="${esc(st.driveFolderLabel)}"
+            />
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-label">${esc(st.driveIntervalLabel)}</div>
+              <div class="settings-row-desc">${esc(st.driveIntervalDesc)}</div>
+            </div>
+            <div class="seg" role="radiogroup" aria-label="${esc(st.driveIntervalLabel)}">
+              ${[0, 300, 600, 1800]
+                .map((s) => `<button class="seg-btn${(cfg.drive_sync_interval_sec ?? 600) === s ? " active" : ""}" data-setting="drive_sync_interval_sec" data-value="${s}">${esc(s === 0 ? st.driveIntervalManual : st.quotaMin(s / 60))}</button>`)
+                .join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="card settings-card">
           <div class="settings-card-head">${esc(st.secCharts)}</div>
           <div class="settings-row">
             <div class="settings-row-info">
@@ -4252,7 +5234,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function renderCustomRangeBar(data) {
-    if (!state.rangeOpen || state.activeTab === "settings") return "";
+    if (!state.rangeOpen || state.activeTab === "settings" || state.activeTab === "reconcile") return "";
     const tr = t();
     const bounds = data.data_bounds || {};
     const todayIso = (data.heatmap && data.heatmap.end_day) || new Date().toISOString().slice(0, 10);
@@ -4325,20 +5307,45 @@ export function createUsageDashboard(mount, adapter) {
     const searchSelStart = activeSearchFocused ? document.activeElement.selectionStart : null;
     const searchSelEnd = activeSearchFocused ? document.activeElement.selectionEnd : null;
     const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
+    const devices = data.devices || [];
+    const hasMultiDevices = devices.length > 1;
+    const unaccTotal = (data.reconciliation && data.reconciliation.unaccounted_total) || 0;
 
     const pageBodyHtml = state.activeTab === "settings"
       ? renderSettingsSection()
-      : state.activeTab === "requests"
-        ? renderRequestsSection(data)
-        : `${renderOverviewBento(data)}${renderAnalyticsCard(data)}`;
+      : state.activeTab === "reconcile"
+        ? renderReconcileSection(data)
+        : state.activeTab === "requests"
+          ? renderRequestsSection(data)
+          : `${renderOverviewBento(data)}${renderAnalyticsCard(data)}`;
+
+    const deviceSelectHtml = hasMultiDevices
+      ? `<select class="device-select" id="usage-device-select" aria-label="${esc(tr.detail.device)}">
+           <option value="all"${state.device === "all" ? " selected" : ""}>${esc(tr.allDevices(devices.length))}</option>
+           <option value="local"${state.device === "local" ? " selected" : ""}>${esc(tr.localDeviceOnly(data.local_device_name || "local"))}</option>
+           ${devices.filter((d) => !d.is_local).map((d) => `<option value="${esc(d.device_id)}"${state.device === d.device_id ? " selected" : ""}>${esc(d.device_name || d.device_id)} (${d.records || 0})</option>`).join("")}
+         </select>`
+      : "";
 
     const topControlsHtml = state.activeTab === "settings"
       ? `${themeBtn}`
-      : `<div class="seg" role="tablist">${periodTabs}</div>
-         ${themeBtn}
-         <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
-           ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
-         </button>`;
+      : state.activeTab === "reconcile"
+        ? `${themeBtn}
+           <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
+             ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
+           </button>`
+        : `${deviceSelectHtml}
+           <div class="seg" role="tablist">${periodTabs}</div>
+           ${themeBtn}
+           <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" title="${esc(tr.refresh)}">
+             ${ICONS.refresh}<span>${esc(tr.refresh)}</span>
+           </button>`;
+
+    const statusBadgeHtml = hasMultiDevices
+      ? `<button class="local-badge is-multi" type="button" data-tab="reconcile" title="${esc(tr.reconcile.title)}"><span class="local-dot"></span>${esc(tr.multiDeviceBadge(devices.length))}</button>`
+      : `<span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>`;
+
+    const reconWarnHtml = unaccTotal > 0 ? `<span class="tab-count warn">${unaccTotal}</span>` : "";
 
     mount.innerHTML = `
       <div class="shell">
@@ -4351,12 +5358,15 @@ export function createUsageDashboard(mount, adapter) {
               <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" data-tab="requests" role="tab" aria-selected="${state.activeTab === "requests"}">
                 ${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count">${esc(String(reqTotalCount))}</span>
               </button>
+              <button class="page-tab${state.activeTab === "reconcile" ? " active" : ""}" data-tab="reconcile" role="tab" aria-selected="${state.activeTab === "reconcile"}">
+                ${ICONS.reconcile}<span>${esc(tr.tabReconcile)}</span>${reconWarnHtml}
+              </button>
               <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" data-tab="settings" role="tab" aria-selected="${state.activeTab === "settings"}">
                 ${ICONS.settings}<span>${esc(tr.tabSettings)}</span>
               </button>
             </nav>
             <div class="brand-inline">
-              <span class="local-badge"><span class="local-dot"></span>${esc(tr.localOnly)}</span>
+              ${statusBadgeHtml}
               <span class="brand-sub" title="${esc(tr.autoRefreshTip(state.settings.auto_refresh_sec || 0))}">${esc(tr.updatedAt(formatUpdatedTime(data.generated_at), state.lastLatencyMs))}</span>
             </div>
           </div>
@@ -4383,17 +5393,21 @@ export function createUsageDashboard(mount, adapter) {
 
     if (state.activeTab === "overview") {
       renderChartCanvas();
+    } else if (state.activeTab === "reconcile") {
+      renderReconcileChartCanvas();
     }
     bindEvents();
 
-    // Observe chart container resize only on Overview page
+    // Observe chart container resize on Overview and Reconcile pages
     if (resizeObserver) resizeObserver.disconnect();
-    if (state.activeTab === "overview") {
-      const stage = mount.querySelector("#usage-chart-stage");
+    if (state.activeTab === "overview" || state.activeTab === "reconcile") {
+      const stageSel = state.activeTab === "overview" ? "#usage-chart-stage" : "#reconcile-chart-stage";
+      const drawFn = state.activeTab === "overview" ? renderChartCanvas : renderReconcileChartCanvas;
+      const stage = mount.querySelector(stageSel);
       if (stage && typeof ResizeObserver !== "undefined") {
         resizeObserver = new ResizeObserver(() => {
           clearTimeout(chartRenderTimer);
-          chartRenderTimer = setTimeout(renderChartCanvas, 32);
+          chartRenderTimer = setTimeout(drawFn, 32);
         });
         resizeObserver.observe(stage);
       }
@@ -4987,9 +6001,82 @@ export function createUsageDashboard(mount, adapter) {
         const key = btn.getAttribute("data-setting");
         const rawVal = btn.getAttribute("data-value");
         if (!key) return;
-        const val = (key === "rows_per_page" || key === "auto_refresh_sec") ? Number(rawVal) : rawVal;
+        const val = (key === "rows_per_page" || key === "auto_refresh_sec" || key === "quota_refresh_sec" || key === "drive_sync_interval_sec")
+          ? Number(rawVal)
+          : rawVal;
         if (state.settings[key] === val) return;
         void updateSettings({ [key]: val });
+      });
+    });
+
+    const bindTextSetting = (sel, key, fallback = "") => {
+      const el = mount.querySelector(sel);
+      if (!el) return;
+      const commit = () => {
+        const cleaned = key === "drive_sync_folder"
+          ? (el.value.replace(/[\\/:\r\n\t]+/g, "").trim().slice(0, 64) || fallback)
+          : el.value.trim().slice(0, 48);
+        if (el.isConnected) el.value = cleaned;
+        if (cleaned === (state.settings[key] || "")) return;
+        void updateSettings({ [key]: cleaned });
+      };
+      el.addEventListener("change", () => {
+        if (isPointerDown) pendingBlurCommit = commit;
+        else commit();
+      });
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          pendingBlurCommit = null;
+          commit();
+          if (el.isConnected) el.blur();
+        } else if (ev.key === "Escape") {
+          pendingBlurCommit = null;
+          el.value = state.settings[key] || "";
+          el.blur();
+        }
+      });
+    };
+    bindTextSetting("#setting-device-name", "device_name", "");
+    bindTextSetting("#setting-drive-folder", "drive_sync_folder", "AntigravityGeminiUsage");
+
+    const devSelect = mount.querySelector("#usage-device-select");
+    if (devSelect) {
+      devSelect.addEventListener("change", () => {
+        const nextDev = devSelect.value || "all";
+        if (nextDev === state.device) return;
+        state.device = nextDev;
+        state.page = 1;
+        state.fetchOffset = 0;
+        state.fetchLimit = defaultFetchLimit;
+        state.expandedKey = null;
+        void refresh({ keepScroll: false });
+      });
+    }
+
+    mount.querySelectorAll("[data-action='sync-drive']").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void triggerDriveSync({ force: true });
+      });
+    });
+
+    mount.querySelectorAll("[data-recon-series]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-recon-series");
+        if (key && key !== state.reconcileSeriesKey) {
+          state.reconcileSeriesKey = key;
+          state.expandedIntervalKey = null;
+          render();
+        }
+      });
+    });
+
+    mount.querySelectorAll("[data-recon-iv]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const key = row.getAttribute("data-recon-iv");
+        state.expandedIntervalKey = state.expandedIntervalKey === key ? null : key;
+        render();
       });
     });
 
@@ -5063,12 +6150,18 @@ export function createUsageDashboard(mount, adapter) {
     if (typeof document !== "undefined" && !document.hidden) {
       triggerForegroundRefresh();
       maybeRefreshQuota();
+      maybeAutoSyncDrive();
       scheduleAutoRefresh();
+      scheduleMultiDeviceTimer();
+    } else {
+      clearTimeout(multiDeviceTimer);
+      multiDeviceTimer = null;
     }
   };
   const onWindowFocus = () => {
     triggerForegroundRefresh();
     maybeRefreshQuota();
+    maybeAutoSyncDrive();
   };
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -5084,6 +6177,7 @@ export function createUsageDashboard(mount, adapter) {
     clearTimeout(savedBadgeTimer);
     clearTimeout(pageFetchTimer);
     clearTimeout(autoRefreshTimer);
+    clearTimeout(multiDeviceTimer);
     clearTimeout(chartRenderTimer);
     clearTimeout(searchTimer);
     if (hoverRafId) cancelAnimationFrame(hoverRafId);

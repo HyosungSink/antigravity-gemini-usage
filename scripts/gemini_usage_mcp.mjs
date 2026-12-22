@@ -36,6 +36,9 @@ let warmupStarted = false;
 let quotaProc = null;
 let quotaInflight = null;
 let quotaInflightForced = false;
+let syncProc = null;
+let syncInflight = null;
+let syncInflightForced = false;
 const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
@@ -183,17 +186,18 @@ async function sendWorkerWithRetry(req) {
   }
 }
 
-async function queryUsage({ period = "default", start = "", end = "", source = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, bypassCache = false } = {}) {
+async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
   const selectedSource = ALLOWED_SOURCES.has(source) ? source : "all";
+  const selectedDevice = typeof device === "string" && device.trim() ? device.trim().slice(0, 64) : "all";
   const selectedLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(2000, Math.floor(Number(limit))) : 250;
   const selectedOffset = Number.isFinite(Number(offset)) && Number(offset) > 0 ? Math.floor(Number(offset)) : 0;
   const selectedModel = typeof model === "string" ? model.trim() : "";
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const fitFlag = ensurePageFit ? 1 : 0;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
+  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${selectedModel}:${selectedQ}`;
 
   if (!bypassCache) {
     const cached = getMicroCache(key);
@@ -209,6 +213,7 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
       start: selectedStart || undefined,
       end: selectedEnd || undefined,
       source: selectedSource,
+      device: selectedDevice !== "all" ? selectedDevice : undefined,
       limit: selectedLimit,
       offset: selectedOffset || undefined,
       ensure_page_fit: ensurePageFit || undefined,
@@ -299,6 +304,75 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   });
   quotaInflight = run;
   quotaInflightForced = forced;
+  return run;
+}
+
+function stopSyncProc(targetProc = syncProc) {
+  if (!targetProc) return;
+  if (!targetProc.killed) {
+    try { targetProc.kill(); } catch {}
+  }
+  if (syncProc === targetProc) {
+    syncProc = null;
+  }
+}
+
+function runDriveSync({ force = false } = {}) {
+  const forced = Boolean(force);
+  if (syncInflight && (!forced || syncInflightForced)) {
+    return syncInflight;
+  }
+  if (forced && syncProc) {
+    stopSyncProc();
+  }
+  const run = new Promise((resolve, reject) => {
+    const args = [REPORTER, "--sync-drive"];
+    if (forced) args.push("--force");
+    let proc;
+    try {
+      proc = spawn("python3", args, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    syncProc = proc;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (syncProc === proc) syncProc = null;
+      if (syncInflight === run) {
+        syncInflight = null;
+        syncInflightForced = false;
+      }
+      if (err) reject(err);
+      else {
+        microCache.clear();
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => {
+      stopSyncProc(proc);
+      finish(new Error("drive sync timed out"));
+    }, 60000);
+    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.on("error", (err) => finish(err));
+    proc.on("close", (code) => {
+      if (settled) return;
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        finish(null, parsed);
+      } catch {
+        finish(new Error((stderr || `drive sync helper exited (${code})`).trim()));
+      }
+    });
+  });
+  syncInflight = run;
+  syncInflightForced = forced;
   return run;
 }
 
@@ -393,6 +467,7 @@ const showTool = {
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
+      device: { type: "string", description: "Optional device filter: all, local, or a specific device_id" },
     },
   },
   _meta: {
@@ -416,6 +491,7 @@ const appDataTool = {
       start: { type: "string", description: "Optional inclusive start date (YYYY-MM-DD)" },
       end: { type: "string", description: "Optional inclusive end date (YYYY-MM-DD)" },
       source: { type: "string", enum: ["all", "app", "cli"], default: "all" },
+      device: { type: "string", description: "Optional device filter: all, local, or a specific device_id" },
       model: { type: "string", description: "Optional served model filter for the requests table" },
       q: { type: "string", description: "Optional search query for the requests table" },
       limit: { type: "integer", minimum: 1, maximum: 2000, default: 250 },
@@ -442,6 +518,11 @@ const appSettingsTool = {
       default_additive_mode: { type: "string", enum: ["cumulative", "per_call"] },
       semantic_colors: { type: "boolean" },
       show_server_quota: { type: "boolean" },
+      quota_refresh_sec: { type: "integer", enum: [300, 600, 900] },
+      device_name: { type: "string", maxLength: 48 },
+      drive_sync_enabled: { type: "boolean" },
+      drive_sync_folder: { type: "string", maxLength: 64 },
+      drive_sync_interval_sec: { type: "integer", enum: [0, 300, 600, 1800] },
       reset: { type: "boolean" },
     },
   },
@@ -456,8 +537,22 @@ const appQuotaTool = {
   inputSchema: {
     type: "object",
     properties: {
-      force: { type: "boolean", description: "Bypass the 5-minute cache TTL and refresh immediately" },
+      force: { type: "boolean", description: "Bypass the cache TTL and refresh immediately" },
       activity_sig: { type: "string", description: "Optional local session activity signature" },
+    },
+  },
+  _meta: {
+    ui: { visibility: ["app"] },
+  },
+};
+
+const appSyncTool = {
+  name: "sync_drive",
+  description: "App-only tool to sync multi-device usage metadata and quota ledger via the official gdrive CLI.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      force: { type: "boolean", description: "Bypass interval cooldown and sync immediately" },
     },
   },
   _meta: {
@@ -493,7 +588,7 @@ async function handle(message) {
     return;
   }
   if (message.method === "tools/list") {
-    send(result(message.id, { tools: [showTool, appDataTool, appSettingsTool, appQuotaTool] }));
+    send(result(message.id, { tools: [showTool, appDataTool, appSettingsTool, appQuotaTool, appSyncTool] }));
     return;
   }
   if (message.method === "resources/list") {
@@ -526,6 +621,7 @@ async function handle(message) {
           start: args.start || "",
           end: args.end || "",
           source: args.source || "all",
+          device: args.device || "all",
           limit: 250,
           ensurePageFit: true,
         });
@@ -556,6 +652,7 @@ async function handle(message) {
           start: args.start || "",
           end: args.end || "",
           source: args.source || "all",
+          device: args.device || "all",
           model: args.model || "",
           q: args.q || "",
           limit: args.limit || 250,
@@ -592,6 +689,14 @@ async function handle(message) {
         }));
         return;
       }
+      if (name === appSyncTool.name) {
+        const syncRes = await runDriveSync({ force: Boolean(args.force) });
+        send(result(message.id, {
+          content: [{ type: "text", text: JSON.stringify(syncRes) }],
+          structuredContent: syncRes,
+        }));
+        return;
+      }
       send(error(message.id, -32602, `unknown tool: ${name}`));
     } catch (err) {
       send(result(message.id, {
@@ -615,10 +720,10 @@ input.on("line", (line) => {
     process.stderr.write(`${e?.stack || e}\n`);
   }
 });
-input.on("close", () => { stopWorker(); stopQuotaProc(); });
-process.on("SIGTERM", () => { stopWorker(); stopQuotaProc(); process.exit(0); });
-process.on("SIGINT", () => { stopWorker(); stopQuotaProc(); process.exit(0); });
-process.on("exit", () => { stopWorker(); stopQuotaProc(); });
+input.on("close", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); });
+process.on("SIGTERM", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); process.exit(0); });
+process.on("SIGINT", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); process.exit(0); });
+process.on("exit", () => { stopWorker(); stopQuotaProc(); stopSyncProc(); });
 
 // Eagerly preload HTML and warm Python worker right at process start (parallel with MCP handshake)
 loadAppHtml();

@@ -1308,12 +1308,12 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(second["status"], "ok")
                 self.assertEqual(int(count_file.read_text()), 1)
 
-                # Even AFTER 5-min TTL expires, if activity_sig is unchanged (no new session records), do NOT re-poll!
+                # AFTER configured 5-min TTL expires, refresh even when local activity_sig is unchanged
+                # so quota drops caused by OTHER devices on the same account are detected & logged!
                 qpath = module._quota_cache_file_path()
                 raw_q = json.loads(qpath.read_text(encoding="utf-8"))
                 raw_q["fetched_at"] -= 600
                 raw_q["last_attempt_at"] -= 600
-                # Put reset times far in the future so reset-boundary trigger doesn't fire
                 for g in raw_q["groups"]:
                     for b in g["buckets"]:
                         if b.get("reset_time"):
@@ -1321,15 +1321,20 @@ class UsageTests(unittest.TestCase):
                 qpath.write_text(json.dumps(raw_q), encoding="utf-8")
                 module._QUOTA_MEM_CACHE = (None, None)
 
-                idle_after_ttl = module.fetch_server_quota(force=False, activity_sig="10:1700000000.0")
-                self.assertEqual(idle_after_ttl["status"], "ok")
-                self.assertEqual(int(count_file.read_text()), 1)
-
-                # Once a NEW local session record arrives (activity_sig changes) AND >=5m elapsed -> refreshes ONCE!
-                active_after_ttl = module.fetch_server_quota(force=False, activity_sig="11:1700000600.0")
-                self.assertEqual(active_after_ttl["status"], "ok")
-                self.assertEqual(active_after_ttl["activity_sig"], "11:1700000600.0")
+                refreshed_after_ttl = module.fetch_server_quota(force=False, activity_sig="10:1700000000.0")
+                self.assertEqual(refreshed_after_ttl["status"], "ok")
                 self.assertEqual(int(count_file.read_text()), 2)
+
+                # Immediately after refresh, cooldown TTL still prevents re-polling (calls stays 2)
+                cooldown_hit = module.fetch_server_quota(force=False, activity_sig="11:1700000600.0")
+                self.assertEqual(cooldown_hit["status"], "ok")
+                self.assertEqual(int(count_file.read_text()), 2)
+
+                # First successful fetch also recorded a baseline snapshot into quota-history.jsonl
+                hist = module._read_local_quota_history()
+                self.assertEqual(len(hist), 1)
+                self.assertIn("gemini:5h", hist[0]["buckets"])
+                self.assertAlmostEqual(hist[0]["buckets"]["gemini:5h"]["r"], 0.901, places=3)
 
                 # Non-blocking read_cached_quota returns snapshot immediately
                 cached = module.read_cached_quota()
@@ -1402,6 +1407,7 @@ class UsageTests(unittest.TestCase):
                         mcp_proc.wait(timeout=5)
             finally:
                 module._QUOTA_MEM_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
                 for key, old in (
                     ("ANTIGRAVITY_USAGE_CACHE_DIR", old_cache_env),
                     ("ANTIGRAVITY_AGY_BIN", old_agy_env),
@@ -1411,6 +1417,466 @@ class UsageTests(unittest.TestCase):
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = old
+
+    def test_quota_history_ledger_and_multi_device_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            settings_file = Path(tmp) / "settings.json"
+            env_backup = {
+                k: os.environ.get(k)
+                for k in ("ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_USAGE_SETTINGS_PATH", "ANTIGRAVITY_DEVICE_ID")
+            }
+            try:
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-local"
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+
+                t0 = 1766300000.0
+                make_q = lambda ts, g5h, rt="2026-12-22T18:00:00Z": {
+                    "status": "ok",
+                    "fetched_at": ts,
+                    "fetched_at_iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "short_name": "Gemini",
+                            "buckets": [
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": g5h, "reset_time": rt},
+                            ],
+                        }
+                    ],
+                }
+                # 1. Baseline recorded; unchanged 5m later skipped; unchanged 35m later recorded as heartbeat; drop recorded
+                self.assertTrue(module.record_quota_snapshot(make_q(t0, 0.90), "mac-local", "MacBook"))
+                self.assertFalse(module.record_quota_snapshot(make_q(t0 + 300, 0.90), "mac-local", "MacBook"))
+                self.assertTrue(module.record_quota_snapshot(make_q(t0 + 2100, 0.90), "mac-local", "MacBook"))
+                self.assertTrue(module.record_quota_snapshot(make_q(t0 + 2700, 0.85), "mac-local", "MacBook"))
+                # Peer snapshot 10m later shows another 3% drop with NO calls (unaccounted!)
+                peer_hist = [
+                    {
+                        "v": 1,
+                        "ts": t0 + 3300,
+                        "iso": datetime.fromtimestamp(t0 + 3300, timezone.utc).isoformat(timespec="seconds"),
+                        "device_id": "win-peer",
+                        "device_name": "WindowsPC",
+                        "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": 0.82, "rt": "2026-12-22T18:00:00Z"}},
+                    },
+                    # Reset back to 100%
+                    {
+                        "v": 1,
+                        "ts": t0 + 7200,
+                        "iso": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat(timespec="seconds"),
+                        "device_id": "win-peer",
+                        "device_name": "WindowsPC",
+                        "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": 1.0, "rt": "2026-12-22T23:00:00Z"}},
+                    },
+                ]
+                local_hist = module._read_local_quota_history()
+                self.assertEqual(len(local_hist), 3)
+
+                # Multi-device records:
+                # - 1 call at t0 + 1800 (BEFORE heartbeat at t0+2100!) on mac-local ($2.00) -> MUST be captured in 90%->85% drop!
+                # - 1 call at t0 + 2400 on win-peer ($3.00) -> ALSO in 90%->85% drop! Total = $5.00 / 5% = $1.00/1%!
+                make_rec = lambda ts, did, dname, cost, rid: {
+                    "time": datetime.fromtimestamp(ts, timezone.utc),
+                    "ts": ts,
+                    "day": datetime.fromtimestamp(ts, timezone.utc).date().isoformat(),
+                    "agent": "Antigravity",
+                    "kind": "app",
+                    "conversation": f"c-{rid}",
+                    "step": 1,
+                    "model": "gemini-4-neon",
+                    "raw_model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "input": 100_000,
+                    "output": 10_000,
+                    "cache_read": 500_000,
+                    "cache_write": 0,
+                    "cost": cost,
+                    "ttft_ms": 1000,
+                    "duration_ms": 3000,
+                    "speed": 100.0,
+                    "response": rid,
+                    "device_id": did,
+                    "device_name": dname,
+                }
+                recs = [
+                    make_rec(t0 + 1800, "mac-local", "MacBook", 2.0, "r-local-1"),
+                    make_rec(t0 + 2400, "win-peer", "WindowsPC", 3.0, "r-peer-1"),
+                ]
+                recon = module.build_reconciliation(recs, local_hist, peer_hist, None, "mac-local", "MacBook")
+                self.assertEqual(recon["snapshots_total"], 5)
+                self.assertEqual(recon["unaccounted_total"], 1)
+                self.assertEqual(len(recon["series"]), 1)
+                s = recon["series"][0]
+                self.assertEqual(s["key"], "gemini:5h")
+                self.assertEqual(s["current_pct"], 100.0)
+                self.assertEqual(s["matched_count"], 1)
+                self.assertEqual(s["unaccounted_count"], 1)
+                self.assertEqual(s["reset_count"], 1)
+                self.assertAlmostEqual(s["matched_drop_pct"], 5.0, places=2)
+                self.assertAlmostEqual(s["unaccounted_drop_pct"], 3.0, places=2)
+                self.assertAlmostEqual(s["reconciled_cost"], 5.0, places=3)
+                self.assertAlmostEqual(s["avg_cost_per_pct"], 1.0, places=3)
+                self.assertAlmostEqual(s["est_full_window_cost"], 100.0, places=2)
+
+                # Intervals are newest-first: [reset, unaccounted drop, matched drop]
+                self.assertEqual([iv["kind"] for iv in s["intervals"]], ["reset", "drop", "drop"])
+                self.assertEqual(s["intervals"][1]["status"], "unaccounted")
+                matched_iv = s["intervals"][2]
+                self.assertEqual(matched_iv["status"], "matched")
+                self.assertEqual(matched_iv["requests"], 2)
+                self.assertEqual({d["device_id"] for d in matched_iv["devices"]}, {"mac-local", "win-peer"})
+            finally:
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                for k, v in env_backup.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_google_drive_cli_sync_privacy_dedup_backoff_and_mcp(self) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            brain_root = root / "brain"
+            data_root = root / "data"
+            drive_store = root / "fake_drive"
+            drive_store.mkdir()
+            drive_mode = root / "drive_mode.txt"
+            drive_mode.write_text("ok", encoding="utf-8")
+            drive_log = root / "drive_calls.log"
+
+            # Create 1 local transcript with sensitive prompt/content text to verify ZERO text leaks into sync upload
+            conv_id = "local-conv-1"
+            fake_home = root / "home"
+            jf = fake_home / ".gemini" / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            jf.parent.mkdir(parents=True)
+            t_local = datetime.now().astimezone() - timedelta(minutes=25)
+            secret_prompt = "TOP_SECRET_USER_PROMPT_DO_NOT_UPLOAD"
+            secret_reply = "TOP_SECRET_MODEL_REPLY_DO_NOT_UPLOAD"
+            jf.write_text(
+                json.dumps({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "created_at": t_local.isoformat(),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 2000,
+                    "cache_read_tokens": 18000,
+                    "output_tokens": 500,
+                    "prompt": secret_prompt,
+                    "content": secret_reply,
+                    "thinking": "TOP_SECRET_THINKING",
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # Build a realistic fake `gdrive` CLI storing files in drive_store/meta.json + drive_store/blobs/
+            fake_gdrive = root / "fake_gdrive.py"
+            fake_gdrive.write_text(
+                f"#!{sys.executable}\n"
+                "import json, shutil, sys, time\n"
+                "from pathlib import Path\n"
+                f"store = Path({str(drive_store)!r})\n"
+                f"mode_f = Path({str(drive_mode)!r})\n"
+                f"log_f = Path({str(drive_log)!r})\n"
+                "meta_f = store / 'meta.json'\n"
+                "blobs = store / 'blobs'\n"
+                "blobs.mkdir(exist_ok=True)\n"
+                "args = sys.argv[1:]\n"
+                "with log_f.open('a', encoding='utf-8') as lf:\n"
+                "    lf.write(' '.join(args) + '\\n')\n"
+                "mode = mode_f.read_text(encoding='utf-8').strip()\n"
+                "if mode == 'rate_limit':\n"
+                "    sys.stderr.write('Error: googleapi: Error 403: Quota exceeded, RATE_LIMIT_EXCEEDED\\n')\n"
+                "    sys.exit(1)\n"
+                "if mode == 'auth_error':\n"
+                "    sys.stderr.write('Error: Not logged in. Run gdrive auth login.\\n')\n"
+                "    sys.exit(1)\n"
+                "meta = json.loads(meta_f.read_text(encoding='utf-8')) if meta_f.exists() else {'seq': 0, 'items': {}}\n"
+                "def save(): meta_f.write_text(json.dumps(meta), encoding='utf-8')\n"
+                "def next_id(): meta['seq'] += 1; return f'fid_{meta[\"seq\"]}'\n"
+                "def now_iso(): return f'2026-12-22T12:00:{meta[\"seq\"]:02d}Z'\n"
+                "if args[:2] == ['readonly', 'search']:\n"
+                "    name = args[args.index('--name-exact') + 1]\n"
+                "    res = [v for v in meta['items'].values() if v['name'] == name and v['mimeType'] == 'application/vnd.google-apps.folder']\n"
+                "    print(json.dumps(res)); sys.exit(0)\n"
+                "if args[:2] == ['mutate', 'mkdir']:\n"
+                "    name = args[2]\n"
+                "    fid = next_id()\n"
+                "    item = {'id': fid, 'name': name, 'mimeType': 'application/vnd.google-apps.folder', 'parent': '', 'modifiedTime': now_iso()}\n"
+                "    meta['items'][fid] = item; save()\n"
+                "    print(json.dumps(item)); sys.exit(0)\n"
+                "if args[:2] == ['readonly', 'ls']:\n"
+                "    parent = args[2]\n"
+                "    res = [v for v in meta['items'].values() if v.get('parent') == parent]\n"
+                "    print(json.dumps(res)); sys.exit(0)\n"
+                "if args[:2] == ['mutate', 'upload']:\n"
+                "    src = Path(args[2]); parent = args[args.index('--parent') + 1]\n"
+                "    fid = next_id()\n"
+                "    shutil.copyfile(src, blobs / fid)\n"
+                "    item = {'id': fid, 'name': src.name, 'mimeType': 'application/octet-stream', 'parent': parent, 'modifiedTime': now_iso()}\n"
+                "    meta['items'][fid] = item; save()\n"
+                "    print(json.dumps(item)); sys.exit(0)\n"
+                "if args[:2] == ['mutate', 'update']:\n"
+                "    fid = args[2]; src = Path(args[3])\n"
+                "    shutil.copyfile(src, blobs / fid)\n"
+                "    meta['items'][fid]['modifiedTime'] = f'2026-12-22T12:05:{int(time.time()) % 60:02d}Z'\n"
+                "    save(); print(json.dumps(meta['items'][fid])); sys.exit(0)\n"
+                "if args[:2] == ['readonly', 'download']:\n"
+                "    fid = args[2]; out = Path(args[args.index('--out') + 1])\n"
+                "    shutil.copyfile(blobs / fid, out)\n"
+                "    sys.exit(0)\n"
+                "sys.stderr.write(f'unknown args: {args}\\n'); sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_gdrive.chmod(0o755)
+
+            env_keys = (
+                "HOME",
+                "ANTIGRAVITY_USAGE_CACHE_DIR",
+                "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                "ANTIGRAVITY_GDRIVE_BIN",
+                "ANTIGRAVITY_GDRIVE_NO_RETRY",
+                "ANTIGRAVITY_DEVICE_ID",
+                "ANTIGRAVITY_DEVICE_NAME",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gdrive)
+                os.environ["ANTIGRAVITY_GDRIVE_NO_RETRY"] = "1"
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-main"
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "MacBook-Main"
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+
+                store = module.UsageStore(async_save=False)
+                # 1. First sync creates folder & uploads local usage shard + manifest
+                st1 = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st1["status"], "ok")
+                self.assertEqual(st1["stats"]["uploaded"], 2)
+                self.assertEqual(st1["stats"]["peers"], 0)
+                folder_id = st1["folder_id"]
+                self.assertTrue(folder_id)
+
+                # Verify strict privacy: NO prompt/reply/thinking strings in ANY uploaded blob!
+                meta = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                for fid, item in meta["items"].items():
+                    if item["mimeType"] == "application/vnd.google-apps.folder":
+                        continue
+                    raw_blob = (drive_store / "blobs" / fid).read_bytes()
+                    decoded_text = gzip.decompress(raw_blob).decode("utf-8") if item["name"].endswith(".gz") else raw_blob.decode("utf-8")
+                    self.assertNotIn(secret_prompt, decoded_text)
+                    self.assertNotIn(secret_reply, decoded_text)
+                    self.assertNotIn("TOP_SECRET_THINKING", decoded_text)
+
+                # 2. Second forced sync with no local changes uploads 0 files!
+                st2 = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st2["status"], "ok")
+                self.assertEqual(st2["stats"]["uploaded"], 0)
+                self.assertEqual(st2["stats"]["skipped_upload"], 2)
+
+                # 3. Seed a peer device's shards on Drive (1 unique call + 1 quota drop) and sync!
+                t_peer = datetime.now().astimezone() - timedelta(minutes=10)
+                peer_month = t_peer.astimezone(timezone.utc).strftime("%Y-%m")
+                peer_row = {
+                    "ts": round(t_peer.timestamp(), 3),
+                    "day": t_peer.date().isoformat(),
+                    "dev": "linux-work",
+                    "devn": "Linux-Workstation",
+                    "ag": "Antigravity",
+                    "k": "app",
+                    "c": "peer-conv-1",
+                    "st": 1,
+                    "m": "gemini-4-hydrogen",
+                    "rm": "gemini-4-hydrogen-medium",
+                    "ef": "medium",
+                    "in": 4000,
+                    "out": 800,
+                    "th": 0,
+                    "an": 800,
+                    "cr": 36000,
+                    "cw": 0,
+                    "ttft": 1200,
+                    "dur": 3200,
+                    "sp": 400.0,
+                    "spo": 800,
+                    "spk": "decode",
+                    "e2e": 0,
+                    "rid": "peer-unique-resp-1",
+                }
+                peer_usage_gz = module._gzip_deterministic((json.dumps(peer_row) + "\n").encode("utf-8"))
+                peer_q_lines = [
+                    json.dumps({
+                        "v": 1,
+                        "ts": round((t_peer - timedelta(minutes=5)).timestamp(), 3),
+                        "iso": (t_peer - timedelta(minutes=5)).isoformat(timespec="seconds"),
+                        "device_id": "linux-work",
+                        "device_name": "Linux-Workstation",
+                        "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": 0.92, "rt": ""}},
+                    }),
+                    json.dumps({
+                        "v": 1,
+                        "ts": round((t_peer + timedelta(minutes=2)).timestamp(), 3),
+                        "iso": (t_peer + timedelta(minutes=2)).isoformat(timespec="seconds"),
+                        "device_id": "linux-work",
+                        "device_name": "Linux-Workstation",
+                        "buckets": {"gemini:5h": {"g": "Gemini", "w": "5h", "r": 0.90, "rt": ""}},
+                    }),
+                ]
+                peer_quota_gz = module._gzip_deterministic(("\n".join(peer_q_lines) + "\n").encode("utf-8"))
+                peer_manifest = json.dumps({
+                    "v": 1,
+                    "device_id": "linux-work",
+                    "device_name": "Linux-Workstation",
+                    "platform": "Linux-x86_64",
+                    "records_count": 1,
+                    "quota_snapshots": 2,
+                    "months": [peer_month],
+                    "updated_at": t_peer.isoformat(timespec="seconds"),
+                    "updated_ts": round(t_peer.timestamp(), 3),
+                }).encode("utf-8")
+
+                meta = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                for fname, payload in (
+                    (f"usage_linux-work_{peer_month}.jsonl.gz", peer_usage_gz),
+                    ("quota_linux-work.jsonl.gz", peer_quota_gz),
+                    ("device_linux-work.json", peer_manifest),
+                ):
+                    meta["seq"] += 1
+                    fid = f"fid_{meta['seq']}"
+                    (drive_store / "blobs" / fid).write_bytes(payload)
+                    meta["items"][fid] = {
+                        "id": fid,
+                        "name": fname,
+                        "mimeType": "application/octet-stream",
+                        "parent": folder_id,
+                        "modifiedTime": "2026-12-22T12:10:00Z",
+                    }
+                (drive_store / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+                st3 = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st3["status"], "ok")
+                self.assertEqual(st3["stats"]["downloaded"], 3)
+                self.assertEqual(st3["stats"]["peers"], 1)
+
+                # Fourth sync skips all 3 unchanged peer files!
+                st4 = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st4["stats"]["downloaded"], 0)
+                self.assertEqual(st4["stats"]["skipped_download"], 3)
+
+                # Query merged multi-device report & device filters
+                rep_all = store.query_report("7d", "all", device="all")
+                self.assertEqual(rep_all["totals"]["requests"], 2)
+                self.assertEqual(len(rep_all["devices"]), 2)
+                self.assertEqual(rep_all["devices"][0]["device_id"], "mac-main")
+                self.assertTrue(rep_all["devices"][0]["is_local"])
+                self.assertEqual(rep_all["devices"][1]["device_id"], "linux-work")
+                # Reconciliation aligns the 92% -> 90% drop with peer's call!
+                self.assertEqual(rep_all["reconciliation"]["peer_snapshots"], 2)
+                self.assertEqual(rep_all["reconciliation"]["series"][0]["matched_count"], 1)
+                self.assertEqual(rep_all["reconciliation"]["series"][0]["reconciled_requests"], 1)
+
+                rep_local = store.query_report("7d", "all", device="local")
+                self.assertEqual(rep_local["totals"]["requests"], 1)
+                self.assertEqual(rep_local["requests"][0]["device_id"], "mac-main")
+
+                rep_peer = store.query_report("7d", "all", device="linux-work")
+                self.assertEqual(rep_peer["totals"]["requests"], 1)
+                self.assertEqual(rep_peer["requests"][0]["device_id"], "linux-work")
+
+                # 4. Rate-limit backoff & auth_required preserve cached peers
+                drive_mode.write_text("rate_limit", encoding="utf-8")
+                st_rl = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_rl["status"], "rate_limited")
+                self.assertGreater(st_rl["backoff_remaining_sec"], 0)
+                self.assertEqual(store.query_report("7d", "all", device="all")["totals"]["requests"], 2)
+
+                drive_mode.write_text("auth_error", encoding="utf-8")
+                st_auth = module.sync_google_drive(force=True, store=store)
+                self.assertEqual(st_auth["status"], "auth_required")
+                self.assertEqual(store.query_report("7d", "all", device="all")["totals"]["requests"], 2)
+
+                # 5. MCP server exposes sync_drive (<=60 chars) & persists new settings
+                drive_mode.write_text("ok", encoding="utf-8")
+                mcp_env = dict(os.environ)
+                with subprocess.Popen(
+                    ["node", str(MCP_SCRIPT)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=mcp_env,
+                ) as mcp_proc:
+                    try:
+                        def mcp_rpc(msg):
+                            mcp_proc.stdin.write(json.dumps(msg) + "\n")
+                            mcp_proc.stdin.flush()
+                            return json.loads(mcp_proc.stdout.readline())
+
+                        tools = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                        tool_names = {t["name"] for t in tools["result"]["tools"]}
+                        self.assertIn("sync_drive", tool_names)
+                        for tname in tool_names:
+                            full = f"mcp_antigravity-gemini-usage_gemini-usage_{tname}"
+                            self.assertLessEqual(len(full), 60)
+
+                        s_save = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "save_settings",
+                                "arguments": {
+                                    "device_name": "Studio-Mac",
+                                    "quota_refresh_sec": 600,
+                                    "drive_sync_folder": "AntigravityGeminiUsage",
+                                    "drive_sync_interval_sec": 300,
+                                },
+                            },
+                        })
+                        sc = s_save["result"]["structuredContent"]
+                        self.assertEqual(sc["device_name"], "Studio-Mac")
+                        self.assertEqual(sc["quota_refresh_sec"], 600)
+                        self.assertEqual(sc["drive_sync_interval_sec"], 300)
+
+                        s_sync = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "sync_drive", "arguments": {"force": True}},
+                        })
+                        self.assertEqual(s_sync["result"]["structuredContent"]["status"], "ok")
+
+                        s_data = mcp_rpc({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {"name": "get_usage_data", "arguments": {"period": "7d", "device": "linux-work"}},
+                        })
+                        dsc = s_data["result"]["structuredContent"]
+                        self.assertEqual(dsc["device"], "linux-work")
+                        self.assertEqual(dsc["totals"]["requests"], 1)
+                        self.assertIn("reconciliation", dsc)
+                        self.assertIn("drive_sync", dsc)
+                    finally:
+                        mcp_proc.terminate()
+                        mcp_proc.wait(timeout=5)
+            finally:
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
 
 
 if __name__ == "__main__":

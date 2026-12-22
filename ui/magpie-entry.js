@@ -5,6 +5,7 @@ const lang = params.get("lang") || navigator.language || "zh";
 const themeParam = params.get("theme");
 const periodParam = params.get("period") || "";
 const sourceParam = params.get("source") || "all";
+const deviceParam = params.get("device") || "all";
 const startParam = params.get("start") || "";
 const endParam = params.get("end") || "";
 const modelParam = params.get("model") || "";
@@ -16,13 +17,14 @@ const dashboard = createUsageDashboard(mount, {
   initialTheme: themeParam === "dark" || themeParam === "light" ? themeParam : null,
   initialPeriod: startParam || endParam ? "custom" : (["1h", "today", "7d", "30d", "all", "custom"].includes(periodParam) ? periodParam : "default"),
   initialSource: ["all", "app", "cli"].includes(sourceParam) ? sourceParam : "all",
+  initialDevice: deviceParam || "all",
   initialStart: startParam,
   initialEnd: endParam,
   initialModel: modelParam,
   initialSearch: qParam,
   defaultLimit: 400,
   showThemeToggle: true,
-  fetchData: async ({ period, start, end, source, limit, offset, model, q }) => {
+  fetchData: async ({ period, start, end, source, device, limit, offset, model, q }) => {
     const qs = new URLSearchParams({
       period: period || "default",
       limit: String(limit || 400),
@@ -31,6 +33,7 @@ const dashboard = createUsageDashboard(mount, {
     if (start) qs.set("start", start);
     if (end) qs.set("end", end);
     if (source && source !== "all") qs.set("source", source);
+    if (device && device !== "all") qs.set("device", device);
     if (model) qs.set("model", model);
     if (q) qs.set("q", q);
     const res = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });
@@ -66,6 +69,22 @@ const dashboard = createUsageDashboard(mount, {
     if (activitySig) qs.set("activity_sig", activitySig);
     const suffix = qs.toString();
     const res = await fetch(suffix ? `/api/quota?${suffix}` : "/api/quota", { cache: "no-store" });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.error) detail = body.error;
+      } catch {}
+      throw new Error(detail);
+    }
+    return res.json();
+  },
+  syncDrive: async ({ force = false } = {}) => {
+    const res = await fetch("/api/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: Boolean(force) }),
+    });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
