@@ -3374,6 +3374,17 @@ table.req-table tr.detail-row td {
   background: var(--accent);
 }
 
+.recon-leg-line.est {
+  background: transparent;
+  height: 0;
+  border-top: 2px dashed #ea580c;
+  border-radius: 0;
+}
+
+[data-theme="dark"] .recon-leg-line.est {
+  border-top-color: #fb923c;
+}
+
 .recon-leg-line.cost {
   background: #059669;
 }

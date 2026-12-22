@@ -3977,6 +3977,10 @@ def build_reconciliation(
             # Build window-local cumulative equivalent cost curve (resets to $0 at each quota window!)
             seg_start_ts = w_pts[0]["ts"]
             seg_end_ts = win["reset_ts_after"] if (has_following_reset and win["reset_ts_after"] is not None) else w_pts[-1]["ts"]
+            if not has_following_reset and w_idx == len(windows) - 1:
+                _, f_eff_all, _ = _get_family_index(g_key)
+                if f_eff_all and f_eff_all[-1] > seg_end_ts:
+                    seg_end_ts = f_eff_all[-1]
             seg_end_ts = max(seg_end_ts, w_pts[-1]["ts"])
             seg_recs = _slice_records(g_key, seg_start_ts, seg_end_ts)
             seg_cum = 0.0
@@ -4478,6 +4482,7 @@ def build_reconciliation(
                     for p in chart_pts
                 ],
                 "cost_curve": cost_curve,
+                "window_starts": [round(win["pts"][0]["r"] * 100, 2) for win in windows],
                 "quiet_spans": quiet_spans,
                 "episodes": list(reversed(episodes[-120:])),
                 "intervals": list(reversed(intervals[-120:])),

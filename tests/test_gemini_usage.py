@@ -2972,6 +2972,9 @@ class UsageTests(unittest.TestCase):
                 self.assertIn(82.43, [p[1] for p in s_w["points"]])
                 # Trailing genuine 0-call drop (80.38 -> 80.33, does NOT rebound) MUST remain in chart points!
                 self.assertIn(80.33, sw_chart_pcts)
+                # window_starts exposes each quota window's baseline % for the cost-implied quota curve!
+                self.assertEqual(sw["window_starts"], [82.0])
+                self.assertEqual(recon_rst["series"][0]["window_starts"], [90.0, 100.0, 96.0])
             finally:
                 module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = orig_retry_delays
                 module._QUOTA_MEM_CACHE = (None, None)
