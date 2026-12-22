@@ -2158,14 +2158,14 @@ def _encode_usage_shard_v2(
     for cid, crecs in by_conv.items():
         crecs.sort(
             key=lambda r: (
-                round(float(r.get("ts") or 0)),
+                round(float(r.get("ts") or 0) * 1000),
                 r.get("step") if isinstance(r.get("step"), int) else -1,
                 int(r.get("input") or 0),
                 int(r.get("output") or 0),
             )
         )
         conv_groups.append((float(crecs[0].get("ts") or 0), cid, crecs))
-    conv_groups.sort(key=lambda item: (round(item[0]), item[1]))
+    conv_groups.sort(key=lambda item: (round(item[0] * 1000), item[1]))
 
     def _interner() -> tuple[list[str], Any]:
         arr: list[str] = []
@@ -2203,7 +2203,7 @@ def _encode_usage_shard_v2(
 
     for _, cid, crecs in conv_groups:
         first = crecs[0]
-        t0 = round(float(first.get("ts") or 0))
+        t0 = round(float(first.get("ts") or 0) * 1000)
         groups_meta.append(
             [
                 _anonymize_sync_conv(cid),
@@ -2217,7 +2217,7 @@ def _encode_usage_shard_v2(
         prev_st = 0
         prev_cr = 0
         for r in crecs:
-            cur_t = round(float(r.get("ts") or 0))
+            cur_t = round(float(r.get("ts") or 0) * 1000)
             dt_val = max(0, cur_t - prev_t)
             prev_t += dt_val
             dt_col.append(dt_val)
@@ -2247,7 +2247,7 @@ def _encode_usage_shard_v2(
 
     payload = {
         "v": DRIVE_SYNC_SCHEMA_VERSION,
-        "u": "s",
+        "u": "ms",
         "dev": _sanitize_sync_ident(device_id, 48, "device").lower(),
         "devn": str(device_name or device_id).strip()[:48],
         "d": {"ag": ags, "k": ks, "m": ms, "rm": rms, "spk": spks},

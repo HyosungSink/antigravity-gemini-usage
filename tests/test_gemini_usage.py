@@ -1683,9 +1683,11 @@ class UsageTests(unittest.TestCase):
                     if item["name"].startswith("usage_"):
                         parsed_v2 = json.loads(decoded_text)
                         self.assertEqual(parsed_v2["v"], 2)
+                        self.assertEqual(parsed_v2["u"], "ms")
                         self.assertEqual(set(parsed_v2.keys()), {"v", "u", "dev", "devn", "d", "g", "c"})
                         roundtripped = module._decode_usage_shard_v2(parsed_v2, "mac-main", "MacBook-Main")
                         self.assertEqual(len(roundtripped), 1)
+                        self.assertAlmostEqual(roundtripped[0]["ts"], t_local.timestamp(), places=3)
                         self.assertEqual(roundtripped[0]["input"], 2000)
                         self.assertEqual(roundtripped[0]["output"], 500)
                         self.assertEqual(roundtripped[0]["cache_read"], 18000)
