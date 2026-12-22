@@ -267,27 +267,28 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
   margin-bottom: 14px;
 }
 
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
 .page-tabs {
   display: inline-flex;
   align-items: center;
-  padding: 3px;
+  padding: 2.5px;
   border-radius: 10px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
-  gap: 2px;
+  gap: 1.5px;
   flex: none;
 }
 
@@ -295,13 +296,13 @@ button {
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  padding: 5px 12px;
+  padding: 4.5px 9px;
   border-radius: 7px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 550;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
   transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
@@ -396,9 +397,11 @@ button {
 .brand-inline {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .brand-meta {
@@ -423,14 +426,15 @@ button {
 .local-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
+  gap: 4.5px;
+  padding: 2px 7px;
   border-radius: 999px;
   background: var(--green-soft);
   color: var(--green-text);
   font-size: 11px;
   font-weight: 550;
   white-space: nowrap;
+  flex: none;
 }
 
 .local-dot {
@@ -441,18 +445,49 @@ button {
 }
 
 .brand-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .topbar-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-wrap: nowrap;
+  flex: none;
+}
+
+.topbar-controls .seg {
+  padding: 2.5px;
+  gap: 1.5px;
+}
+
+.topbar-controls .seg-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.topbar-controls .icon-btn {
+  height: 29px;
+  padding: 0 8px;
+  gap: 4.5px;
+  font-size: 11.5px;
+}
+
+.topbar-controls .icon-btn.square {
+  width: 29px;
+  padding: 0;
+}
+
+.topbar-controls .device-select {
+  height: 29px;
+  max-width: 146px;
+  font-size: 11.5px;
 }
 
 /* Segmented controls */
@@ -3408,6 +3443,35 @@ table.req-table tr.detail-row td {
 }
 
 /* Responsive Breakpoints (Side Pane & Mobile) */
+@media (max-width: 1020px) {
+  .brand-sub {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .topbar-left .brand-inline {
+    display: none;
+  }
+  .topbar-controls .icon-btn[data-action="refresh"] span {
+    display: none;
+  }
+  .topbar-controls .icon-btn[data-action="refresh"] {
+    width: 29px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 740px) {
+  .topbar {
+    flex-wrap: wrap;
+  }
+  .topbar-left,
+  .topbar-controls {
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 960px) {
   .overview-bento {
     grid-template-columns: 1fr;
