@@ -24,11 +24,22 @@ const plugin = {
           }
           if (srv && typeof srv.stop === "function") {
             const origStop = srv.stop;
+            let stopOnce = null;
             srv.stop = () => {
+              if (stopOnce) return stopOnce;
+              const isCurrent = starting === current;
+              const wasListening = Boolean(srv?.server?.listening);
+              // Clear `starting` synchronously before awaiting `origStop()` so any
+              // concurrent `plugin.server()` call queues on `stopping` and spawns a
+              // fresh server instead of receiving this dying instance.
+              if (isCurrent) starting = undefined;
               const p = Promise.resolve()
                 .then(() => origStop())
                 .finally(clearIfCurrent);
-              stopping = p.catch(() => {});
+              stopOnce = p;
+              if (isCurrent || wasListening) {
+                stopping = stopping.catch(() => {}).then(() => p.catch(() => {}));
+              }
               return p;
             };
           }

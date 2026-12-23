@@ -1352,10 +1352,21 @@ class UsageTests(unittest.TestCase):
             )
             fake_agy.chmod(0o755)
 
+            fake_home = tmp_path / "home"
+            fake_home.mkdir(exist_ok=True)
+            fake_data = tmp_path / "data"
+            (fake_data / "brain").mkdir(parents=True, exist_ok=True)
+
+            old_home_env = os.environ.get("HOME")
+            old_data_env = os.environ.get("ANTIGRAVITY_DATA_ROOT")
+            old_brain_env = os.environ.get("ANTIGRAVITY_BRAIN_ROOT")
             old_cache_env = os.environ.get("ANTIGRAVITY_USAGE_CACHE_DIR")
             old_agy_env = os.environ.get("ANTIGRAVITY_AGY_BIN")
             old_set_env = os.environ.get("ANTIGRAVITY_USAGE_SETTINGS_PATH")
             try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(fake_data)
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(fake_data / "brain")
                 os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
                 os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
                 os.environ["ANTIGRAVITY_AGY_BIN"] = "none"
@@ -1466,6 +1477,9 @@ class UsageTests(unittest.TestCase):
                 mode_file.write_text("ok", encoding="utf-8")
                 mcp_env = {
                     **os.environ,
+                    "HOME": str(fake_home),
+                    "ANTIGRAVITY_DATA_ROOT": str(fake_data),
+                    "ANTIGRAVITY_BRAIN_ROOT": str(fake_data / "brain"),
                     "ANTIGRAVITY_USAGE_CACHE_DIR": str(cache_dir),
                     "ANTIGRAVITY_USAGE_SETTINGS_PATH": str(settings_file),
                     "ANTIGRAVITY_AGY_BIN": str(fake_agy),
@@ -1516,6 +1530,9 @@ class UsageTests(unittest.TestCase):
                 module._QUOTA_MEM_CACHE = (None, None)
                 module._QUOTA_HISTORY_MEM_CACHE = (None, [])
                 for key, old in (
+                    ("HOME", old_home_env),
+                    ("ANTIGRAVITY_DATA_ROOT", old_data_env),
+                    ("ANTIGRAVITY_BRAIN_ROOT", old_brain_env),
                     ("ANTIGRAVITY_USAGE_CACHE_DIR", old_cache_env),
                     ("ANTIGRAVITY_AGY_BIN", old_agy_env),
                     ("ANTIGRAVITY_USAGE_SETTINGS_PATH", old_set_env),
@@ -1667,7 +1684,9 @@ class UsageTests(unittest.TestCase):
             fake_home = root / "home"
             jf = fake_home / ".gemini" / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
             jf.parent.mkdir(parents=True)
-            t_local = datetime.now().astimezone() - timedelta(minutes=25)
+            utc_now_gd = datetime.now(timezone.utc)
+            utc_day_start_gd = utc_now_gd.replace(hour=0, minute=0, second=0, microsecond=0)
+            t_local = max(utc_day_start_gd, utc_now_gd - timedelta(minutes=25)).astimezone()
             secret_prompt = "TOP_SECRET_USER_PROMPT_DO_NOT_UPLOAD"
             secret_reply = "TOP_SECRET_MODEL_REPLY_DO_NOT_UPLOAD"
             jf.write_text(
@@ -3649,16 +3668,20 @@ console.log("MAGPIE_R6_OK");
                 module._QUOTA_HISTORY_MEM_CACHE = (None, [])
                 module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
 
-                # Seed 10 local calls across 1 conversation so v2 + gzip-9 compression ratio is measurable
-                now_dt = datetime.now().astimezone()
+                # Seed 10 local calls across 1 conversation anchored inside current UTC day (safe at UTC midnight!)
+                now_utc_tf = datetime.now(timezone.utc)
+                utc_day_start_tf = now_utc_tf.replace(hour=0, minute=0, second=0, microsecond=0)
+                span_sec_tf = min(1200.0, max(10.0, (now_utc_tf - utc_day_start_tf).total_seconds() - 2.0))
+                now_dt = now_utc_tf.astimezone()
                 lines = []
                 for idx in range(10):
-                    t_call = now_dt - timedelta(minutes=20 - idx)
+                    offset_s = span_sec_tf * (10 - idx) / 10.0
+                    t_call = max(utc_day_start_tf, now_utc_tf - timedelta(seconds=offset_s)).astimezone()
                     lines.append(json.dumps({
                         "step_index": idx + 1,
                         "source": "MODEL",
                         "created_at": t_call.isoformat(timespec="seconds"),
-                        "completed_at": (t_call + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                        "completed_at": (t_call + timedelta(seconds=1)).isoformat(timespec="seconds"),
                         "model": "gemini-4-neon-high",
                         "input_tokens": 1200 + idx * 50,
                         "output_tokens": 300 + idx * 10,
@@ -3981,6 +4004,8 @@ console.log("MAGPIE_R6_OK");
 
                 # [P2-A1] Active current UTC month shards by day (YYYY-MM-DD); historical month stays monthly (YYYY-MM)
                 now_utc = datetime.now(timezone.utc)
+                utc_day_start_r7 = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+                t_today_r7 = max(utc_day_start_r7, now_utc - timedelta(seconds=120))
                 cur_ym = now_utc.strftime("%Y-%m")
                 cur_day = now_utc.strftime("%Y-%m-%d")
                 prev_month_dt = (now_utc.replace(day=1) - timedelta(days=5))
@@ -3995,8 +4020,8 @@ console.log("MAGPIE_R6_OK");
                         "speed": 100.0, "speed_e2e": False, "speed_kind": "decode", "cost": 0.01,
                     },
                     {
-                        "conversation": "c2", "step": 1, "ts": now_utc.timestamp() - 120,
-                        "time": (now_utc - timedelta(seconds=120)).isoformat(), "day": cur_day,
+                        "conversation": "c2", "step": 1, "ts": t_today_r7.timestamp(),
+                        "time": t_today_r7.isoformat(), "day": cur_day,
                         "agent": "Antigravity", "kind": "app", "model": "gemini-4-neon", "raw_model": "gemini-4-neon-high",
                         "effort": "high", "input": 1200, "output": 250, "cache_read": 6000, "cache_write": 0,
                         "thinking_tokens": 0, "answer_tokens": 250, "ttft_ms": 900, "duration_ms": 2800,
@@ -4015,8 +4040,8 @@ console.log("MAGPIE_R6_OK");
                     json.dumps({
                         "step_index": 1,
                         "source": "MODEL",
-                        "created_at": (now_utc - timedelta(minutes=2)).isoformat(timespec="seconds"),
-                        "completed_at": (now_utc - timedelta(minutes=2) + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                        "created_at": t_today_r7.isoformat(timespec="seconds"),
+                        "completed_at": (t_today_r7 + timedelta(seconds=1)).isoformat(timespec="seconds"),
                         "model": "gemini-4-neon-high",
                         "input_tokens": 1200,
                         "output_tokens": 250,
@@ -4301,8 +4326,8 @@ try {
   assert.equal(okV6.status, 200);
 
   // [P3-M5] SSR HTML escapes </script> and \u2028 inside __BOOT_DATA__
-  // Prime worker cache after settings save so SSR inline injection completes within 220ms budget
-  await fetch(`http://127.0.0.1:${p2}/api/data?period=7d`);
+  // Prime the exact SSR cache key (ensurePageFit=1) so inline injection completes within 220ms budget
+  await fetch(`http://127.0.0.1:${p2}/?period=7d`);
   const ssrHtml = await (await fetch(`http://127.0.0.1:${p2}/?period=7d`)).text();
   assert.ok(ssrHtml.includes("window.__BOOT_DATA__="), "Expected SSR __BOOT_DATA__ script");
   assert.ok(ssrHtml.includes("<\\/script>"), "Expected escaped </script> in SSR HTML");
@@ -4390,6 +4415,462 @@ console.log("MCP_EPIPE_OK");
             media_560_idx = css_text.index("grid-template-columns: 1fr;", media_820_idx)
             self.assertGreater(media_820_idx, base_idx)
             self.assertGreater(media_560_idx, media_820_idx)
+
+    def test_round8_backend_sync_safety_reconcile_and_payload_convergence(self) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            brain_dir = root / "data" / "brain" / "conv-r8" / ".system_generated" / "logs"
+            brain_dir.mkdir(parents=True)
+            fake_home.mkdir()
+            drive_store = root / "fake_drive"
+            drive_store.mkdir()
+            mode_file = root / "drive_mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+
+            env_keys = (
+                "HOME",
+                "ANTIGRAVITY_USAGE_CACHE_DIR",
+                "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                "ANTIGRAVITY_DATA_ROOT",
+                "ANTIGRAVITY_BRAIN_ROOT",
+                "ANTIGRAVITY_GDRIVE_BIN",
+                "ANTIGRAVITY_GDRIVE_NO_RETRY",
+                "ANTIGRAVITY_DEVICE_ID",
+                "ANTIGRAVITY_DEVICE_NAME",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+                os.environ["ANTIGRAVITY_GDRIVE_NO_RETRY"] = "1"
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-r8"
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Mac-R8"
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                module._GDRIVE_BIN_CACHE = (None, 0.0, (None, "missing"))
+                module._PEER_DISK_STORAGE_CACHE = (None, (0, 0, []))
+
+                now_utc = datetime.now(timezone.utc)
+                utc_day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+                t_today = max(utc_day_start, now_utc - timedelta(seconds=90))
+                cur_ym = now_utc.strftime("%Y-%m")
+                (brain_dir / "transcript_full.jsonl").write_text(
+                    json.dumps({
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "created_at": t_today.isoformat(timespec="seconds"),
+                        "completed_at": (t_today + timedelta(seconds=1)).isoformat(timespec="seconds"),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1500,
+                        "output_tokens": 300,
+                        "cache_read_tokens": 8000,
+                    }),
+                    encoding="utf-8",
+                )
+
+                fake_gd = root / "fake_gdrive_r8.py"
+                fake_gd.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, shutil, sys\n"
+                    "from pathlib import Path\n"
+                    f"store = Path({str(drive_store)!r})\n"
+                    f"mode = Path({str(mode_file)!r}).read_text().strip()\n"
+                    "meta_p = store / 'meta.json'; blobs = store / 'blobs'; blobs.mkdir(exist_ok=True)\n"
+                    "meta = json.loads(meta_p.read_text()) if meta_p.exists() else {'seq': 0, 'items': {}, 'trashed': [], 'trash_calls': 0}\n"
+                    "def save(): meta_p.write_text(json.dumps(meta))\n"
+                    "def nid(): meta['seq'] += 1; return f'fid_{meta[\"seq\"]}'\n"
+                    "args = sys.argv[1:]\n"
+                    "if args[:2] == ['readonly', 'search']:\n"
+                    "  name = args[args.index('--name-exact') + 1]\n"
+                    "  res = [it for it in meta['items'].values() if it['name'] == name and it['mimeType'] == 'application/vnd.google-apps.folder']\n"
+                    "  print(json.dumps(res)); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'ls']:\n"
+                    "  if mode == 'ls_deadline':\n"
+                    "    sys.stderr.write('Post \"https://www.googleapis.com\": context deadline exceeded\\n'); sys.exit(1)\n"
+                    "  if mode == 'ls_404':\n"
+                    "    sys.stderr.write('googleapi: Error 404: File not found: fid_dir, notFound\\n'); sys.exit(1)\n"
+                    "  parent = args[2]\n"
+                    "  res = [it for it in meta['items'].values() if it.get('parent') == parent]\n"
+                    "  print(json.dumps(res)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'trash']:\n"
+                    "  meta['trash_calls'] = meta.get('trash_calls', 0) + 1; save()\n"
+                    "  if mode == 'trash_429':\n"
+                    "    sys.stderr.write('googleapi: Error 429: rateLimitExceeded\\n'); sys.exit(1)\n"
+                    "  fid = args[2]; meta.setdefault('trashed', []).append(fid); meta['items'].pop(fid, None); save()\n"
+                    "  print(json.dumps({'id': fid, 'trashed': True})); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'upload']:\n"
+                    "  src = Path(args[2]); parent = args[args.index('--parent') + 1]; fid = nid()\n"
+                    "  shutil.copyfile(src, blobs / fid)\n"
+                    "  it = {'id': fid, 'name': src.name, 'mimeType': 'application/octet-stream', 'parent': parent, 'modifiedTime': '2026-12-23T00:01:00Z'}\n"
+                    "  meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'update']:\n"
+                    "  fid = args[2]; shutil.copyfile(Path(args[3]), blobs / fid)\n"
+                    "  meta['items'][fid]['modifiedTime'] = '2026-12-23T00:02:00Z'; save()\n"
+                    "  print(json.dumps(meta['items'][fid])); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'download']:\n"
+                    "  shutil.copyfile(blobs / args[2], Path(args[args.index('--out') + 1])); sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                fake_gd.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gd)
+
+                # [P1-B1, P1-B2] Seed historical archive NOT on local disk + superseded cur_ym + legacy peer without "shards"
+                (drive_store / "blobs").mkdir(exist_ok=True)
+                (drive_store / "blobs" / "fid_hist").write_bytes(b"hist")
+                (drive_store / "blobs" / "fid_cur_mo").write_bytes(b"curmo")
+                legacy_peer_bytes = json.dumps({"device_id": "peer-old", "device_name": "OldPeer", "months": [cur_ym]}).encode("utf-8")
+                (drive_store / "blobs" / "fid_peer_old").write_bytes(legacy_peer_bytes)
+                (drive_store / "meta.json").write_text(json.dumps({
+                    "seq": 20, "trashed": [], "trash_calls": 0,
+                    "items": {
+                        "fid_dir": {"id": "fid_dir", "name": "AntigravityGeminiUsage", "mimeType": "application/vnd.google-apps.folder", "modifiedTime": "2026-12-23T00:00:00Z"},
+                        "fid_hist": {"id": "fid_hist", "name": "usage_mac-r8_2025-10.jsonl.gz", "mimeType": "application/octet-stream", "parent": "fid_dir", "modifiedTime": "2025-11-01T00:00:00Z"},
+                        "fid_cur_mo": {"id": "fid_cur_mo", "name": f"usage_mac-r8_{cur_ym}.jsonl.gz", "mimeType": "application/octet-stream", "parent": "fid_dir", "modifiedTime": "2026-12-23T00:00:01Z"},
+                        "fid_peer_old": {"id": "fid_peer_old", "name": "device_peer-old.json", "mimeType": "application/json", "parent": "fid_dir", "modifiedTime": "2026-12-23T00:00:02Z"},
+                    },
+                }), encoding="utf-8")
+
+                # Sync 1: downloads legacy peer manifest (detected after sync), keeps historical archive untouched
+                st1 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st1["status"], "ok")
+                meta1 = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                self.assertNotIn("fid_hist", meta1["trashed"], "Historical cloud archive missing locally must NEVER be trashed!")
+                # Now peer-old is cached locally without "shards": re-seed fid_cur_mo and verify P1-B2 defers trashing it!
+                meta1["items"]["fid_cur_mo"] = {"id": "fid_cur_mo", "name": f"usage_mac-r8_{cur_ym}.jsonl.gz", "mimeType": "application/octet-stream", "parent": "fid_dir", "modifiedTime": "2026-12-23T00:00:01Z"}
+                meta1["trashed"] = []
+                (drive_store / "meta.json").write_text(json.dumps(meta1), encoding="utf-8")
+                st2 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st2["status"], "ok")
+                meta2 = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                self.assertNotIn("fid_cur_mo", meta2["trashed"], "Current-month legacy shard must NOT be trashed while legacy peer exists!")
+                self.assertIn("OldPeer", st2.get("legacy_peers", []))
+
+                # Upgrade peer-old manifest to include "shards" -> now Step 3b attempts trash; test P1-B3 429 abort!
+                upgraded_peer = json.dumps({"device_id": "peer-old", "device_name": "OldPeer", "shards": []}).encode("utf-8")
+                (drive_store / "blobs" / "fid_peer_old").write_bytes(upgraded_peer)
+                (module._sync_peers_dir() / "device_peer-old.json").write_bytes(upgraded_peer)
+                mode_file.write_text("trash_429", encoding="utf-8")
+                st_429 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st_429["status"], "rate_limited")
+                self.assertGreater(st_429["backoff_until"], time.time())
+                meta_429 = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta_429["trash_calls"], 1)
+
+                # [P1-B4] Go `context deadline exceeded` on readonly ls preserves folder_id & uploaded_hashes!
+                mode_file.write_text("ls_deadline", encoding="utf-8")
+                st_net = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st_net["status"], "error")
+                self.assertEqual(st_net["reason"], "network_error")
+                raw_after_net = module._read_raw_drive_sync_state() or {}
+                self.assertEqual(raw_after_net.get("folder_id"), "fid_dir")
+                self.assertTrue(raw_after_net.get("uploaded_hashes"))
+
+                # Only explicit 404 clears cached folder_id!
+                mode_file.write_text("ls_404", encoding="utf-8")
+                st_404 = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st_404["status"], "error")
+                raw_after_404 = module._read_raw_drive_sync_state() or {}
+                self.assertEqual(raw_after_404.get("folder_id"), "")
+
+                # [P1-A1] _build_series bucketing > 4000 records preserves exact totals & rc sum
+                base_s = 1766000000.0
+                big_recs = []
+                raw_tok_sum = 0
+                raw_cost_sum = 0.0
+                for idx in range(5000):
+                    ts_v = base_s + idx * 60.0
+                    m_name = "gemini-4-neon" if idx % 3 else "gemini-4-carbon"
+                    inp_v = 1000 + (idx % 17) * 10
+                    out_v = 200 + (idx % 11) * 5
+                    cr_v = 5000
+                    c_v = 0.012 if m_name == "gemini-4-neon" else 0.048
+                    raw_tok_sum += inp_v + out_v + cr_v
+                    raw_cost_sum += c_v
+                    big_recs.append({
+                        "ts": ts_v, "model": m_name, "input": inp_v, "output": out_v,
+                        "cache_read": cr_v, "cache_write": 0, "cost": c_v,
+                        "speed": 100.0, "speed_e2e": False, "ttft_ms": 800, "duration_ms": 2000,
+                    })
+                ser = module._build_series(big_recs, ["gemini-4-neon", "gemini-4-carbon"])
+                self.assertTrue(ser.get("bucketed"))
+                self.assertEqual(ser.get("raw_count"), 5000)
+                self.assertLess(ser["count"], 3000)
+                self.assertEqual(sum(ser["rc"]), 5000)
+                self.assertEqual(sum(ser["tok"]), raw_tok_sum)
+                self.assertAlmostEqual(sum(ser["cost"]) / 100_000.0, raw_cost_sum, places=2)
+
+                # [P1-A1, P2-B1, P2-B2, P2-B3, P2-B4, P2-B5] Reconcile fixes
+                b0 = 1766500000.0
+                mk_s = lambda ts_v, did, dname, bk, gn, w, r, rt: {
+                    "v": 1, "ts": ts_v,
+                    "iso": datetime.fromtimestamp(ts_v, tz=timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": did, "device_name": dname,
+                    "buckets": {bk: {"g": gn, "w": w, "r": r, "rt": rt}},
+                }
+                rt1 = datetime.fromtimestamp(b0 + 18000, tz=timezone.utc).isoformat(timespec="seconds")
+                # Flat 100% claude_gpt series with 40 identical snapshots collapses interior points
+                flat_snaps = [mk_s(b0 + i * 300, "mac-r8", "Mac-R8", "claude_gpt:5h", "Claude / GPT", "5h", 1.0, rt1) for i in range(40)]
+                rec_flat = module.build_reconciliation([], flat_snaps, [], None, "mac-r8", "Mac-R8", settle_sec=300)
+                self.assertLessEqual(len(rec_flat["series"][0]["points"]), 10)
+
+                # Zero-call replica jitter blip (0.9983 -> 0.9956 -> 0.9983) followed by real drop (0.9983 -> 0.9970)
+                snaps_jit = [
+                    mk_s(b0, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.9983, rt1),
+                    mk_s(b0 + 300, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.9956, rt1),
+                    mk_s(b0 + 600, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.9983, rt1),
+                    mk_s(b0 + 1500, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.9970, rt1),
+                    mk_s(b0 + 2100, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.9970, rt1),
+                ]
+                calls_jit = [{
+                    "conversation": "cj1", "step": 1, "ts": b0 + 900, "duration_ms": 1000,
+                    "time": datetime.fromtimestamp(b0 + 900, tz=timezone.utc),
+                    "day": "2026-12-23", "model": "gemini-4-neon", "raw_model": "gemini-4-neon",
+                    "input": 20000, "output": 2000, "cache_read": 0, "cache_write": 0, "cost": 1.2,
+                    "device_id": "mac-r8", "device_name": "Mac-R8",
+                }]
+                rec_jit = module.build_reconciliation(calls_jit, snaps_jit, [], None, "mac-r8", "Mac-R8", settle_sec=300, include_intervals=True)
+                s_jit = rec_jit["series"][0]
+                self.assertEqual(s_jit["unaccounted_count"], 0)
+                self.assertEqual(s_jit["calibration_summary"]["unaccounted_count"], 0)
+                drops_p1 = [iv for iv in s_jit["intervals"] if iv["kind"] == "drop"]
+                self.assertEqual(len(drops_p1), 1)
+                self.assertAlmostEqual(drops_p1[0]["drop_pct"], 0.13, places=2)
+                for ep in s_jit["episodes"]:
+                    for sub in ep.get("sub_intervals", []):
+                        self.assertGreater(sub["end_ts"], sub["start_ts"], "0-second sub_interval must not be emitted!")
+                        self.assertNotEqual(sub.get("status"), "unaccounted")
+
+                # [P2-B4] Slow-clock peer outlier at the TAIL of raw_pts is dropped
+                rt_bad = datetime.fromtimestamp(b0 + 36000, tz=timezone.utc).isoformat(timespec="seconds")
+                snaps_tail_bad = [
+                    mk_s(b0, "fast-a", "FastA", "gemini:5h", "Gemini", "5h", 0.95, rt1),
+                    mk_s(b0 + 600, "fast-a", "FastA", "gemini:5h", "Gemini", "5h", 0.90, rt1),
+                    mk_s(b0 + 700, "slow-b", "SlowB", "gemini:5h", "Gemini", "5h", 0.98, rt_bad),
+                ]
+                rec_tail = module.build_reconciliation([], snaps_tail_bad, [], None, "fast-a", "FastA", settle_sec=300)
+                self.assertEqual(rec_tail["series"][0]["snapshot_count"], 2)
+
+                # [P2-B5] Multi-window sleep rounding tolerance captures call 45s before (curr_rt - 5h)
+                rt_w0 = datetime.fromtimestamp(b0 + 3600, tz=timezone.utc).isoformat(timespec="seconds")
+                rt_w2 = datetime.fromtimestamp(b0 + 3600 + 36000, tz=timezone.utc).isoformat(timespec="seconds")
+                snaps_slp = [
+                    mk_s(b0, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.85, rt_w0),
+                    mk_s(b0 + 3600 + 18000 + 300, "mac-r8", "Mac-R8", "gemini:5h", "Gemini", "5h", 0.96, rt_w2),
+                ]
+                # Call finished 45s before nominal (rt_w2 - 18000 = b0 + 21600) due to server reset_time ceiling rounding
+                slp_call_ts = (b0 + 3600 + 18000) - 45.0
+                calls_slp = [{
+                    "conversation": "slp1", "step": 1, "ts": slp_call_ts - 1.0, "duration_ms": 1000,
+                    "time": datetime.fromtimestamp(slp_call_ts - 1.0, tz=timezone.utc),
+                    "day": "2026-12-23", "model": "gemini-4-neon", "raw_model": "gemini-4-neon",
+                    "input": 20000, "output": 2000, "cache_read": 0, "cache_write": 0, "cost": 2.0,
+                    "device_id": "mac-r8", "device_name": "Mac-R8",
+                }]
+                rec_slp = module.build_reconciliation(calls_slp, snaps_slp, [], None, "mac-r8", "Mac-R8", settle_sec=300)
+                self.assertEqual(rec_slp["series"][0]["calibration_summary"]["unaccounted_count"], 0)
+
+                # [P2-B7] Manifest "shards" arbitrates overlapping YYYY-MM vs YYYY-MM-DD peer files
+                pdir = module._sync_peers_dir()
+                pdir.mkdir(parents=True, exist_ok=True)
+                for f in list(pdir.iterdir()):
+                    f.unlink()
+                rec_old_mo = [{
+                    "conversation": "p-conv", "step": 1, "ts": b0, "time": datetime.fromtimestamp(b0, tz=timezone.utc).isoformat(),
+                    "day": "2026-12-23", "agent": "Antigravity", "kind": "app", "model": "gemini-4-neon", "raw_model": "gemini-4-neon",
+                    "effort": "high", "input": 100, "output": 10, "cache_read": 0, "cache_write": 0,
+                    "thinking_tokens": 0, "answer_tokens": 10, "ttft_ms": 100, "duration_ms": 200, "speed": 50.0, "speed_e2e": False, "cost": 0.001,
+                }]
+                rec_new_day = [{
+                    **rec_old_mo[0], "ts": b0 + 2.0, "input": 5000, "cost": 0.05,
+                }]
+                (pdir / "usage_peer-x_2026-12.jsonl.gz").write_bytes(gzip.compress(module._encode_usage_shard_v2(rec_old_mo, "peer-x", "PeerX")))
+                (pdir / "usage_peer-x_2026-12-23.jsonl.gz").write_bytes(gzip.compress(module._encode_usage_shard_v2(rec_new_day, "peer-x", "PeerX")))
+                (pdir / "device_peer-x.json").write_text(json.dumps({"device_id": "peer-x", "device_name": "PeerX", "shards": ["usage_peer-x_2026-12-23.jsonl.gz"]}), encoding="utf-8")
+                peer_recs, _, _ = module._load_peer_sync_files("mac-r8")
+                self.assertEqual(len(peer_recs), 1)
+                self.assertEqual(peer_recs[0]["input"], 5000)
+
+                # [P2-B9] Continuous span_days_cal avoids -50% cliff at 24h01m
+                t_ref = 1766600000.0
+                tf_path = module._drive_traffic_log_path()
+                tf_path.write_text(
+                    json.dumps({"ts": t_ref - 86300, "day": datetime.fromtimestamp(t_ref - 86300).strftime("%Y-%m-%d"), "up_b": 10000, "dn_b": 0, "status": "ok"}) + "\n",
+                    encoding="utf-8",
+                )
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                s_before = module.read_drive_traffic_summary({}, now_ts=t_ref)
+                tf_path.write_text(
+                    json.dumps({"ts": t_ref - 86500, "day": datetime.fromtimestamp(t_ref - 86500).strftime("%Y-%m-%d"), "up_b": 10000, "dn_b": 0, "status": "ok"}) + "\n",
+                    encoding="utf-8",
+                )
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                s_after = module.read_drive_traffic_summary({}, now_ts=t_ref)
+                ratio = s_after["windows"]["est_monthly_up_b"] / max(1, s_before["windows"]["est_monthly_up_b"])
+                self.assertGreater(ratio, 0.95, f"Expected continuous monthly estimate across 24h boundary, got ratio={ratio}")
+
+                # [P2-B10] _read_drive_traffic_brief reconstructs totals when state lacks traffic_totals
+                brief = module._read_drive_traffic_brief({})
+                self.assertEqual(brief["totals"]["bytes_uploaded"], 10000)
+
+                # [P3-B3] NaN / Infinity in quota-history lines are rejected cleanly
+                parsed_bad = module._parse_quota_history_lines([
+                    '{"v":1,"ts":1766500000,"buckets":{"gemini:5h":{"g":"Gemini","w":"5h","r":NaN}}}',
+                    '{"v":1,"ts":1766500000,"buckets":{"gemini:5h":{"g":"Gemini","w":"5h","r":Infinity}}}',
+                ])
+                self.assertEqual(parsed_bad, [])
+            finally:
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                module._GDRIVE_BIN_CACHE = (None, 0.0, (None, "missing"))
+                module._PEER_DISK_STORAGE_CACHE = (None, (0, 0, []))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
+
+    def test_round8_mcp_magpie_boot_and_sync_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "ANTIGRAVITY_DATA_ROOT": str(root / "data"),
+                "ANTIGRAVITY_BRAIN_ROOT": str(root / "data" / "brain"),
+                "ANTIGRAVITY_USAGE_CACHE_DIR": str(root / "cache"),
+                "ANTIGRAVITY_USAGE_SETTINGS_PATH": str(root / "settings.json"),
+            }
+            (root / "home").mkdir()
+            (root / "data" / "brain").mkdir(parents=True)
+
+            # 1. [P1-M1, P3-M1] magpie/index.mjs concurrent stop() + plugin.server() returns fresh healthy s2,
+            #    and service.mjs enforces exact application/json MIME essence
+            magpie_r8_js = r"""
+import assert from "node:assert/strict";
+import http from "node:http";
+import plugin from "./magpie/index.mjs";
+
+const getFreePort = async () => {
+  const s = http.createServer();
+  await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
+  const p = s.address().port;
+  await new Promise((resolve) => s.close(resolve));
+  return p;
+};
+
+const p1 = await getFreePort();
+const s1 = await plugin.server(null, { port: p1 });
+// Call s1.stop() WITHOUT awaiting and immediately request plugin.server()!
+const stopP = s1.stop();
+const p2 = await getFreePort();
+const s2 = await plugin.server(null, { port: p2 });
+await stopP;
+assert.notEqual(s1, s2, "Concurrent stop() + server() must return a fresh server instance!");
+try {
+  const health = await fetch(`http://127.0.0.1:${s2.port}/api/health`);
+  assert.equal(health.status, 200);
+  // [P3-M1] Strict MIME essence check rejects text/plain; x=application/json with 415
+  const badMime = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain; x=application/json" },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(badMime.status, 415);
+  const okMime = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(okMime.status, 200);
+} finally {
+  await s2.stop();
+}
+console.log("MAGPIE_R8_OK");
+"""
+            res = subprocess.run(
+                ["node", "--input-type=module", "-e", magpie_r8_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, f"Magpie R8 check failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("MAGPIE_R8_OK", res.stdout)
+
+            # 2. [P2-M2, P3-M5] boot.js handles sync throw in options.get() & rejects non-loopback service URL
+            boot_js_test = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const src = fs.readFileSync("./magpie/page/boot.js", "utf8");
+const runBoot = (magpieObj) => new Promise((resolve) => {
+  const ctx = vm.createContext({
+    URL,
+    Promise,
+    Number,
+    String,
+    setTimeout,
+    navigator: { language: "en-US" },
+    location: { href: "http://127.0.0.1:3498/boot.html", replace: (u) => resolve(u) },
+    window: { magpie: magpieObj },
+  });
+  vm.runInContext(src, ctx);
+});
+
+const u1 = await runBoot({
+  ready: Promise.resolve({ lang: "zh-CN", theme: "dark" }),
+  options: { get() { throw new Error("sync boom"); } },
+  service: "https://evil.example.com/phish",
+});
+assert.equal(u1, "http://127.0.0.1:3498/?lang=zh&theme=dark");
+
+const u2 = await runBoot({
+  ready: Promise.resolve({ lang: "en", theme: "light" }),
+  options: { get: () => Promise.resolve({ port: 4567 }) },
+  service: "http://localhost:4567/app/",
+});
+assert.equal(u2, "http://localhost:4567/app/?lang=en&theme=light");
+console.log("BOOT_R8_OK");
+"""
+            res_boot = subprocess.run(
+                ["node", "--input-type=module", "-e", boot_js_test],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_boot.returncode, 0, f"boot.js check failed:\nSTDOUT:\n{res_boot.stdout}\nSTDERR:\n{res_boot.stderr}")
+            self.assertIn("BOOT_R8_OK", res_boot.stdout)
+
+            # 3. [P3-M2] sync_installed_plugin.mjs refuses symlink pointing to repo ROOT
+            sym_target = root / "self_symlink"
+            os.symlink(str(ROOT), str(sym_target))
+            res_sym = subprocess.run(
+                ["node", str(ROOT / "scripts" / "sync_installed_plugin.mjs"), str(sym_target)],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertIn("Refusing to sync repository onto itself", res_sym.stderr)
 
 
 if __name__ == "__main__":

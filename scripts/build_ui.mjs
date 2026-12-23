@@ -52,8 +52,8 @@ async function build() {
     write: false,
     nodePaths: [path.join(UI_DIR, "node_modules")],
   });
-  const mcpJs = mcpBundle.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
-  const mcpCss = css.replace(/<\/style>/gi, "<\\/style>");
+  const mcpJs = mcpBundle.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+  const mcpCss = css.replace(/<\/style/gi, "<\\/style");
 
   const mcpHtml = `<!doctype html>
 <html lang="zh-CN">

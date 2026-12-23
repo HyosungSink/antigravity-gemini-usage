@@ -6,6 +6,20 @@
 
 ## [1.1.0] - 2026-12-20 ~ 2026-12-23
 
+### 2026-12-23 · 第 8 轮全栈深度审计修复（49 项）、`series`/对账容量收敛与按日分片跨版本保护
+- **跨栈容量收敛（防击穿 MCP 750 KiB / 1 MiB 轨迹上限）**
+  - `_build_series()` 在请求量 `> 4,000` 条（如多周 `all` 视图）时按 `(时间槽, 模型)` 自动聚合输出带 `rc`（每桶请求数）的列式数组（保留 `mode: "per_request"` 与 100% 精确累计 Token/费用/请求数），将实盘 `all` 负载从 `702.8 KB` 长期收敛至 `~220 KB` 以下；MCP `show_gemini_usage` 超限二阶/三阶压缩升级为真实 `compactSeries()` 降采样；
+  - `build_reconciliation()` 对连续平直内部采样点（如 0 消耗的 `claude_gpt` 窗口）进行无损压缩，并对早期校准段收紧展开子行上限，大幅压降多周对账体积；
+- **云盘同步数据安全、跨版本兼容与 85s 预算断点续传**
+  - Step 3b `mutate trash` 严格限定为**仅回收已被本机新分片取代的旧分片**（绝不删除本地缺失的历史归档分片，且 `load_errors > 0` 时完全跳过回收）；检测到仍有旧版对端（清单无 `"shards"` 字段）时自动暂缓回收当月 `YYYY-MM` 分片并在前端展示温和升级提示；
+  - 新增 `85s` 同步时间预算、每 5 次操作中途检查点落盘与 Step 3b 429/401 遇错即停（单次上限 8 片），彻底消除首次迁移/跨月归并超时重传死循环；
+  - 补全 Go 传输层瞬时错误（`context deadline exceeded`、`connection refused`、`http2: server sent goaway` 等）识别，仅在明确 `404`/`notFound` 时清理 `folder_id` 与哈希缓存；Step 4 按 `usage_` → `quota_` → `device_` 顺序拉取防止水位倒挂；`_load_peer_sync_files` 按对端清单 `"shards"` 仲裁月/日分片重叠；流量日志裁剪引入 5 天迟滞阈值避免每日全量重写，`span_days_cal` 改用连续跨度消除 24h01m 处 -50% 悬崖，额度历史台账增加 90 天 / 8,000 条留存上限，补齐 `NaN`/`Infinity` 与 `BrokenPipeError` 防护；
+- **对账精度与一致性加固**
+  - 将零调用原位副本抖动（`idle_jitter_ids`）前置过滤并统一作用于 Pass 1（`intervals`）、Pass 2（`episodes`/`sub_intervals`）与曲线图，修复 Pass 1 `plateau_anchor` 与 Pass 2 `ep_start_idx` 在瞬时抖动回弹后卡死低点的问题；消除 0 秒 `start_ts == end_ts` 尾部子行与 `-0.0`、禁止 `<0.05%` 尾差跨 `rebound` 错误折叠；加强慢时钟对端队尾拦截与跨多窗休眠取整容差；未计价校准段回退暂估 `$/1%`；
+- **MCP / Magpie / Boot / 构建与前端 UI 加固**
+  - 修复 `magpie/index.mjs` 并发 `stop()` + `plugin.server()` 返回垂死实例的竞态、`queryQuota`/`runDriveSync` 强刷新衔接误吞与超时翻倍、服务关闭时强杀子进程并结算在途 Promise/清理定时器杜绝幽灵复活；修复多字节 UTF-8 `StringDecoder`、尾保留 8 KB `stderr` 环与 8 MB `stdout` 上限；`boot.js` 同步异常隔离与回环主机校验；`service.mjs` 精确 MIME essence 校验与 SSR 转义缓存；`sync_installed_plugin.mjs` 符号链接自拷贝防护与前置源文件校验；
+  - 修复前端 `flushPendingBlurCommit` 异步切页劫持/重复查询/双击同步重入、`#usage-search` IME 上屏清空与状态卡死、在途服务端筛选清空卡死、流量页首屏加载失败伪造全 0、`updateSettings` / 2.2s 徽章打断设置页输入、`adoptDriveSyncStatus` 跨午夜与配置重置漏更新、并发保存丢重载、`hexToRgba` 宿主 `rgb()`/`rgba()` 退化、`setData` 忽略活动页签与 `mcp-entry.js` 残留旧参数、对账同步按钮禁用态、按日分片表折叠与 `+N` 溢出标签、多指并发拖拽、`destroy()` 彻底失效、380px 窄栏滚动、输入框聚焦环及云朵图标脉冲动画。
+
 ### 2026-12-23 · 第 7 轮全栈审计修复、当月按日活跃分片（上传带宽直降 10×–30×）与按需流量加载
 - **当月按日活跃分片 + 历史月归并（`usage_<dev>_YYYY-MM-DD.jsonl.gz`）**
   - 针对实盘遥测中「当月整月分片重复重传占总上传带宽 94.6%」的问题，保留历史月份（上月及更早）冻结为月分片 `usage_<dev>_YYYY-MM.jsonl.gz`，将**当月活跃数据自动按 UTC 日分片**（`usage_<dev>_YYYY-MM-DD.jsonl.gz`，单日仅约 2–6 KB，跨天后昨日分片永久哈希跳过，跨月自动归并），并尽最大努力清理云端已被取代的本机旧分片（`gdrive mutate trash`）与过期状态键，把日常上传流量再压缩 **10×–30×**；

@@ -443,7 +443,7 @@ const I18N = {
       reconcileSettleLabel: "空白沉降静默阈值",
       reconcileSettleDesc: "所有已同步设备连续无调用达到该时长后，才将此时额度快照视为已沉降的空白边界，用于夹逼校准并吸收官方计费延时（默认 10 分钟）",
       driveSyncLabel: "Google Drive 多设备云同步",
-      driveSyncDesc: "通过官方 gdrive 插件 CLI 仅同步计量元数据（时间戳、模型、Token、估算费用、额度快照），绝不上传任何对话正文或提示词；按设备与月份分片写入，零冲突合并",
+      driveSyncDesc: "通过官方 gdrive 插件 CLI 仅同步计量元数据（时间戳、模型、Token、估算费用、额度快照），绝不上传任何对话正文或提示词；活跃月份按日分片增量上传、历史月份自动按月归并，零冲突合并",
       driveFolderLabel: "云盘同步目录",
       driveFolderDesc: "所有设备共用同一个 Google Drive 文件夹名（默认 AntigravityGeminiUsage）",
       driveIntervalLabel: "自动同步间隔",
@@ -555,6 +555,9 @@ const I18N = {
       fileUsageTag: (m, sz) => `${m || "用量"} ${sz}`,
       fileQuotaTag: (sz) => `额度 ${sz}`,
       fileManifestTag: (sz) => `清单 ${sz}`,
+      showAllShards: (n) => `展开全部 ${n} 个分片`,
+      collapseShards: "收起分片",
+      legacyPeersNote: (peers) => `提示：同伴设备 ${peers.join("、")} 尚未升级至支持按日分片的新版插件；为避免对端数据断档，本机已暂缓清理当月旧按月分片。建议尽快更新该设备插件。`,
       showAllLog: (n) => `展开全部 ${n} 条记录`,
       collapseLog: "收起记录",
     },
@@ -867,7 +870,7 @@ const I18N = {
       reconcileSettleLabel: "Idle calibration window",
       reconcileSettleDesc: "Minimum all-device quiet period before treating a quota snapshot as a settled boundary to absorb server billing lag (default 10m)",
       driveSyncLabel: "Google Drive multi-device sync",
-      driveSyncDesc: "Uses the official gdrive CLI to sync strictly metering metadata (timestamps, models, tokens, cost, quota snapshots — zero prompt/response text) in conflict-free per-device monthly shards",
+      driveSyncDesc: "Uses the official gdrive CLI to sync strictly metering metadata (timestamps, models, tokens, cost, quota snapshots — zero prompt/response text) in conflict-free per-device daily active shards & monthly archives",
       driveFolderLabel: "Drive folder name",
       driveFolderDesc: "Shared Google Drive folder used by all your machines (default: AntigravityGeminiUsage)",
       driveIntervalLabel: "Auto-sync interval",
@@ -979,6 +982,9 @@ const I18N = {
       fileUsageTag: (m, sz) => `${m || "usage"} ${sz}`,
       fileQuotaTag: (sz) => `quota ${sz}`,
       fileManifestTag: (sz) => `manifest ${sz}`,
+      showAllShards: (n) => `Show all ${n} shards`,
+      collapseShards: "Show fewer",
+      legacyPeersNote: (peers) => `Note: Peer device(s) ${peers.join(", ")} are still on an older plugin version without daily-shard support. Keeping this month's legacy monthly shard until they update.`,
       showAllLog: (n) => `Show all ${n} runs`,
       collapseLog: "Show fewer",
     },
@@ -1161,15 +1167,65 @@ function computeNiceYAxis(rawMax, { integerOnly = false, fixedTicks = null } = {
   return best ? { yMax: best.yMax, yTicks: best.yTicks } : { yMax: target, yTicks: defaultTicks };
 }
 
+const _colorRgbCache = new Map();
+let _colorProbeCtx = null;
+
+function parseCssColorRgb(colorStr) {
+  const raw = String(colorStr || "").trim();
+  if (!raw) return null;
+  if (_colorRgbCache.has(raw)) return _colorRgbCache.get(raw);
+  let rgb = null;
+  if (raw.startsWith("#")) {
+    const clean = raw.slice(1);
+    if (clean.length === 3 || clean.length === 4) {
+      const r = parseInt(clean[0] + clean[0], 16);
+      const g = parseInt(clean[1] + clean[1], 16);
+      const b = parseInt(clean[2] + clean[2], 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) rgb = [r, g, b];
+    } else if (clean.length === 6 || clean.length === 8) {
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) rgb = [r, g, b];
+    }
+  } else {
+    const m = /^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)/i.exec(raw);
+    if (m) {
+      const ch = (tok) => (tok.endsWith("%") ? Math.round((parseFloat(tok) / 100) * 255) : Math.round(parseFloat(tok)));
+      const r = ch(m[1]);
+      const g = ch(m[2]);
+      const b = ch(m[3]);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        rgb = [Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b))];
+      }
+    } else if (typeof document !== "undefined") {
+      try {
+        if (!_colorProbeCtx) {
+          const c = document.createElement("canvas");
+          c.width = 1;
+          c.height = 1;
+          _colorProbeCtx = c.getContext("2d", { willReadFrequently: true });
+        }
+        if (_colorProbeCtx) {
+          _colorProbeCtx.clearRect(0, 0, 1, 1);
+          _colorProbeCtx.fillStyle = "rgba(0,0,0,0)";
+          _colorProbeCtx.fillStyle = raw;
+          _colorProbeCtx.fillRect(0, 0, 1, 1);
+          const px = _colorProbeCtx.getImageData(0, 0, 1, 1).data;
+          if (px && px[3] > 0) rgb = [px[0], px[1], px[2]];
+        }
+      } catch {}
+    }
+  }
+  if (_colorRgbCache.size >= 128) _colorRgbCache.clear();
+  _colorRgbCache.set(raw, rgb);
+  return rgb;
+}
+
 function hexToRgba(hex, alpha) {
-  const clean = String(hex || "#4f46e5").replace("#", "");
-  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
-  const num = parseInt(full, 16);
-  if (Number.isNaN(num)) return `rgba(79, 70, 229, ${alpha})`;
-  const r = (num >> 16) & 255;
-  const g = (num >> 8) & 255;
-  const b = num & 255;
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  const rgb = parseCssColorRgb(hex || "#4f46e5");
+  if (!rgb) return `rgba(79, 70, 229, ${alpha})`;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
 }
 
 /** Decode compact columnar per-request series into TypedArrays once per payload (~0.2ms for 5k points). */
@@ -1184,6 +1240,7 @@ function decodeSeries(raw) {
   const tfRaw = raw.tf || [];
   const durRaw = raw.dur || [];
   const chRaw = raw.ch || [];
+  const rcRaw = Array.isArray(raw.rc) ? raw.rc : null;
   const ts = new Float64Array(n);
   const m = new Uint16Array(n);
   const tok = new Float64Array(n);
@@ -1192,6 +1249,7 @@ function decodeSeries(raw) {
   const tf = new Float64Array(n);
   const dur = new Float64Array(n);
   const ch = new Float64Array(n);
+  const rc = rcRaw ? new Uint32Array(n) : null;
   let cur = Number(raw.t0) || 0;
   for (let i = 0; i < n; i++) {
     cur += Number(dt[i]) || 0;
@@ -1209,8 +1267,23 @@ function decodeSeries(raw) {
     const hRaw = chRaw[i];
     const h = hRaw != null ? Number(hRaw) : NaN;
     ch[i] = Number.isFinite(h) && h >= 0 ? h / 100 : NaN;
+    if (rc) rc[i] = Math.max(1, Number(rcRaw[i]) || 1);
   }
-  return { models: raw.models || [], n, ts, m, tok, cost, sp, tf, dur, ch };
+  return {
+    models: raw.models || [],
+    n,
+    rawCount: Number(raw.raw_count) || n,
+    bucketed: Boolean(raw.bucketed),
+    ts,
+    m,
+    tok,
+    cost,
+    sp,
+    tf,
+    dur,
+    ch,
+    rc,
+  };
 }
 
 /** Pixel-exact min-max decimation on precomputed pixel X coords: preserves 100% of peaks/valleys. */
@@ -1442,6 +1515,7 @@ export function createUsageDashboard(mount, adapter) {
     expandedIntervalKey: null,
     settingsSubTab: "display",
     trafficDays: 14,
+    trafficShardsExpanded: false,
     trafficLogExpanded: false,
     data: null,
     quota: null,
@@ -1461,11 +1535,15 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   let fetchSeq = 0;
+  let navSeq = 0;
   let quotaFetchSeq = 0;
   let quotaBootSynced = false;
   let syncFetchSeq = 0;
+  let syncClickPending = false;
   let driveSyncAutoAttempted = false;
   let saveSeq = 0;
+  let pendingSettingsReload = false;
+  let destroyed = false;
   let savedBadgeTimer = null;
   let pageFetchTimer = null;
   let autoRefreshTimer = null;
@@ -1487,6 +1565,7 @@ export function createUsageDashboard(mount, adapter) {
   let pendingQuotaViewReason = "quota";
   let lastValidReconcile = null;
   let reconcileStale = false;
+  let reconcileNeedsRefreshOnVisit = false;
   let inFlightIncludesReconcile = false;
   let lastValidTraffic = null;
   let trafficStale = false;
@@ -1521,7 +1600,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function drainDeferredUpdates() {
-    if (isPointerDown || reconDragActive || isEditableFocused()) return;
+    if (destroyed || isPointerDown || reconDragActive || isEditableFocused()) return;
     if (pendingForceReload && !state.loading && !silentRefreshInFlight && state.settingsSaveState !== "saving") {
       pendingForceReload = false;
       pendingQuotaViewUpdate = false;
@@ -1561,7 +1640,7 @@ export function createUsageDashboard(mount, adapter) {
           })
           .join(",")}`;
     const ds = data.drive_sync || {};
-    const dsSig = `${ds.status || ""}:${ds.last_sync_at || 0}:${ds.last_attempt_at || 0}:${ds.backoff_until || 0}:${ds.traffic?.totals?.sync_runs || 0}:${ds.traffic?.totals?.bytes_uploaded || 0}`;
+    const dsSig = `${ds.enabled ? 1 : 0}:${ds.folder_name || ""}:${ds.status || ""}:${ds.last_sync_at || 0}:${ds.last_attempt_at || 0}:${ds.backoff_until || 0}:${ds.traffic?.omitted ? 1 : 0}:${ds.traffic?.totals?.sync_runs || 0}:${ds.traffic?.totals?.bytes_uploaded || 0}:${ds.traffic?.windows?.today?.up_b || 0}:${(ds.legacy_peers || []).join(",")}`;
     const devSig = `${data.device || "all"}:${(data.devices || []).map((d) => `${d.device_id}:${d.device_name}:${d.records}`).join(",")}`;
     return [
       data.period || "",
@@ -1730,15 +1809,20 @@ export function createUsageDashboard(mount, adapter) {
     const cur = state.driveSync;
     const curTs = Number(cur?.last_attempt_at || cur?.last_sync_at || 0);
     const nextTs = Number(ds.last_attempt_at || ds.last_sync_at || 0);
-    const settingsReset = nextTs === 0 && Boolean(cur) && (cur.enabled !== ds.enabled || cur.folder_name !== ds.folder_name);
+    const settingsReset = Boolean(cur) && (cur.enabled !== ds.enabled || cur.folder_name !== ds.folder_name);
+    const trafficUpgrade =
+      Boolean(cur) &&
+      nextTs >= curTs &&
+      Boolean(ds.traffic) &&
+      !ds.traffic.omitted;
     const sameTsUpgrade =
       Boolean(cur) &&
       nextTs === curTs &&
       (cur.status !== ds.status ||
         cur.enabled !== ds.enabled ||
         cur.folder_name !== ds.folder_name ||
-        (Boolean(cur.traffic?.omitted) && Boolean(ds.traffic) && !ds.traffic.omitted));
-    if (!cur || nextTs > curTs || sameTsUpgrade || settingsReset) {
+        JSON.stringify(cur.legacy_peers || []) !== JSON.stringify(ds.legacy_peers || []));
+    if (!cur || nextTs > curTs || sameTsUpgrade || trafficUpgrade || settingsReset) {
       let nextDs = ds;
       if (ds.traffic && !ds.traffic.omitted) {
         lastValidTraffic = ds.traffic;
@@ -1845,7 +1929,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   async function refreshQuota({ force = false } = {}) {
-    if (!adapter.fetchQuota || !state.settings.show_server_quota) return;
+    if (destroyed || !adapter.fetchQuota || !state.settings.show_server_quota) return;
     if (state.quotaLoading && !force) return;
     const seq = ++quotaFetchSeq;
     const prevFp = quotaBucketFingerprint(state.quota);
@@ -1881,7 +1965,10 @@ export function createUsageDashboard(mount, adapter) {
         }
         const nextFp = quotaBucketFingerprint(res);
         if (res.status === "ok") {
-          reconcileStale = true;
+          reconcileNeedsRefreshOnVisit = true;
+          if (force || nextFp !== prevFp) {
+            reconcileStale = true;
+          }
           if (force || nextFp !== prevFp || state.activeTab === "reconcile") {
             shouldReloadReport = true;
           }
@@ -1944,7 +2031,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   async function triggerDriveSync({ force = false } = {}) {
-    if (!adapter.syncDrive) return;
+    if (destroyed || !adapter.syncDrive) return;
     if (state.driveSyncLoading && !force) return;
     const seq = ++syncFetchSeq;
     driveSyncAutoAttempted = true;
@@ -2066,7 +2153,29 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  function buildSettingsSaveBadgeInnerHtml() {
+    const st = t().settings;
+    if (state.settingsSaveState === "saving") {
+      return `<span class="saved-badge saving">${esc(st.saving)}</span>`;
+    }
+    if (state.settingsSaveState === "saved") {
+      return `<span class="saved-badge saved">${ICONS.check}<span>${esc(st.saved)}</span></span>`;
+    }
+    if (state.settingsSaveState === "error") {
+      return `<span class="saved-badge error" title="${esc(state.settingsSaveError)}">${esc(st.saveError)}</span>`;
+    }
+    return "";
+  }
+
+  function updateSettingsSaveBadgeInPlace() {
+    const slot = mount.querySelector("#settings-save-badge");
+    if (!slot) return false;
+    slot.innerHTML = buildSettingsSaveBadgeInnerHtml();
+    return true;
+  }
+
   async function updateSettings(patch, { reset = false } = {}) {
+    if (destroyed) return;
     let effectivePatch = patch || {};
     if (!reset && pendingBlurCommit && pendingBlurCommit.patch) {
       effectivePatch = { ...pendingBlurCommit.patch, ...effectivePatch };
@@ -2083,6 +2192,9 @@ export function createUsageDashboard(mount, adapter) {
       optimistic.drive_sync_enabled !== prev.drive_sync_enabled ||
       optimistic.reconcile_settle_sec !== prev.reconcile_settle_sec
     );
+    if (needsDataReload) {
+      pendingSettingsReload = true;
+    }
     applySettingsToRuntime(optimistic, { isHydration: false });
     if (rowsChanged) {
       state.page = 1;
@@ -2104,9 +2216,12 @@ export function createUsageDashboard(mount, adapter) {
 
     if (!adapter.saveSettings) {
       savedBadgeTimer = setTimeout(() => {
+        if (destroyed) return;
         if (state.settingsSaveState === "saved") {
           state.settingsSaveState = "";
-          if (state.activeTab === "settings") render();
+          if (state.activeTab === "settings" && !updateSettingsSaveBadgeInPlace() && !isEditableFocused()) {
+            render();
+          }
         }
       }, 2000);
       return;
@@ -2117,7 +2232,7 @@ export function createUsageDashboard(mount, adapter) {
       // Send full optimistic snapshot on non-reset saves (omitting read-only device_id) so concurrent edits never lose earlier fields
       const { device_id: _omitDevId, ...savePayload } = optimistic;
       const saved = await adapter.saveSettings(reset ? { reset: true } : savePayload);
-      if (seq !== saveSeq) return;
+      if (destroyed || seq !== saveSeq) return;
       let changedFromOptimistic = false;
       if (saved && typeof saved === "object") {
         const sanitized = sanitizeSettings(saved);
@@ -2126,11 +2241,16 @@ export function createUsageDashboard(mount, adapter) {
         if (state.data) state.data.settings = { ...state.settings };
       }
       state.settingsSaveState = "saved";
-      if (state.activeTab === "settings" || changedFromOptimistic) {
+      if (changedFromOptimistic && !isEditableFocused()) {
+        render();
+      } else if (state.activeTab === "settings" && !updateSettingsSaveBadgeInPlace() && !isEditableFocused()) {
         render();
       }
-      if (needsDataReload && state.data) {
+      const doReload = pendingSettingsReload;
+      pendingSettingsReload = false;
+      if (doReload && state.data) {
         reconcileStale = true;
+        reconcileNeedsRefreshOnVisit = true;
         trafficStale = true;
         pendingForceReload = false;
         void refresh({ keepScroll: true, silent: true, forceReload: true });
@@ -2138,16 +2258,22 @@ export function createUsageDashboard(mount, adapter) {
         drainDeferredUpdates();
       }
       savedBadgeTimer = setTimeout(() => {
+        if (destroyed) return;
         if (seq === saveSeq && state.settingsSaveState === "saved") {
           state.settingsSaveState = "";
-          if (state.activeTab === "settings") render();
+          if (state.activeTab === "settings" && !updateSettingsSaveBadgeInPlace() && !isEditableFocused()) {
+            render();
+          }
         }
       }, 2200);
     } catch (err) {
-      if (seq !== saveSeq) return;
+      if (destroyed || seq !== saveSeq) return;
+      pendingSettingsReload = false;
       state.settingsSaveState = "error";
       state.settingsSaveError = err?.message || String(err);
-      if (state.activeTab === "settings") render();
+      if (state.activeTab === "settings" && !updateSettingsSaveBadgeInPlace() && !isEditableFocused()) {
+        render();
+      }
       drainDeferredUpdates();
     }
   }
@@ -2443,6 +2569,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   async function refresh({ keepScroll = true, silent = false, forceReload = false } = {}) {
+    if (destroyed) return;
     if (silent) {
       if (!canRunSilentRefresh({ forceReload })) {
         if (forceReload) {
@@ -2488,10 +2615,11 @@ export function createUsageDashboard(mount, adapter) {
         includeTraffic: wantTraffic,
         bypassCache: Boolean(forceReload || !silent),
       });
-      if (seq !== fetchSeq) return;
+      if (destroyed || seq !== fetchSeq) return;
       if (data.reconciliation && !data.reconciliation.omitted) {
         lastValidReconcile = data.reconciliation;
         reconcileStale = false;
+        reconcileNeedsRefreshOnVisit = false;
       }
       if (data.drive_sync?.traffic && !data.drive_sync.traffic.omitted) {
         lastValidTraffic = data.drive_sync.traffic;
@@ -2549,6 +2677,10 @@ export function createUsageDashboard(mount, adapter) {
       if (state.page !== pgCheck.page) {
         state.page = pgCheck.page;
       }
+      if (state.activeTab === "requests" && pgCheck.pendingFilter) {
+        void refresh({ keepScroll });
+        return;
+      }
       if (pgCheck.needsPageFetch) {
         const win = alignedPageWindow(pgCheck.sliceStart, pgCheck.pageSize);
         if (win.offset !== state.fetchOffset || win.limit !== state.fetchLimit) {
@@ -2570,7 +2702,7 @@ export function createUsageDashboard(mount, adapter) {
       scheduleAutoRefresh();
       scheduleMultiDeviceTimer();
     } catch (err) {
-      if (seq !== fetchSeq) return;
+      if (destroyed || seq !== fetchSeq) return;
       if (silent) {
         silentRefreshInFlight = false;
         scheduleAutoRefresh();
@@ -2586,7 +2718,7 @@ export function createUsageDashboard(mount, adapter) {
         inFlightIncludesTraffic = false;
         if (silent) silentRefreshInFlight = false;
       }
-      if (pendingForceReload && !state.loading && !silentRefreshInFlight && seq === fetchSeq) {
+      if (!destroyed && pendingForceReload && !state.loading && !silentRefreshInFlight && seq === fetchSeq) {
         pendingForceReload = false;
         void refresh({ keepScroll: true, silent: true, forceReload: true });
       }
@@ -2594,7 +2726,7 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function setData(data, latencyMs = null) {
-    if (!data) return;
+    if (destroyed || !data) return;
     fetchSeq++;
     silentRefreshInFlight = false;
     inFlightIncludesReconcile = false;
@@ -2603,6 +2735,7 @@ export function createUsageDashboard(mount, adapter) {
     if (data.reconciliation && !data.reconciliation.omitted) {
       lastValidReconcile = data.reconciliation;
       reconcileStale = false;
+      reconcileNeedsRefreshOnVisit = false;
     }
     if (data.drive_sync?.traffic && !data.drive_sync.traffic.omitted) {
       lastValidTraffic = data.drive_sync.traffic;
@@ -2632,6 +2765,16 @@ export function createUsageDashboard(mount, adapter) {
       const win = alignedPageWindow(pgCheck.sliceStart, pgCheck.pageSize);
       state.fetchOffset = win.offset;
       state.fetchLimit = win.limit;
+      state.loading = true;
+      render();
+      void refresh({ keepScroll: true });
+      return;
+    }
+    const needActiveTabFetch =
+      (state.activeTab === "requests" && pgCheck.pendingFilter) ||
+      (state.activeTab === "reconcile" && Boolean(data.reconciliation?.omitted)) ||
+      (state.activeTab === "settings" && state.settingsSubTab === "traffic" && Boolean(data.drive_sync?.traffic?.omitted));
+    if (needActiveTabFetch) {
       state.loading = true;
       render();
       void refresh({ keepScroll: true });
@@ -3543,14 +3686,16 @@ export function createUsageDashboard(mount, adapter) {
       bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], incs2: [], toks: [] });
     }
 
+    let visibleReqTotal = 0;
     for (let i = 0; i < decoded.n; i++) {
       const mi = decoded.m[i];
       if (!allowedSet.has(mi)) continue;
+      const ptRc = decoded.rc ? decoded.rc[i] : 1;
       let val;
       let val2 = NaN;
       if (metric === "tokens") val = decoded.tok[i];
       else if (metric === "cost") val = decoded.cost[i];
-      else if (metric === "requests") val = 1;
+      else if (metric === "requests") val = ptRc;
       else if (metric === "cache_hit") val = decoded.ch[i];
       else if (metric === "speed") val = decoded.sp[i];
       else if (isDualLatency) {
@@ -3569,6 +3714,7 @@ export function createUsageDashboard(mount, adapter) {
         if ((metric === "speed" || metric === "ttft_ms") && val <= 0) continue;
       }
 
+      visibleReqTotal += ptRc;
       const tMs = decoded.ts[i];
       const gIdx = globalTsList.length;
       globalTsList.push(tMs);
@@ -3676,8 +3822,8 @@ export function createUsageDashboard(mount, adapter) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
       if (metric === "speed" || metric === "ttft_ms") modeLabel = tr.badgeTimed(M);
-      else if (metric === "requests") modeLabel = tr.badgeReqs(M);
-      else modeLabel = tr.badgePoints(M);
+      else if (metric === "requests") modeLabel = tr.badgeReqs(visibleReqTotal);
+      else modeLabel = tr.badgePoints(decoded.bucketed ? visibleReqTotal : M);
       pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)}`;
     }
 
@@ -5033,7 +5179,7 @@ export function createUsageDashboard(mount, adapter) {
     const cal = active.calibration_summary || {};
     const calMode = cal.mode || (active.avg_cost_per_pct != null ? "provisional" : "empty");
     const effCppRaw = calMode === "calibrated"
-      ? cal.calibrated_avg_cost_per_pct
+      ? (cal.calibrated_avg_cost_per_pct ?? cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct)
       : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
     const effCpp = effCppRaw != null && Number(effCppRaw) > 0 ? Number(effCppRaw) : null;
 
@@ -5041,9 +5187,8 @@ export function createUsageDashboard(mount, adapter) {
       .filter((ep) => ep.requests > 0 && Number(ep.drop_pct || 0) >= 0.05 && ep.cost_per_pct != null && Number(ep.cost_per_pct) > 0 && Number(ep.cost || 0) > 0)
       .sort((a, b) => Number(a.end_ts) - Number(b.end_ts));
     const isCalEp = (ep) => ep.calibration === "calibrated" || ep.calibration === "confirmed";
-    const lineEps = calMode === "calibrated"
-      ? pricedEpsAsc.filter(isCalEp)
-      : pricedEpsAsc;
+    const calLineEps = calMode === "calibrated" ? pricedEpsAsc.filter(isCalEp) : [];
+    const lineEps = calLineEps.length > 0 ? calLineEps : pricedEpsAsc;
 
     const fullQuotaLineRaw = [];
     let runCost = 0;
@@ -5162,8 +5307,9 @@ export function createUsageDashboard(mount, adapter) {
       })
       .join("");
 
+    const canSyncNow = Boolean(state.settings.drive_sync_enabled && ds.cli_available);
     const syncBtnHtml = adapter.syncDrive
-      ? `<button class="primary-btn recon-action-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading ? "disabled" : ""}>
+      ? `<button class="primary-btn recon-action-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading || !canSyncNow ? "disabled" : ""}>
            ${ICONS.cloud}<span>${esc(state.driveSyncLoading ? rc.syncing : rc.syncNow)}</span>
          </button>`
       : "";
@@ -5173,9 +5319,13 @@ export function createUsageDashboard(mount, adapter) {
          </button>`
       : "";
 
-    const alertHtml = showSyncAlert
-      ? `<div class="recon-sync-callout"${syncInfo.rawMessage ? ` title="${esc(syncInfo.rawMessage)}"` : ""}>${esc(syncInfo.text)}</div>`
+    const legacyPeers = Array.isArray(ds.legacy_peers) ? ds.legacy_peers.filter(Boolean) : [];
+    const legacyNoteHtml = legacyPeers.length > 0
+      ? `<div class="traffic-hero-note">${esc(tr.traffic.legacyPeersNote(legacyPeers))}</div>`
       : "";
+    const alertHtml = (showSyncAlert
+      ? `<div class="recon-sync-callout"${syncInfo.rawMessage ? ` title="${esc(syncInfo.rawMessage)}"` : ""}>${esc(syncInfo.text)}</div>`
+      : "") + legacyNoteHtml;
 
     let seriesSegHtml = "";
     let bodyHtml = "";
@@ -5244,7 +5394,7 @@ export function createUsageDashboard(mount, adapter) {
       const epTotalReqs = cal.total_requests ?? active.reconciled_requests ?? 0;
       const epTotalTok = cal.total_tokens ?? active.reconciled_tokens ?? 0;
       const effCpp = calMode === "calibrated"
-        ? cal.calibrated_avg_cost_per_pct
+        ? (cal.calibrated_avg_cost_per_pct ?? cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct)
         : (cal.provisional_avg_cost_per_pct ?? active.avg_cost_per_pct);
 
       const renderCalStatusPill = (ep) => {
@@ -6648,7 +6798,7 @@ export function createUsageDashboard(mount, adapter) {
       brushCanvas.ondblclick = () => resetZoomWindow();
 
       brushCanvas.onpointerdown = (ev) => {
-        if (ev.button !== 0) return;
+        if (ev.button !== 0 || reconDragActive) return;
         const box = brushCanvas.getBoundingClientRect();
         const downX = ev.clientX - box.left;
         if (downX < padL - 12 || downX > W - padR + 12) return;
@@ -6731,7 +6881,7 @@ export function createUsageDashboard(mount, adapter) {
               setZoomWindow(ns, ne);
             }
             if (canvas.isConnected) scheduleDrawView();
-            setTimeout(drainDeferredUpdates, 0);
+            setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
           }
         };
         const onUp = (me) => {
@@ -6809,7 +6959,7 @@ export function createUsageDashboard(mount, adapter) {
     };
 
     overlay.onpointerdown = (ev) => {
-      if (ev.button !== 0 || !canBrush) return;
+      if (ev.button !== 0 || !canBrush || reconDragActive) return;
       const box = overlay.getBoundingClientRect();
       const downX = ev.clientX - box.left;
       const downY = ev.clientY - box.top;
@@ -6859,7 +7009,7 @@ export function createUsageDashboard(mount, adapter) {
             setZoomWindow(tA, tB);
             if (canvas.isConnected) scheduleDrawView();
           }
-          setTimeout(drainDeferredUpdates, 0);
+          setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
         }
       };
       const onUp = (me) => {
@@ -7075,6 +7225,7 @@ export function createUsageDashboard(mount, adapter) {
     const localCloudBytes = Number(storage.local_cloud_bytes || 0);
     const peerCacheBytes = Number(storage.peer_cache_bytes || 0);
     const colonSep = state.lang === "zh" ? "：" : ": ";
+    const legacyPeers = Array.isArray(ds.legacy_peers) ? ds.legacy_peers.filter(Boolean) : [];
     const heroHtml = `
       <div class="card traffic-hero-card">
         <div class="traffic-hero-top">
@@ -7087,6 +7238,7 @@ export function createUsageDashboard(mount, adapter) {
           ${syncBtnHtml}
         </div>
         ${traffic.seeded_from_last_sync ? `<div class="traffic-hero-note">${esc(tf.seededNote)}</div>` : ""}
+        ${legacyPeers.length > 0 ? `<div class="traffic-hero-note">${esc(tf.legacyPeersNote(legacyPeers))}</div>` : ""}
       </div>`;
 
     if (waitingFirstTraffic) {
@@ -7096,6 +7248,20 @@ export function createUsageDashboard(mount, adapter) {
           <div class="skeleton-wrap">
             <div class="skel" style="height:98px"></div>
             <div class="skel" style="height:178px"></div>
+          </div>
+        </div>`;
+    }
+
+    if (rawTraffic.omitted && !lastValidTraffic && state.error) {
+      return `
+        <div class="traffic-stack">
+          ${heroHtml}
+          <div class="card traffic-empty-card">
+            <div class="traffic-empty-title">${esc(tr.loadFailed)}</div>
+            <div class="traffic-empty-desc">${esc(state.error)}</div>
+            <div class="traffic-empty-actions">
+              <button class="more-btn" type="button" data-action="refresh">${esc(tr.retry)}</button>
+            </div>
           </div>
         </div>`;
     }
@@ -7274,8 +7440,9 @@ export function createUsageDashboard(mount, adapter) {
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
     };
 
-    const shardRowsHtml = localShards.length
-      ? localShards.map((sh) => {
+    const visibleShards = state.trafficShardsExpanded ? localShards : localShards.slice(0, 10);
+    const shardRowsHtml = visibleShards.length
+      ? visibleShards.map((sh) => {
           const kindLabel = sh.kind === "usage"
             ? `${tf.kindUsage}${sh.month ? ` ${sh.month}` : ""}`
             : sh.kind === "quota"
@@ -7313,6 +7480,10 @@ export function createUsageDashboard(mount, adapter) {
         </div>`
       : "";
 
+    const shardsFootHtml = localShards.length > 10
+      ? `<div class="traffic-log-foot"><button class="more-btn" type="button" data-action="toggle-traffic-shards">${esc(state.trafficShardsExpanded ? tf.collapseShards : tf.showAllShards(localShards.length))}</button></div>`
+      : "";
+
     const shardsCardHtml = `
       <div class="card settings-card">
         <div class="traffic-section-head">
@@ -7337,6 +7508,7 @@ export function createUsageDashboard(mount, adapter) {
             <tbody>${shardRowsHtml}</tbody>
           </table>
         </div>
+        ${shardsFootHtml}
         ${peerStripHtml}
       </div>`;
 
@@ -7366,6 +7538,7 @@ export function createUsageDashboard(mount, adapter) {
           const files = Array.isArray(ev.files) ? ev.files : [];
           let detailHtml = "";
           if (files.length > 0) {
+            const omittedCount = Number(ev.files_omitted || Math.max(0, Number(ev.up_n || 0) - files.length));
             detailHtml = files.map((f) => {
               const sz = formatBytes(f.b || 0);
               const tag = f.k === "usage"
@@ -7376,7 +7549,7 @@ export function createUsageDashboard(mount, adapter) {
                     ? tf.fileManifestTag(sz)
                     : `${tf.kindOther} ${sz}`;
               return `<span class="traffic-file-tag num">${esc(tag)}</span>`;
-            }).join("");
+            }).join("") + (omittedCount > 0 ? `<span class="traffic-file-tag num">+${omittedCount}</span>` : "");
           } else if (ev.up_n === 0 && ev.up_skip_n > 0) {
             detailHtml = `<span style="color:var(--text-subtle);font-size:11px">${esc(tf.upSkippedAll(ev.up_skip_n))}</span>`;
           } else {
@@ -7456,14 +7629,7 @@ export function createUsageDashboard(mount, adapter) {
     const ds = state.driveSync || state.data?.drive_sync || {};
     const cumUpBytes = Number(ds.traffic?.totals?.bytes_uploaded || 0);
 
-    let saveBadgeHtml = "";
-    if (state.settingsSaveState === "saving") {
-      saveBadgeHtml = `<span class="saved-badge saving">${esc(st.saving)}</span>`;
-    } else if (state.settingsSaveState === "saved") {
-      saveBadgeHtml = `<span class="saved-badge saved">${ICONS.check}<span>${esc(st.saved)}</span></span>`;
-    } else if (state.settingsSaveState === "error") {
-      saveBadgeHtml = `<span class="saved-badge error" title="${esc(state.settingsSaveError)}">${esc(st.saveError)}</span>`;
-    }
+    const saveBadgeHtml = `<span id="settings-save-badge">${buildSettingsSaveBadgeInnerHtml()}</span>`;
 
     const showResetBtn = subTab === "display" || subTab === "sync" || subTab === "charts";
     const subnavHtml = `
@@ -7804,8 +7970,11 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function render() {
+    if (destroyed) return;
     cancelPendingChartWork({ abortDrag: true });
     hideTooltip();
+    searchComposing = false;
+    pendingSearchRender = false;
     const tr = t();
     if (!state.data) {
       if (state.error) {
@@ -8389,6 +8558,17 @@ export function createUsageDashboard(mount, adapter) {
     });
   }
 
+  function cancelObsoleteInflightFetch() {
+    if (state.loading || silentRefreshInFlight) {
+      fetchSeq++;
+      state.loading = false;
+      silentRefreshInFlight = false;
+      inFlightIncludesReconcile = false;
+      inFlightIncludesTraffic = false;
+      updateLoadingIndicator();
+    }
+  }
+
   function bindRequestsDynamicEvents(root) {
     if (!root) return;
     root.querySelectorAll("[data-clear]").forEach((btn) => {
@@ -8406,6 +8586,7 @@ export function createUsageDashboard(mount, adapter) {
             void refresh();
             return;
           }
+          cancelObsoleteInflightFetch();
         }
         if (which === "day") {
           clearDayFilter();
@@ -8492,9 +8673,15 @@ export function createUsageDashboard(mount, adapter) {
       btn.addEventListener("click", async () => {
         const next = btn.getAttribute("data-tab");
         if (next && next !== state.activeTab) {
+          const myNav = ++navSeq;
           await flushPendingBlurCommit();
+          if (destroyed || myNav !== navSeq || next === state.activeTab) return;
           const prevTab = state.activeTab;
           state.activeTab = next;
+          if (prevTab === "requests" && next !== "requests") {
+            searchComposing = false;
+            pendingSearchRender = false;
+          }
           if (next === "requests") {
             const pg = state.data ? computeRequestsPagination(state.data) : null;
             if (needsServerRefetch(state.data) || (pg && pg.needsPageFetch)) {
@@ -8517,10 +8704,11 @@ export function createUsageDashboard(mount, adapter) {
           if (next === "reconcile") {
             const needRecon =
               reconcileStale ||
+              reconcileNeedsRefreshOnVisit ||
               !state.data?.reconciliation ||
               Boolean(state.data.reconciliation.omitted) ||
               ((state.loading || silentRefreshInFlight) && !inFlightIncludesReconcile);
-            if (needRecon) {
+            if (needRecon && !(state.loading && inFlightIncludesReconcile)) {
               state.loading = true;
               render();
               window.scrollTo(0, 0);
@@ -8532,8 +8720,9 @@ export function createUsageDashboard(mount, adapter) {
             const needTraffic =
               !lastValidTraffic ||
               trafficStale ||
-              (Boolean((state.driveSync || state.data?.drive_sync)?.traffic?.omitted) && !inFlightIncludesTraffic);
-            if (needTraffic) {
+              Boolean((state.driveSync || state.data?.drive_sync)?.traffic?.omitted) ||
+              ((state.loading || silentRefreshInFlight) && !inFlightIncludesTraffic);
+            if (needTraffic && !(state.loading && inFlightIncludesTraffic)) {
               state.loading = true;
               render();
               window.scrollTo(0, 0);
@@ -8629,6 +8818,7 @@ export function createUsageDashboard(mount, adapter) {
           render();
           void refresh();
         } else {
+          cancelObsoleteInflightFetch();
           render();
         }
       });
@@ -8651,6 +8841,8 @@ export function createUsageDashboard(mount, adapter) {
             searchTimer = null;
             void refresh();
           }, 180);
+        } else {
+          cancelObsoleteInflightFetch();
         }
         updateRequestsTableInPlace();
       };
@@ -8659,9 +8851,31 @@ export function createUsageDashboard(mount, adapter) {
       });
       searchEl.addEventListener("compositionend", () => {
         searchComposing = false;
+        state.search = searchEl.value;
         if (pendingSearchRender) {
           pendingSearchRender = false;
+          state.page = 1;
+          state.fetchOffset = 0;
+          state.fetchLimit = defaultFetchLimit;
+          state.expandedKey = null;
+          clearTimeout(searchTimer);
+          searchTimer = null;
+          if (needsServerRefetch(state.data)) {
+            searchTimer = setTimeout(() => {
+              searchTimer = null;
+              void refresh();
+            }, 180);
+          } else {
+            cancelObsoleteInflightFetch();
+          }
           render();
+          const freshInput = mount.querySelector("#usage-search");
+          if (freshInput) {
+            freshInput.focus();
+            const pos = freshInput.value.length;
+            freshInput.setSelectionRange(pos, pos);
+          }
+          return;
         }
         applySearchInput();
       });
@@ -8670,7 +8884,7 @@ export function createUsageDashboard(mount, adapter) {
         applySearchInput();
       });
       searchEl.addEventListener("keydown", (ev) => {
-        if (ev.key === "Escape") searchEl.blur();
+        if (ev.key === "Escape" && !ev.isComposing && !searchComposing) searchEl.blur();
       });
     }
 
@@ -8747,9 +8961,22 @@ export function createUsageDashboard(mount, adapter) {
     mount.querySelectorAll("[data-action='sync-drive']").forEach((btn) => {
       btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        if (btn.disabled) return;
-        await flushPendingBlurCommit();
-        void triggerDriveSync({ force: true });
+        if (btn.disabled || state.driveSyncLoading || syncClickPending) return;
+        syncClickPending = true;
+        btn.disabled = true;
+        try {
+          await flushPendingBlurCommit();
+          if (destroyed || state.settingsSaveState === "error") return;
+          const dsCur = state.driveSync || state.data?.drive_sync || {};
+          if (!state.settings.drive_sync_enabled || !dsCur.cli_available) return;
+          void triggerDriveSync({ force: true });
+        } finally {
+          syncClickPending = false;
+          if (!destroyed && btn.isConnected && !state.driveSyncLoading) {
+            const dsCur = state.driveSync || state.data?.drive_sync || {};
+            btn.disabled = !(state.settings.drive_sync_enabled && dsCur.cli_available);
+          }
+        }
       });
     });
 
@@ -8792,15 +9019,19 @@ export function createUsageDashboard(mount, adapter) {
 
     const switchSettingsSubTab = async (tab, { focusAfter = false } = {}) => {
       if (!["display", "sync", "traffic", "charts", "about"].includes(tab) || tab === state.settingsSubTab) return;
+      const myNav = ++navSeq;
       hideTooltip();
-      state.settingsSubTab = tab;
       await flushPendingBlurCommit();
+      if (destroyed || myNav !== navSeq || state.activeTab !== "settings" || tab === state.settingsSubTab) return;
+      state.settingsSubTab = tab;
       if (tab === "traffic") {
+        const dsCur = state.driveSync || state.data?.drive_sync;
         const needTraffic =
           !lastValidTraffic ||
           trafficStale ||
-          (Boolean((state.driveSync || state.data?.drive_sync)?.traffic?.omitted) && !inFlightIncludesTraffic);
-        if (needTraffic) {
+          Boolean(dsCur?.traffic?.omitted) ||
+          ((state.loading || silentRefreshInFlight) && !inFlightIncludesTraffic);
+        if (needTraffic && !(state.loading && inFlightIncludesTraffic)) {
           state.loading = true;
           render();
           if (focusAfter) mount.querySelector(`[data-settings-subtab="${tab}"]`)?.focus();
@@ -8846,6 +9077,14 @@ export function createUsageDashboard(mount, adapter) {
         }
       });
     });
+
+    const toggleShardsBtn = mount.querySelector("[data-action='toggle-traffic-shards']");
+    if (toggleShardsBtn) {
+      toggleShardsBtn.addEventListener("click", () => {
+        state.trafficShardsExpanded = !state.trafficShardsExpanded;
+        render();
+      });
+    }
 
     const toggleLogBtn = mount.querySelector("[data-action='toggle-traffic-log']");
     if (toggleLogBtn) {
@@ -8952,9 +9191,9 @@ export function createUsageDashboard(mount, adapter) {
     if (!isPointerDown) return;
     isPointerDown = false;
     if (pendingBlurCommit) {
-      setTimeout(() => { void flushPendingBlurCommit(); }, 0);
+      setTimeout(() => { if (!destroyed) void flushPendingBlurCommit(); }, 0);
     }
-    setTimeout(drainDeferredUpdates, 0);
+    setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
   };
   const onWindowBlur = () => {
     const wasDown = isPointerDown;
@@ -8965,12 +9204,12 @@ export function createUsageDashboard(mount, adapter) {
       fn(true);
     }
     if (wasDown && pendingBlurCommit) {
-      setTimeout(() => { void flushPendingBlurCommit(); }, 0);
+      setTimeout(() => { if (!destroyed) void flushPendingBlurCommit(); }, 0);
     }
-    setTimeout(drainDeferredUpdates, 0);
+    setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
   };
   const onMountFocusOut = () => {
-    setTimeout(drainDeferredUpdates, 0);
+    setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
   };
   mount.addEventListener("pointerdown", onMountPointerDown, true);
   mount.addEventListener("focusout", onMountFocusOut, true);
@@ -9039,6 +9278,12 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function destroy() {
+    destroyed = true;
+    fetchSeq++;
+    navSeq++;
+    quotaFetchSeq++;
+    syncFetchSeq++;
+    saveSeq++;
     clearTimeout(savedBadgeTimer);
     clearTimeout(pageFetchTimer);
     clearTimeout(autoRefreshTimer);

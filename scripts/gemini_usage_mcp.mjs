@@ -5,6 +5,7 @@ import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import readline from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const REPORTER = path.join(ROOT, "skills", "antigravity-local-usage", "scripts", "gemini_usage.py");
@@ -35,18 +36,48 @@ let workerSeq = 0;
 let warmupStarted = false;
 let shuttingDown = false;
 let cacheEpoch = 0;
+let settingsEpoch = 0;
 let quotaProc = null;
 let quotaInflight = null;
 let quotaInflightForced = false;
+let quotaInflightStartedAt = 0;
+let quotaInflightEpoch = 0;
+let quotaInflightAbort = null;
 let syncProc = null;
 let syncInflight = null;
 let syncInflightForced = false;
+let syncInflightStartedAt = 0;
+let syncInflightEpoch = 0;
+let syncInflightAbort = null;
 const pending = new Map();
 const inflight = new Map();
 const microCache = new Map();
 const CACHE_TTL_MS = 1200;
 const MAX_CACHE_ENTRIES = 24;
 const TRAJECTORY_PAYLOAD_LIMIT_BYTES = 750 * 1024;
+const MAX_SUBPROC_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_SUBPROC_STDERR_BYTES = 8192;
+
+function pushTailBytes(chunks, state, buf, maxBytes) {
+  if (!buf.length) return;
+  if (buf.length >= maxBytes) {
+    chunks.length = 0;
+    chunks.push(buf.subarray(buf.length - maxBytes));
+    state.bytes = maxBytes;
+    return;
+  }
+  chunks.push(buf);
+  state.bytes += buf.length;
+  while (state.bytes > maxBytes && chunks.length > 0) {
+    const excess = state.bytes - maxBytes;
+    if (chunks[0].length <= excess) {
+      state.bytes -= chunks.shift().length;
+    } else {
+      chunks[0] = chunks[0].subarray(excess);
+      state.bytes -= excess;
+    }
+  }
+}
 
 function invalidateQueryCache() {
   cacheEpoch += 1;
@@ -109,7 +140,7 @@ function ensureWorker() {
     err.isShutdownError = true;
     throw err;
   }
-  if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
+  if (workerProc && !workerProc.killed && workerProc.exitCode === null && workerProc.signalCode === null) {
     return workerProc;
   }
   const proc = spawn("python3", [REPORTER, "--worker"], {
@@ -135,9 +166,10 @@ function ensureWorker() {
     }
   });
 
+  const stderrDecoder = new StringDecoder("utf8");
   let stderrBuf = "";
   proc.stderr.on("data", (chunk) => {
-    stderrBuf = (stderrBuf + String(chunk)).slice(-2048);
+    stderrBuf = (stderrBuf + stderrDecoder.write(chunk)).slice(-2048);
   });
 
   proc.stdin.on("error", (err) => {
@@ -153,6 +185,7 @@ function ensureWorker() {
   });
 
   proc.on("close", (code) => {
+    stderrBuf = (stderrBuf + stderrDecoder.end()).slice(-2048);
     if (workerProc === proc) workerProc = null;
     rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
   });
@@ -188,7 +221,7 @@ function shouldRecycleWorker(err) {
   if (!err || err.isWorkerAppError) return false;
   const failedProc = err.workerProc;
   if (!failedProc || workerProc !== failedProc) return false;
-  if (err.timedOut || failedProc.exitCode !== null || failedProc.killed) return true;
+  if (err.timedOut || failedProc.exitCode !== null || failedProc.signalCode !== null || failedProc.killed) return true;
   return ![...pending.values()].some((entry) => entry.proc === failedProc);
 }
 
@@ -275,28 +308,45 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
   return run;
 }
 
-function killProcTree(proc) {
-  if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) return;
+function killProcTree(proc, signal = "SIGTERM") {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
     try {
-      process.kill(-proc.pid, "SIGTERM");
+      process.kill(-proc.pid, signal);
       return;
     } catch {}
   }
-  try { proc.kill("SIGTERM"); } catch {}
+  try { proc.kill(signal); } catch {}
 }
 
-function stopQuotaProc(targetProc = quotaProc) {
+function terminateProcTree(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  killProcTree(proc, "SIGTERM");
+  const killTimer = setTimeout(() => {
+    killProcTree(proc, "SIGKILL");
+  }, 1500);
+  if (typeof killTimer.unref === "function") killTimer.unref();
+  proc.once("exit", () => clearTimeout(killTimer));
+}
+
+function stopQuotaProc(targetProc = quotaProc, reasonErr = null) {
   if (!targetProc) return;
-  killProcTree(targetProc);
+  const abortFn = quotaProc === targetProc ? quotaInflightAbort : null;
   if (quotaProc === targetProc) {
     quotaProc = null;
+    quotaInflightAbort = null;
+  }
+  terminateProcTree(targetProc);
+  if (reasonErr && abortFn) {
+    abortFn(reasonErr);
   }
 }
 
 function queryQuota({ force = false, activitySig = "" } = {}) {
   if (shuttingDown) {
-    return Promise.reject(new Error("usage server is shutting down"));
+    const err = new Error("usage server is shutting down");
+    err.isShutdownError = true;
+    return Promise.reject(err);
   }
   const forced = Boolean(force);
   if (quotaInflight) {
@@ -304,14 +354,41 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
       return quotaInflight;
     }
     const prev = quotaInflight;
-    return prev.catch(() => null).then((res) => {
-      if (shuttingDown) throw new Error("usage server is shutting down");
-      const age = res && res.fetched_at ? (Date.now() / 1000 - Number(res.fetched_at)) : Infinity;
-      if (res && res.status === "ok" && age >= -5 && age < 15) {
-        return res;
+    const prevStartedAt = quotaInflightStartedAt;
+    const prevEpoch = quotaInflightEpoch;
+    return prev.then(
+      (res) => {
+        if (shuttingDown) {
+          const err = new Error("usage server is shutting down");
+          err.isShutdownError = true;
+          throw err;
+        }
+        const fetchedAt = res && res.fetched_at ? Number(res.fetched_at) : 0;
+        if (
+          res &&
+          res.status === "ok" &&
+          !res.stale &&
+          !res.in_progress &&
+          settingsEpoch === prevEpoch &&
+          fetchedAt >= prevStartedAt - 2
+        ) {
+          return res;
+        }
+        return queryQuota({ force: true, activitySig });
+      },
+      (err) => {
+        if (
+          shuttingDown ||
+          err?.isShutdownError ||
+          err?.timedOut ||
+          err?.code === "ENOENT" ||
+          err?.code === "EACCES"
+        ) {
+          throw err;
+        }
+        return queryQuota({ force: true, activitySig });
       }
-      return queryQuota({ force: true, activitySig });
-    });
+    );
   }
   const args = [REPORTER, "--quota"];
   if (forced) args.push("--force");
@@ -327,10 +404,14 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
     return Promise.reject(err);
   }
   quotaProc = proc;
+  const startedAt = Date.now() / 1000;
+  const startEpoch = settingsEpoch;
+  let abortRun = null;
   const run = new Promise((resolve, reject) => {
     const stdoutChunks = [];
+    let stdoutBytes = 0;
     const stderrChunks = [];
-    let stderrBytes = 0;
+    const stderrState = { bytes: 0 };
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -340,6 +421,9 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
       if (quotaInflight === run) {
         quotaInflight = null;
         quotaInflightForced = false;
+        quotaInflightStartedAt = 0;
+        quotaInflightEpoch = 0;
+        quotaInflightAbort = null;
       }
       if (err) reject(err);
       else {
@@ -347,17 +431,27 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
         resolve(val);
       }
     };
+    abortRun = (err) => finish(err);
     const timer = setTimeout(() => {
       stopQuotaProc(proc);
-      finish(new Error("quota query timed out"));
+      const err = new Error("quota query timed out");
+      err.timedOut = true;
+      finish(err);
     }, 60000);
-    proc.stdout.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+    if (typeof timer.unref === "function") timer.unref();
+    proc.stdout.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > MAX_SUBPROC_STDOUT_BYTES) {
+        stopQuotaProc(proc);
+        finish(new Error("quota helper output exceeded limit"));
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
     proc.stderr.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (stderrBytes < 8192) {
-        stderrChunks.push(buf);
-        stderrBytes += buf.length;
-      }
+      pushTailBytes(stderrChunks, stderrState, buf, MAX_SUBPROC_STDERR_BYTES);
     });
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
@@ -374,20 +468,30 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   });
   quotaInflight = run;
   quotaInflightForced = forced;
+  quotaInflightStartedAt = startedAt;
+  quotaInflightEpoch = startEpoch;
+  quotaInflightAbort = abortRun;
   return run;
 }
 
-function stopSyncProc(targetProc = syncProc) {
+function stopSyncProc(targetProc = syncProc, reasonErr = null) {
   if (!targetProc) return;
-  killProcTree(targetProc);
+  const abortFn = syncProc === targetProc ? syncInflightAbort : null;
   if (syncProc === targetProc) {
     syncProc = null;
+    syncInflightAbort = null;
+  }
+  terminateProcTree(targetProc);
+  if (reasonErr && abortFn) {
+    abortFn(reasonErr);
   }
 }
 
 function runDriveSync({ force = false } = {}) {
   if (shuttingDown) {
-    return Promise.reject(new Error("usage server is shutting down"));
+    const err = new Error("usage server is shutting down");
+    err.isShutdownError = true;
+    return Promise.reject(err);
   }
   const forced = Boolean(force);
   if (syncInflight) {
@@ -395,14 +499,42 @@ function runDriveSync({ force = false } = {}) {
       return syncInflight;
     }
     const prev = syncInflight;
-    return prev.catch(() => null).then((res) => {
-      if (shuttingDown) throw new Error("usage server is shutting down");
-      const age = res && res.last_sync_at ? (Date.now() / 1000 - Number(res.last_sync_at)) : Infinity;
-      if (res && res.status === "ok" && age >= -5 && age < 15) {
-        return res;
+    const prevStartedAt = syncInflightStartedAt;
+    const prevEpoch = syncInflightEpoch;
+    return prev.then(
+      (res) => {
+        if (shuttingDown) {
+          const err = new Error("usage server is shutting down");
+          err.isShutdownError = true;
+          throw err;
+        }
+        const syncedAt = res && res.last_sync_at ? Number(res.last_sync_at) : 0;
+        if (
+          res &&
+          res.status === "ok" &&
+          !res.stale &&
+          !res.in_progress &&
+          res.reason !== "budget_partial" &&
+          settingsEpoch === prevEpoch &&
+          syncedAt >= prevStartedAt - 2
+        ) {
+          return res;
+        }
+        return runDriveSync({ force: true });
+      },
+      (err) => {
+        if (
+          shuttingDown ||
+          err?.isShutdownError ||
+          err?.timedOut ||
+          err?.code === "ENOENT" ||
+          err?.code === "EACCES"
+        ) {
+          throw err;
+        }
+        return runDriveSync({ force: true });
       }
-      return runDriveSync({ force: true });
-    });
+    );
   }
   const args = [REPORTER, "--sync-drive"];
   if (forced) args.push("--force");
@@ -417,10 +549,14 @@ function runDriveSync({ force = false } = {}) {
     return Promise.reject(err);
   }
   syncProc = proc;
+  const startedAt = Date.now() / 1000;
+  const startEpoch = settingsEpoch;
+  let abortRun = null;
   const run = new Promise((resolve, reject) => {
     const stdoutChunks = [];
+    let stdoutBytes = 0;
     const stderrChunks = [];
-    let stderrBytes = 0;
+    const stderrState = { bytes: 0 };
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -430,6 +566,9 @@ function runDriveSync({ force = false } = {}) {
       if (syncInflight === run) {
         syncInflight = null;
         syncInflightForced = false;
+        syncInflightStartedAt = 0;
+        syncInflightEpoch = 0;
+        syncInflightAbort = null;
       }
       if (err) reject(err);
       else {
@@ -437,17 +576,27 @@ function runDriveSync({ force = false } = {}) {
         resolve(val);
       }
     };
+    abortRun = (err) => finish(err);
     const timer = setTimeout(() => {
       stopSyncProc(proc);
-      finish(new Error("drive sync timed out"));
+      const err = new Error("drive sync timed out");
+      err.timedOut = true;
+      finish(err);
     }, 120000);
-    proc.stdout.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+    if (typeof timer.unref === "function") timer.unref();
+    proc.stdout.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > MAX_SUBPROC_STDOUT_BYTES) {
+        stopSyncProc(proc);
+        finish(new Error("drive sync output exceeded limit"));
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
     proc.stderr.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (stderrBytes < 8192) {
-        stderrChunks.push(buf);
-        stderrBytes += buf.length;
-      }
+      pushTailBytes(stderrChunks, stderrState, buf, MAX_SUBPROC_STDERR_BYTES);
     });
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
@@ -464,6 +613,9 @@ function runDriveSync({ force = false } = {}) {
   });
   syncInflight = run;
   syncInflightForced = forced;
+  syncInflightStartedAt = startedAt;
+  syncInflightEpoch = startEpoch;
+  syncInflightAbort = abortRun;
   return run;
 }
 
@@ -689,6 +841,106 @@ const appSyncTool = {
   },
 };
 
+function compactSeries(series, targetSlots = 600) {
+  if (!series || typeof series !== "object" || series.mode !== "per_request" || !Array.isArray(series.dt)) {
+    return series;
+  }
+  const n = Number(series.count) || series.dt.length;
+  if (n <= targetSlots) return series;
+  const dtRaw = series.dt;
+  const mRaw = Array.isArray(series.m) ? series.m : [];
+  const tokRaw = Array.isArray(series.tok) ? series.tok : [];
+  const costRaw = Array.isArray(series.cost) ? series.cost : [];
+  const spRaw = Array.isArray(series.sp) ? series.sp : [];
+  const tfRaw = Array.isArray(series.tf) ? series.tf : [];
+  const durRaw = Array.isArray(series.dur) ? series.dur : [];
+  const chRaw = Array.isArray(series.ch) ? series.ch : [];
+  const rcRaw = Array.isArray(series.rc) ? series.rc : null;
+
+  const tsArr = new Float64Array(n);
+  let curMs = Number(series.t0) || 0;
+  for (let i = 0; i < n; i += 1) {
+    curMs += Number(dtRaw[i]) || 0;
+    tsArr[i] = curMs;
+  }
+  const tMin = tsArr[0];
+  const tMax = tsArr[n - 1];
+  const spanMs = Math.max(1, tMax - tMin);
+  const slotMs = spanMs / Math.max(1, targetSlots);
+
+  const buckets = new Map();
+  let rawCountTotal = 0;
+  for (let i = 0; i < n; i += 1) {
+    const ts = tsArr[i];
+    const mi = Number(mRaw[i]) || 0;
+    const rc = rcRaw ? Math.max(1, Number(rcRaw[i]) || 1) : 1;
+    rawCountTotal += rc;
+    const slot = Math.min(targetSlots - 1, Math.max(0, Math.floor((ts - tMin) / slotMs)));
+    const key = `${slot}:${mi}`;
+    let b = buckets.get(key);
+    if (!b) {
+      b = {
+        ts, m: mi, rc: 0, tok: 0,
+        cost: 0, costKnown: 0,
+        spSum: 0, spW: 0,
+        tfSum: 0, tfW: 0,
+        durSum: 0, durW: 0,
+        chSum: 0, chW: 0,
+      };
+      buckets.set(key, b);
+    }
+    if (ts > b.ts) b.ts = ts;
+    b.rc += rc;
+    const tokV = Number(tokRaw[i]) || 0;
+    b.tok += tokV;
+    const cV = Number(costRaw[i]);
+    if (Number.isFinite(cV) && cV >= 0) {
+      b.cost += cV;
+      b.costKnown += rc;
+    }
+    const spV = Number(spRaw[i]);
+    if (Number.isFinite(spV) && spV > 0) { b.spSum += spV * rc; b.spW += rc; }
+    const tfV = Number(tfRaw[i]);
+    if (Number.isFinite(tfV) && tfV > 0) { b.tfSum += tfV * rc; b.tfW += rc; }
+    const durV = Number(durRaw[i]);
+    if (Number.isFinite(durV) && durV > 0) { b.durSum += durV * rc; b.durW += rc; }
+    const chV = Number(chRaw[i]);
+    if (Number.isFinite(chV) && chV >= 0) {
+      const w = Math.max(1, tokV);
+      b.chSum += chV * w;
+      b.chW += w;
+    }
+  }
+
+  const ordered = [...buckets.values()].sort((a, b) => (a.ts - b.ts) || (a.m - b.m));
+  const outT0 = ordered.length ? Math.round(ordered[0].ts) : 0;
+  let prevMs = outT0;
+  const out = {
+    mode: "per_request",
+    bucketed: true,
+    raw_count: Number(series.raw_count) || rawCountTotal,
+    models: Array.isArray(series.models) ? series.models : [],
+    t0: outT0,
+    count: ordered.length,
+    dt: [], m: [], tok: [], cost: [], sp: [], tf: [], dur: [], ch: [], rc: [],
+  };
+  for (const b of ordered) {
+    const ms = Math.round(b.ts);
+    const delta = Math.max(0, ms - prevMs);
+    prevMs += delta;
+    out.dt.push(delta);
+    out.m.push(b.m);
+    out.tok.push(Math.round(b.tok));
+    out.cost.push(b.costKnown > 0 ? Math.round(b.cost) : -1);
+    out.sp.push(b.spW > 0 ? Math.round(b.spSum / b.spW) : 0);
+    out.tf.push(b.tfW > 0 ? Math.round(b.tfSum / b.tfW) : 0);
+    out.dur.push(b.durW > 0 ? Math.round(b.durSum / b.durW) : 0);
+    out.ch.push(b.chW > 0 ? Math.round(b.chSum / b.chW) : -1);
+    out.rc.push(b.rc);
+  }
+  return out;
+}
+
 const uiResource = {
   uri: RESOURCE_URI,
   name: "Gemini usage dashboard",
@@ -770,7 +1022,7 @@ async function handle(message) {
           payload.structuredContent = structured;
           encoded = `${JSON.stringify(result(message.id, payload))}\n`;
           if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
-            const compactRecon = data.reconciliation && Array.isArray(data.reconciliation.series)
+            const compactRecon = data.reconciliation && !data.reconciliation.omitted && Array.isArray(data.reconciliation.series)
               ? {
                   ...data.reconciliation,
                   series: data.reconciliation.series.map(({ intervals: _dropIv, ...s }) => ({
@@ -798,9 +1050,19 @@ async function handle(message) {
               : data.drive_sync;
             structured = {
               ...data,
+              series: compactSeries(data.series, 600),
               requests: (data.requests || []).slice(0, 15),
               reconciliation: compactRecon,
               drive_sync: compactDriveSync,
+            };
+            payload.structuredContent = structured;
+            encoded = `${JSON.stringify(result(message.id, payload))}\n`;
+          }
+          if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
+            structured = {
+              ...structured,
+              series: compactSeries(structured.series, 250),
+              requests: [],
             };
             payload.structuredContent = structured;
             encoded = `${JSON.stringify(result(message.id, payload))}\n`;
@@ -842,6 +1104,7 @@ async function handle(message) {
           settings: args,
           reset: Boolean(args.reset),
         });
+        settingsEpoch += 1;
         invalidateQueryCache();
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify(saved) }],
@@ -901,9 +1164,11 @@ input.on("line", (line) => {
 });
 function shutdownAll() {
   shuttingDown = true;
+  const shutdownErr = new Error("usage server is shutting down");
+  shutdownErr.isShutdownError = true;
   stopWorker();
-  stopQuotaProc();
-  stopSyncProc();
+  stopQuotaProc(quotaProc, shutdownErr);
+  stopSyncProc(syncProc, shutdownErr);
 }
 
 input.on("close", shutdownAll);

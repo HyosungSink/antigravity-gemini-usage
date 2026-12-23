@@ -152,10 +152,15 @@ async function boot() {
     const args = payload && typeof payload === "object" ? payload.arguments : null;
     if (args && typeof args === "object") {
       const st = dashboard.getState();
+      st.period = "default";
+      st.source = "all";
+      st.device = "all";
       st.customStart = "";
       st.customEnd = "";
       st.rangeOpen = false;
+      st.selectedSeries = null;
       st.selectedDay = null;
+      st.search = "";
       st.page = 1;
       st.fetchOffset = 0;
       st.expandedKey = null;
