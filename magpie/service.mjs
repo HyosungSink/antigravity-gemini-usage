@@ -196,7 +196,7 @@ async function sendWorkerWithRetry(req) {
   }
 }
 
-async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, bypassCache = false } = {}) {
+async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, includeTraffic = false, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -210,7 +210,21 @@ async function queryReport({ period = "default", start = "", end = "", source = 
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const fitFlag = ensurePageFit ? 1 : 0;
   const reconFlag = includeReconcile ? 1 : 0;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${reconFlag}:${selectedModel}:${selectedQ}`;
+  const trafficFlag = includeTraffic ? 1 : 0;
+  const key = JSON.stringify([
+    selectedPeriod,
+    selectedStart,
+    selectedEnd,
+    selectedSource,
+    selectedDevice,
+    selectedLimit,
+    selectedOffset,
+    fitFlag,
+    reconFlag,
+    trafficFlag,
+    selectedModel,
+    selectedQ,
+  ]);
 
   if (!bypassCache) {
     const cached = getMicroCache(key);
@@ -232,6 +246,7 @@ async function queryReport({ period = "default", start = "", end = "", source = 
       offset: selectedOffset || undefined,
       ensure_page_fit: ensurePageFit || undefined,
       include_reconcile: Boolean(includeReconcile),
+      include_traffic: Boolean(includeTraffic),
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
@@ -255,7 +270,7 @@ async function queryReport({ period = "default", start = "", end = "", source = 
 }
 
 function killProcTree(proc) {
-  if (!proc || proc.killed) return;
+  if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
     try {
       process.kill(-proc.pid, "SIGTERM");
@@ -278,11 +293,19 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
     return Promise.reject(new Error("usage server is shutting down"));
   }
   const forced = Boolean(force);
-  if (quotaInflight && (!forced || quotaInflightForced)) {
-    return quotaInflight;
-  }
-  if (forced && quotaProc) {
-    stopQuotaProc();
+  if (quotaInflight) {
+    if (!forced || quotaInflightForced) {
+      return quotaInflight;
+    }
+    const prev = quotaInflight;
+    return prev.catch(() => null).then((res) => {
+      if (shuttingDown) throw new Error("usage server is shutting down");
+      const age = res && res.fetched_at ? (Date.now() / 1000 - Number(res.fetched_at)) : Infinity;
+      if (res && res.status === "ok" && age >= -5 && age < 15) {
+        return res;
+      }
+      return queryQuota({ force: true, activitySig });
+    });
   }
   const args = [REPORTER, "--quota"];
   if (forced) args.push("--force");
@@ -299,8 +322,9 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   }
   quotaProc = proc;
   const run = new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stderrBytes = 0;
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -321,11 +345,19 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
       stopQuotaProc(proc);
       finish(new Error("quota query timed out"));
     }, 60000);
-    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
-    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.stdout.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+    proc.stderr.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes < 8192) {
+        stderrChunks.push(buf);
+        stderrBytes += buf.length;
+      }
+    });
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
       if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").slice(-2048);
       try {
         const parsed = JSON.parse(stdout.trim());
         finish(null, parsed);
@@ -352,11 +384,19 @@ function runDriveSync({ force = false } = {}) {
     return Promise.reject(new Error("usage server is shutting down"));
   }
   const forced = Boolean(force);
-  if (syncInflight && (!forced || syncInflightForced)) {
-    return syncInflight;
-  }
-  if (forced && syncProc) {
-    stopSyncProc();
+  if (syncInflight) {
+    if (!forced || syncInflightForced) {
+      return syncInflight;
+    }
+    const prev = syncInflight;
+    return prev.catch(() => null).then((res) => {
+      if (shuttingDown) throw new Error("usage server is shutting down");
+      const age = res && res.last_sync_at ? (Date.now() / 1000 - Number(res.last_sync_at)) : Infinity;
+      if (res && res.status === "ok" && age >= -5 && age < 15) {
+        return res;
+      }
+      return runDriveSync({ force: true });
+    });
   }
   const args = [REPORTER, "--sync-drive"];
   if (forced) args.push("--force");
@@ -372,8 +412,9 @@ function runDriveSync({ force = false } = {}) {
   }
   syncProc = proc;
   const run = new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stderrBytes = 0;
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -394,11 +435,19 @@ function runDriveSync({ force = false } = {}) {
       stopSyncProc(proc);
       finish(new Error("drive sync timed out"));
     }, 120000);
-    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
-    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.stdout.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+    proc.stderr.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes < 8192) {
+        stderrChunks.push(buf);
+        stderrBytes += buf.length;
+      }
+    });
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
       if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").slice(-2048);
       try {
         const parsed = JSON.parse(stdout.trim());
         finish(null, parsed);
@@ -484,7 +533,7 @@ async function sendHydratedIndex(res, url, headOnly = false) {
     let bootTimer = null;
     try {
       bootData = await Promise.race([
-        queryReport({ period, start, end, source, device, model, q, limit, ensurePageFit: true, includeReconcile: false }),
+        queryReport({ period, start, end, source, device, model, q, limit, ensurePageFit: true, includeReconcile: false, includeTraffic: false }),
         new Promise((resolve) => {
           bootTimer = setTimeout(() => resolve(null), 220);
         }),
@@ -564,11 +613,15 @@ async function saveSettings(patch, reset = false) {
   return data;
 }
 
+let activeServerGen = 0;
+
 export async function startServer({ port = 3498 } = {}) {
   let actualPort = port;
   const isAllowedOrigin = (origin) =>
     typeof origin === "string" &&
-    (origin === `http://127.0.0.1:${actualPort}` || origin === `http://localhost:${actualPort}`);
+    (origin === `http://127.0.0.1:${actualPort}` ||
+      origin === `http://localhost:${actualPort}` ||
+      origin === `http://[::1]:${actualPort}`);
   const isAllowedHost = (host) => {
     if (!host) return true;
     const h = String(host).trim().toLowerCase();
@@ -719,6 +772,7 @@ export async function startServer({ port = 3498 } = {}) {
     if (url.pathname === "/api/data") {
       try {
         const reconParam = url.searchParams.get("reconcile") || url.searchParams.get("include_reconcile") || "";
+        const trafficParam = url.searchParams.get("traffic") || url.searchParams.get("include_traffic") || "";
         const freshParam = url.searchParams.get("fresh") || url.searchParams.get("bypass_cache") || "";
         const data = await queryReport({
           period: url.searchParams.get("period") || "default",
@@ -731,6 +785,7 @@ export async function startServer({ port = 3498 } = {}) {
           limit: url.searchParams.get("limit") || 400,
           offset: url.searchParams.get("offset") || 0,
           includeReconcile: reconParam === "1" || reconParam === "true",
+          includeTraffic: trafficParam === "1" || trafficParam === "true",
           bypassCache: freshParam === "1" || freshParam === "true",
         });
         sendJson(res, 200, data, reqOrigin, headOnly);
@@ -770,33 +825,53 @@ export async function startServer({ port = 3498 } = {}) {
     });
   });
 
+  const myGen = ++activeServerGen;
   shuttingDown = false;
+  invalidateQueryCache();
+  let stopped = false;
+  let stopPromise = null;
   const shutdownChildren = () => {
+    if (stopped) return;
+    stopped = true;
+    process.removeListener("exit", onProcessExit);
+    if (myGen !== activeServerGen) return;
     shuttingDown = true;
     stopWorker();
     stopQuotaProc();
     stopSyncProc();
+    quotaInflight = null;
+    quotaInflightForced = false;
+    syncInflight = null;
+    syncInflightForced = false;
+    invalidateQueryCache();
   };
   const onProcessExit = () => { shutdownChildren(); };
   process.once("exit", onProcessExit);
-  server.on("close", () => {
-    process.removeListener("exit", onProcessExit);
+  server.once("close", () => {
     shutdownChildren();
   });
 
   // Start warming cache only after the HTTP port bound cleanly
   setImmediate(() => {
-    if (shuttingDown) return;
-    void queryReport({ period: "default", source: "all", limit: 400, ensurePageFit: true, includeReconcile: false }).catch(() => {});
+    if (shuttingDown || myGen !== activeServerGen) return;
+    void queryReport({ period: "default", source: "all", limit: 400, ensurePageFit: true, includeReconcile: false, includeTraffic: false }).catch(() => {});
   });
 
-  const stop = () => new Promise((resolve) => {
-    shutdownChildren();
-    server.close(() => resolve());
-    if (typeof server.closeAllConnections === "function") {
-      server.closeAllConnections();
-    }
-  });
+  const stop = () => {
+    if (stopPromise) return stopPromise;
+    stopPromise = new Promise((resolve) => {
+      shutdownChildren();
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+    });
+    return stopPromise;
+  };
 
   return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, server, stop };
 }

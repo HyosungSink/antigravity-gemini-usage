@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -122,7 +123,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 }
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
-STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync)-.+\.tmp$")
+STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync|drive-traffic)-.+\.tmp$")
 CACHE_VERSION = 14
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
@@ -143,8 +144,10 @@ RECONCILE_SETTLE_DEFAULT_SEC = 600
 RECONCILE_SETTLE_ALLOWED = (180, 300, 600, 900, 1800)
 DRIVE_SYNC_STATE_VERSION = 1
 DRIVE_TRAFFIC_LOG_VERSION = 1
-DRIVE_TRAFFIC_MAX_LINES = 2000
-DRIVE_TRAFFIC_TRIM_KEEP = 1500
+DRIVE_TRAFFIC_RETENTION_DAYS = 35
+DRIVE_TRAFFIC_MAX_LINES = 15000
+DRIVE_TRAFFIC_TRIM_KEEP = 12000
+DRIVE_TRAFFIC_TRIM_MIN_BYTES = 1_200_000
 DRIVE_SYNC_TIMEOUT_SEC = 45
 DRIVE_SYNC_BACKOFF_MIN_SEC = 300
 DRIVE_SYNC_BACKOFF_MAX_SEC = 1800
@@ -157,7 +160,7 @@ SAFE_SYNC_IDENT_RE = re.compile(r"[^A-Za-z0-9._() /+-]+")
 QUOTA_REFRESH_ALLOWED = (300, 600, 900)
 DRIVE_SYNC_INTERVAL_ALLOWED = (0, 300, 600, 1800)
 DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,48}$")
-PEER_USAGE_FILE_RE = re.compile(r"^usage_([a-zA-Z0-9_-]{2,48})_(\d{4}-\d{2})\.jsonl\.gz$")
+PEER_USAGE_FILE_RE = re.compile(r"^usage_([a-zA-Z0-9_-]{2,48})_(\d{4}-\d{2}(?:-\d{2})?)\.jsonl\.gz$")
 PEER_QUOTA_FILE_RE = re.compile(r"^quota_([a-zA-Z0-9_-]{2,48})\.jsonl\.gz$")
 PEER_DEVICE_FILE_RE = re.compile(r"^device_([a-zA-Z0-9_-]{2,48})\.json$")
 
@@ -186,6 +189,8 @@ _QUOTA_HISTORY_LOCK = threading.Lock()
 _QUOTA_HISTORY_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
 _DRIVE_SYNC_STATE_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (None, None)
 _DRIVE_TRAFFIC_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
+_PEER_DISK_STORAGE_CACHE: tuple[tuple[str, tuple[tuple[str, int, int], ...], str] | None, tuple[int, int, list[dict[str, Any]]]] = (None, (0, 0, []))
+_GDRIVE_BIN_CACHE: tuple[tuple[str | None, str, str] | None, float, tuple[str | None, str]] = (None, 0.0, (None, "missing"))
 _ACTIVE_CHILDREN_LOCK = threading.RLock()
 _ACTIVE_CHILDREN: set[subprocess.Popen[str]] = set()
 _SIGNAL_HANDLERS_INSTALLED = False
@@ -911,6 +916,11 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
     latest: dict[str, dict[str, Any]] = {}
     step_slots: dict[int, list[str]] = {}
     raw_to_served_counts: dict[str, dict[str, int]] = {}
+    conv_has_byom = any(
+        isinstance(it.get("model"), str) and "/" in it.get("model", "")
+        for it, _at, _st, is_cp in candidates
+        if not is_cp
+    )
     for item, at, step, is_checkpoint in candidates:
         raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
         if not raw_model and is_checkpoint:
@@ -936,15 +946,21 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                 and candidate_db.get("cache_read", 0) == cache_read
             ):
                 from_database = candidate_db
+        db_model_applied = False
         if from_database and from_database.get("model"):
             db_model = from_database["model"]
-            # Preserve third-party/BYOM provider namespace (e.g. `sevenai/gemini-4-neon`)
-            # so bare DB `gen_metadata` entries cannot pull third-party traffic into Antigravity Gemini stats.
-            if "/" not in raw_model or "/" in db_model:
+            # Preserve third-party/BYOM provider namespace (e.g. `sevenai/gemini-4-neon`),
+            # including CHECKPOINT compaction steps inside BYOM conversations, so bare DB
+            # `gen_metadata` entries never pull third-party traffic into Antigravity Gemini stats.
+            block_bare_db = ("/" in raw_model or (is_checkpoint and conv_has_byom)) and "/" not in db_model
+            if not block_bare_db:
                 model = db_model
-                if raw_model and raw_model != "checkpoint":
-                    counts = raw_to_served_counts.setdefault(raw_model, {})
-                    counts[model] = counts.get(model, 0) + 1
+                db_model_applied = True
+                if raw_model and raw_model != "checkpoint" and "/" not in raw_model:
+                    base_rm = EFFORT_SUFFIX.sub("", raw_model.strip().lower()).strip()
+                    if base_rm:
+                        counts = raw_to_served_counts.setdefault(base_rm, {})
+                        counts[model] = counts.get(model, 0) + 1
         if from_database and from_database.get("time"):
             at = from_database["time"]
 
@@ -1056,16 +1072,19 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "speed_kind": speed_kind,
             "speed_e2e": is_speed_e2e,
             "response": response,
+            "_db_model_set": db_model_applied,
         }
         def _streaming_models_match(prev_rec: dict[str, Any], cur_rec: dict[str, Any]) -> bool:
+            prev_rm = prev_rec.get("raw_model") or ""
+            cur_rm = cur_rec.get("raw_model") or ""
+            if (prev_rm == "checkpoint") != (cur_rm == "checkpoint"):
+                return False
             if (
                 prev_rec["model"] == cur_rec["model"]
                 or prev_rec["model"] == "unknown"
                 or cur_rec["model"] == "unknown"
             ):
                 return True
-            prev_rm = prev_rec.get("raw_model") or ""
-            cur_rm = cur_rec.get("raw_model") or ""
             return bool(prev_rm and cur_rm and prev_rm == cur_rm)
 
         if response:
@@ -1112,24 +1131,27 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             latest[key] = record
 
     parsed_list = list(latest.values())
-    # Reuse the same conversation's observed raw_model -> served_model mapping for rolled-back calls
-    # that missed DB enrichment (prevents splitting e.g. gemini-4-argon vs gemini-4-argon-trial).
+    # Reuse the same conversation's observed raw_model -> served_model mapping for calls
+    # that missed DB model enrichment (prevents splitting e.g. gemini-4-argon vs gemini-4-argon-trial).
     if raw_to_served_counts:
         raw_to_served = {
             rm: max(counts.items(), key=lambda kv: kv[1])[0]
             for rm, counts in raw_to_served_counts.items()
         }
         for r in parsed_list:
+            rm_raw = r.get("raw_model") or ""
+            base_rm = EFFORT_SUFFIX.sub("", rm_raw.strip().lower()).strip() if rm_raw and rm_raw != "checkpoint" else ""
             if (
-                not r["response"]
-                and r["duration_ms"] == 0
-                and "/" not in (r["raw_model"] or "")
-                and r["raw_model"] in raw_to_served
+                not r.get("_db_model_set")
+                and "/" not in rm_raw
+                and base_rm in raw_to_served
             ):
-                mapped = raw_to_served[r["raw_model"]]
+                mapped = raw_to_served[base_rm]
                 if mapped != r["model"]:
                     r["model"] = mapped
                     r["cost"] = record_cost(r["model"], r["input"], r["output"], r["cache_read"], r["cache_write"])
+    for r in parsed_list:
+        r.pop("_db_model_set", None)
     # If any record had empty raw_model (or checkpoint) and missed DB enrichment (e.g. rollback),
     # inherit the model from the nearest chronologically resolved record in the same conversation.
     if any(r["model"] == "unknown" for r in parsed_list):
@@ -1919,24 +1941,28 @@ def record_quota_snapshot(
                     existing[plateau_start_idx - 1].get("buckets") or {}, last_buckets
                 ):
                     plateau_start_idx -= 1
+                plateau_start_ts = float(existing[plateau_start_idx]["ts"])
+                last_offset = float(last["ts"]) - plateau_start_ts
+                curr_offset = ts - plateau_start_ts
+                cfg_q = load_ui_settings()
+                cfg_settle = int(cfg_q.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC)
+                if cfg_settle < QUOTA_SETTLE_CONFIRM_SEC:
+                    cfg_settle = QUOTA_SETTLE_CONFIRM_SEC
+                cfg_poll = int(cfg_q.get("quota_refresh_sec") or QUOTA_TTL_SEC)
+                if cfg_poll not in QUOTA_REFRESH_ALLOWED:
+                    cfg_poll = QUOTA_TTL_SEC
                 if plateau_start_idx > 0:
-                    plateau_start_ts = float(existing[plateau_start_idx]["ts"])
-                    last_offset = float(last["ts"]) - plateau_start_ts
-                    curr_offset = ts - plateau_start_ts
-                    cfg_q = load_ui_settings()
-                    cfg_settle = int(cfg_q.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC)
-                    if cfg_settle < QUOTA_SETTLE_CONFIRM_SEC:
-                        cfg_settle = QUOTA_SETTLE_CONFIRM_SEC
-                    cfg_poll = int(cfg_q.get("quota_refresh_sec") or QUOTA_TTL_SEC)
-                    if cfg_poll not in QUOTA_REFRESH_ALLOWED:
-                        cfg_poll = QUOTA_TTL_SEC
                     milestones = {
                         QUOTA_SETTLE_CONFIRM_SEC,
                         cfg_settle,
-                        cfg_settle + max(QUOTA_SETTLE_CONFIRM_SEC, min(cfg_poll, 600)),
+                        cfg_settle + max(QUOTA_SETTLE_CONFIRM_SEC, cfg_poll),
                     }
-                    if any(last_offset < m <= curr_offset for m in milestones):
-                        should_append = True
+                else:
+                    # On the initial baseline plateau (before any drop), record a single settle-window
+                    # confirmation anchor once `cfg_settle` elapses so Episode 1 gets a confirmed left edge.
+                    milestones = {cfg_settle}
+                if any(last_offset < m <= curr_offset for m in milestones):
+                    should_append = True
         if not should_append:
             return False
         try:
@@ -2323,19 +2349,34 @@ def _is_antigravity_gdrive_shim(path_str: str) -> bool:
 
 
 def _find_gdrive_binary() -> tuple[str | None, str]:
+    global _GDRIVE_BIN_CACHE
     env_bin = os.environ.get("ANTIGRAVITY_GDRIVE_BIN")
+    home_str = str(Path.home())
+    path_str = os.environ.get("PATH") or ""
+    cache_key = (env_bin, home_str, path_str)
+    prev_key, prev_ts, prev_res = _GDRIVE_BIN_CACHE
+    now_m = time.monotonic()
+    if prev_key == cache_key and (now_m - prev_ts) < 30.0:
+        if prev_res[0] is None or (os.path.isfile(prev_res[0]) and os.access(prev_res[0], os.X_OK)):
+            return prev_res
+
+    def _ret(res: tuple[str | None, str]) -> tuple[str | None, str]:
+        global _GDRIVE_BIN_CACHE
+        _GDRIVE_BIN_CACHE = (cache_key, now_m, res)
+        return res
+
     if env_bin is not None:
         cleaned = env_bin.strip()
         if not cleaned or cleaned.lower() in ("0", "none", "off", "false"):
-            return None, "disabled"
+            return _ret((None, "disabled"))
         candidate = Path(cleaned)
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate), "env"
+            return _ret((str(candidate), "env"))
         found_env = shutil.which(cleaned)
-        return (found_env, "env") if found_env else (None, "missing")
+        return _ret((found_env, "env") if found_env else (None, "missing"))
     # Always prefer the standalone gdrive binary (personal GCP OAuth token.json)
     # and skip Antigravity's host-managed shared-project shim (plugin_cli_shims).
-    home = Path.home()
+    home = Path(home_str)
     exe_name = "gdrive.exe" if os.name == "nt" else "gdrive"
     for candidate in (
         home / ".gemini" / "config" / "plugins" / "gdrive" / "skills" / "gdrive" / "scripts" / exe_name,
@@ -2343,10 +2384,10 @@ def _find_gdrive_binary() -> tuple[str | None, str]:
     ):
         try:
             if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate), "plugin_bin"
+                return _ret((str(candidate), "plugin_bin"))
         except OSError:
             continue
-    for raw_dir in (os.environ.get("PATH") or "").split(os.pathsep):
+    for raw_dir in path_str.split(os.pathsep):
         if not raw_dir:
             continue
         candidate = Path(raw_dir) / exe_name
@@ -2354,10 +2395,10 @@ def _find_gdrive_binary() -> tuple[str | None, str]:
             continue
         try:
             if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate), "path"
+                return _ret((str(candidate), "path"))
         except OSError:
             continue
-    return None, "missing"
+    return _ret((None, "missing"))
 
 
 def _parse_gdrive_json_output(stdout: str) -> Any:
@@ -2368,15 +2409,30 @@ def _parse_gdrive_json_output(stdout: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError:
         pass
-    # Fallback: scan lines or outermost brackets if CLI emitted warnings before JSON
-    for opener, closer in (("[", "]"), ("{", "}")):
-        i = text.find(opener)
-        j = text.rfind(closer)
-        if i != -1 and j > i:
-            try:
-                return json.loads(text[i : j + 1])
-            except json.JSONDecodeError:
-                continue
+    # Scan `{` and `[` positions in ascending order via raw_decode so warning prefixes
+    # like `Warning: ...\n{"id":"1","parents":["root"]}` or `[WARN]\n[{"id":"1"}]`
+    # always parse the outermost JSON value rather than a nested array/object.
+    dec = json.JSONDecoder()
+    pos = 0
+    n = len(text)
+    while pos < n:
+        next_obj = text.find("{", pos)
+        next_arr = text.find("[", pos)
+        if next_obj == -1 and next_arr == -1:
+            break
+        if next_obj == -1:
+            start = next_arr
+        elif next_arr == -1:
+            start = next_obj
+        else:
+            start = min(next_obj, next_arr)
+        try:
+            val, _end = dec.raw_decode(text, start)
+            if isinstance(val, (dict, list)):
+                return val
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
     return None
 
 
@@ -2393,8 +2449,10 @@ def _parse_gdrive_file_list(stdout: str) -> tuple[bool, list[dict[str, Any]]]:
 
 
 def _classify_gdrive_error(stdout: str, stderr: str, returncode: int) -> tuple[str, str]:
-    raw_msg = (stderr or stdout or f"gdrive exited with code {returncode}").strip()
-    low = raw_msg.lower()
+    err_s = (stderr or "").strip()
+    out_s = (stdout or "").strip()
+    raw_msg = err_s or out_s or f"gdrive exited with code {returncode}"
+    low = f"{err_s}\n{out_s}".lower() if (err_s and out_s) else raw_msg.lower()
     if (
         any(tok in low for tok in ("rate_limit_exceeded", "ratelimitexceeded", "user rate limit", "quota exceeded", "too many requests"))
         or re.search(r"(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many", low) is not None
@@ -2468,10 +2526,14 @@ def _run_gdrive(
     retry_budget_sec = max(15.0, float(timeout))
     last_res = (127, "", "")
     for idx in range(max_attempts):
+        elapsed = time.monotonic() - t_start
+        if idx > 0 and elapsed >= retry_budget_sec - 1.0:
+            return last_res
+        attempt_timeout = timeout if idx == 0 else max(1.0, min(float(timeout), retry_budget_sec - elapsed))
         if call_counter is not None:
             call_counter[0] += 1
         try:
-            last_res = _run_subprocess_managed([gdrive_bin, *args], timeout=timeout)
+            last_res = _run_subprocess_managed([gdrive_bin, *args], timeout=attempt_timeout)
         except subprocess.TimeoutExpired:
             # A full subprocess timeout already spent the entire timeout budget; return immediately
             # so `_fail()` persists `backoff_until` well before outer MCP/Magpie timeouts kill us.
@@ -2480,14 +2542,21 @@ def _run_gdrive(
             return 127, "", str(exc)
         if last_res[0] == 0:
             return last_res
-        if last_res[0] == 124 or (time.monotonic() - t_start) >= retry_budget_sec:
+        elapsed_after = time.monotonic() - t_start
+        if last_res[0] == 124 or elapsed_after >= retry_budget_sec:
             return last_res
         err_kind, _ = _classify_gdrive_error(last_res[1], last_res[2], last_res[0])
         if err_kind == "network_transient" and idx < len(net_delays):
-            time.sleep(net_delays[idx])
+            delay = net_delays[idx]
+            if elapsed_after + delay >= retry_budget_sec - 1.0:
+                return last_res
+            time.sleep(delay)
             continue
         if err_kind == "rate_limited" and idx < len(rate_delays):
-            time.sleep(rate_delays[idx])
+            delay = rate_delays[idx]
+            if elapsed_after + delay >= retry_budget_sec - 1.0:
+                return last_res
+            time.sleep(delay)
             continue
         return last_res
     return last_res
@@ -2540,6 +2609,28 @@ def _write_drive_sync_state(payload: dict[str, Any]) -> None:
         pass
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return int(num) if math.isfinite(num) else default
+
+
 def _classify_sync_shard_name(fname: str) -> tuple[str, str, str]:
     m = PEER_USAGE_FILE_RE.match(fname)
     if m:
@@ -2577,7 +2668,7 @@ def _read_drive_traffic_events() -> list[dict[str, Any]]:
                     item = json.loads(s)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(item, dict) and float(item.get("ts") or 0) > 0:
+                if isinstance(item, dict) and _safe_float(item.get("ts"), 0.0) > 0:
                     events.append(item)
     except OSError:
         return []
@@ -2595,12 +2686,27 @@ def _append_drive_traffic_event(event: dict[str, Any]) -> None:
         line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
         with path.open("a", encoding="utf-8") as handle:
             handle.write(line)
-        # Bound JSONL size safely while all-time cumulative counters remain in drive-sync-state.json
+        # Age-based retention (35 days) with a generous safety cap so 7d/14d/30d windows
+        # are never truncated even at 5m sync cadence, while all-time totals stay in state.
         try:
-            if path.stat().st_size > 260_000:
+            if path.stat().st_size > DRIVE_TRAFFIC_TRIM_MIN_BYTES:
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if len(lines) > DRIVE_TRAFFIC_MAX_LINES:
-                    trimmed = "\n".join(lines[-DRIVE_TRAFFIC_TRIM_KEEP:]) + "\n"
+                cutoff_ts = time.time() - DRIVE_TRAFFIC_RETENTION_DAYS * 86400
+                kept: list[str] = []
+                for ln in lines:
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and _safe_float(obj.get("ts"), 0.0) >= cutoff_ts:
+                        kept.append(s)
+                if len(kept) > DRIVE_TRAFFIC_MAX_LINES:
+                    kept = kept[-DRIVE_TRAFFIC_TRIM_KEEP:]
+                if len(kept) < len(lines):
+                    trimmed = ("\n".join(kept) + "\n") if kept else ""
                     fd, tmp_name = tempfile.mkstemp(prefix=".drive-traffic-", suffix=".tmp", dir=str(path.parent))
                     try:
                         with os.fdopen(fd, "w", encoding="utf-8") as tmp_h:
@@ -2620,10 +2726,17 @@ def _append_drive_traffic_event(event: dict[str, Any]) -> None:
         _DRIVE_TRAFFIC_MEM_CACHE = (None, [])
 
 
-def _scan_peer_disk_storage() -> tuple[int, int, list[dict[str, Any]]]:
+def _scan_peer_disk_storage(local_device_id: str = "") -> tuple[int, int, list[dict[str, Any]]]:
+    global _PEER_DISK_STORAGE_CACHE
     peers_dir = _sync_peers_dir()
     if peers_dir is None or not peers_dir.is_dir():
         return 0, 0, []
+    local_id = (local_device_id or "").strip().lower()
+    sig = _sync_peers_signature()
+    cache_key = (str(peers_dir), sig, local_id)
+    prev_key, prev_val = _PEER_DISK_STORAGE_CACHE
+    if prev_key == cache_key:
+        return prev_val[0], prev_val[1], [dict(d) for d in prev_val[2]]
     total_bytes = 0
     total_files = 0
     by_dev: dict[str, dict[str, Any]] = {}
@@ -2633,8 +2746,8 @@ def _scan_peer_disk_storage() -> tuple[int, int, list[dict[str, Any]]]:
             for entry in entries:
                 if not entry.is_file() or entry.name.startswith("."):
                     continue
-                kind, dev_id, _month = _classify_sync_shard_name(entry.name)
-                if not dev_id:
+                kind, dev_id, _period = _classify_sync_shard_name(entry.name)
+                if not dev_id or (local_id and dev_id == local_id):
                     continue
                 try:
                     sz = entry.stat().st_size
@@ -2666,22 +2779,114 @@ def _scan_peer_disk_storage() -> tuple[int, int, list[dict[str, Any]]]:
         if dev_id in manifest_names:
             slot["device_name"] = manifest_names[dev_id]
         devices_out.append(slot)
+    _PEER_DISK_STORAGE_CACHE = (cache_key, (total_bytes, total_files, [dict(d) for d in devices_out]))
     return total_bytes, total_files, devices_out
 
 
-def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: float | None = None) -> dict[str, Any]:
+def _seed_totals_from_last_stats(state: dict[str, Any]) -> dict[str, Any]:
+    last_stats = state.get("last_stats") if isinstance(state.get("last_stats"), dict) else {}
+    last_sync_at = _safe_float(state.get("last_sync_at"), 0.0)
+    if last_sync_at <= 0 or not last_stats:
+        return {}
+    # `last_stats` is written exclusively on a successful sync, so the seeded baseline is always an ok run.
+    return {
+        "sync_runs": 1,
+        "ok_runs": 1,
+        "failed_runs": 0,
+        "upload_files": max(0, _safe_int(last_stats.get("uploaded"))),
+        "skipped_upload_files": max(0, _safe_int(last_stats.get("skipped_upload"))),
+        "download_files": max(0, _safe_int(last_stats.get("downloaded"))),
+        "skipped_download_files": max(0, _safe_int(last_stats.get("skipped_download"))),
+        "bytes_uploaded": max(0, _safe_int(last_stats.get("bytes_uploaded"))),
+        "bytes_uploaded_raw": max(0, _safe_int(last_stats.get("bytes_uploaded_raw"))),
+        "bytes_skipped_upload": max(0, _safe_int(last_stats.get("bytes_skipped_upload"))),
+        "bytes_downloaded": max(0, _safe_int(last_stats.get("bytes_downloaded"))),
+        "api_calls": max(0, _safe_int(last_stats.get("api_calls"))),
+        "first_ts": round(last_sync_at, 3),
+    }
+
+
+def _reconstruct_totals_from_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    if not events:
+        return {}
+    totals = {
+        "sync_runs": 0,
+        "ok_runs": 0,
+        "failed_runs": 0,
+        "upload_files": 0,
+        "skipped_upload_files": 0,
+        "download_files": 0,
+        "skipped_download_files": 0,
+        "bytes_uploaded": 0,
+        "bytes_uploaded_raw": 0,
+        "bytes_skipped_upload": 0,
+        "bytes_downloaded": 0,
+        "api_calls": 0,
+        "first_ts": 0.0,
+    }
+    first_ts = 0.0
+    for ev in events:
+        ev_ts = _safe_float(ev.get("ts"), 0.0)
+        if ev_ts > 0 and (first_ts <= 0 or ev_ts < first_ts):
+            first_ts = ev_ts
+        is_ok = str(ev.get("status") or "") == "ok"
+        totals["sync_runs"] += 1
+        totals["ok_runs"] += 1 if is_ok else 0
+        totals["failed_runs"] += 0 if is_ok else 1
+        totals["upload_files"] += max(0, _safe_int(ev.get("up_n")))
+        totals["skipped_upload_files"] += max(0, _safe_int(ev.get("up_skip_n")))
+        totals["download_files"] += max(0, _safe_int(ev.get("dn_n")))
+        totals["skipped_download_files"] += max(0, _safe_int(ev.get("dn_skip_n")))
+        totals["bytes_uploaded"] += max(0, _safe_int(ev.get("up_b")))
+        totals["bytes_uploaded_raw"] += max(0, _safe_int(ev.get("up_raw_b")))
+        totals["bytes_skipped_upload"] += max(0, _safe_int(ev.get("up_skip_b")))
+        totals["bytes_downloaded"] += max(0, _safe_int(ev.get("dn_b")))
+        totals["api_calls"] += max(0, _safe_int(ev.get("api_calls")))
+    totals["first_ts"] = round(first_ts, 3) if first_ts > 0 else 0.0
+    return totals
+
+
+def _read_drive_traffic_brief(raw_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Zero-I/O lightweight traffic summary for non-Traffic 10s polling (only totals needed for tab badge)."""
+    state = raw_state if isinstance(raw_state, dict) else (_read_raw_drive_sync_state() or {})
+    raw_totals = state.get("traffic_totals") if isinstance(state.get("traffic_totals"), dict) else {}
+    seeded = False
+    if not raw_totals:
+        raw_totals = _seed_totals_from_last_stats(state)
+        seeded = bool(raw_totals)
+    return {
+        "omitted": True,
+        "seeded_from_last_sync": seeded,
+        "totals": {
+            "sync_runs": max(0, _safe_int(raw_totals.get("sync_runs"))),
+            "ok_runs": max(0, _safe_int(raw_totals.get("ok_runs"))),
+            "failed_runs": max(0, _safe_int(raw_totals.get("failed_runs"))),
+            "bytes_uploaded": max(0, _safe_int(raw_totals.get("bytes_uploaded"))),
+            "bytes_downloaded": max(0, _safe_int(raw_totals.get("bytes_downloaded"))),
+        },
+    }
+
+
+def read_drive_traffic_summary(
+    raw_state: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+    local_device_id: str = "",
+) -> dict[str, Any]:
     """Build compact upload/download traffic analytics from local sync state & drive-traffic.jsonl."""
     ts_now = time.time() if now_ts is None else now_ts
     state = raw_state if isinstance(raw_state, dict) else (_read_raw_drive_sync_state() or {})
     events = _read_drive_traffic_events()
     raw_totals = state.get("traffic_totals") if isinstance(state.get("traffic_totals"), dict) else {}
     last_stats = state.get("last_stats") if isinstance(state.get("last_stats"), dict) else {}
-    last_sync_at = float(state.get("last_sync_at") or 0)
+    last_sync_at = _safe_float(state.get("last_sync_at"), 0.0)
     shard_traffic = state.get("shard_traffic") if isinstance(state.get("shard_traffic"), dict) else {}
     stored_shards = state.get("local_shards") if isinstance(state.get("local_shards"), list) else []
 
     seeded = False
-    if not raw_totals and not events and last_sync_at > 0 and last_stats:
+    if not raw_totals and events:
+        # State file was cleared/reset while drive-traffic.jsonl still holds recorded runs
+        raw_totals = _reconstruct_totals_from_events(events)
+    elif not raw_totals and not events and last_sync_at > 0 and last_stats:
         seeded = True
         dt_last = datetime.fromtimestamp(last_sync_at).astimezone()
         seeded_ev = {
@@ -2689,39 +2894,25 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
             "ts": round(last_sync_at, 3),
             "iso": str(state.get("last_sync_iso") or dt_last.isoformat(timespec="seconds")),
             "day": dt_last.date().isoformat(),
-            "status": str(state.get("status") or "ok"),
+            "status": "ok",
             "trigger": "auto",
             "dur_ms": 0,
-            "api_calls": 0,
-            "up_n": int(last_stats.get("uploaded") or 0),
-            "up_skip_n": int(last_stats.get("skipped_upload") or 0),
-            "up_b": int(last_stats.get("bytes_uploaded") or 0),
-            "up_raw_b": 0,
-            "up_skip_b": 0,
-            "dn_n": int(last_stats.get("downloaded") or 0),
-            "dn_skip_n": int(last_stats.get("skipped_download") or 0),
-            "dn_b": int(last_stats.get("bytes_downloaded") or 0),
-            "local_b": int(last_stats.get("bytes_total_local") or 0),
+            "api_calls": max(0, _safe_int(last_stats.get("api_calls"))),
+            "up_n": max(0, _safe_int(last_stats.get("uploaded"))),
+            "up_skip_n": max(0, _safe_int(last_stats.get("skipped_upload"))),
+            "up_b": max(0, _safe_int(last_stats.get("bytes_uploaded"))),
+            "up_raw_b": max(0, _safe_int(last_stats.get("bytes_uploaded_raw"))),
+            "up_skip_b": max(0, _safe_int(last_stats.get("bytes_skipped_upload"))),
+            "dn_n": max(0, _safe_int(last_stats.get("downloaded"))),
+            "dn_skip_n": max(0, _safe_int(last_stats.get("skipped_download"))),
+            "dn_b": max(0, _safe_int(last_stats.get("bytes_downloaded"))),
+            "local_b": max(0, _safe_int(last_stats.get("bytes_total_local"))),
             "files": [],
         }
         events = [seeded_ev]
-        raw_totals = {
-            "sync_runs": 1,
-            "ok_runs": 1 if state.get("status") == "ok" else 0,
-            "failed_runs": 0 if state.get("status") == "ok" else 1,
-            "upload_files": seeded_ev["up_n"],
-            "skipped_upload_files": seeded_ev["up_skip_n"],
-            "download_files": seeded_ev["dn_n"],
-            "skipped_download_files": seeded_ev["dn_skip_n"],
-            "bytes_uploaded": seeded_ev["up_b"],
-            "bytes_uploaded_raw": 0,
-            "bytes_skipped_upload": 0,
-            "bytes_downloaded": seeded_ev["dn_b"],
-            "api_calls": 0,
-            "first_ts": round(last_sync_at, 3),
-        }
+        raw_totals = _seed_totals_from_last_stats(state)
 
-    # Windowed & daily aggregation over drive-traffic.jsonl events
+    # Windowed & daily aggregation over drive-traffic.jsonl events (derived in current local timezone)
     now_local = datetime.fromtimestamp(ts_now).astimezone()
     today_day = now_local.date()
     today_str = today_day.isoformat()
@@ -2735,22 +2926,29 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
     win_d7 = _empty_win()
     win_d30 = _empty_win()
     daily_map: dict[str, dict[str, Any]] = {}
+    oldest_ev_ts = 0.0
 
     for ev in events:
-        ev_ts = float(ev.get("ts") or 0)
-        day_s = str(ev.get("day") or "")
-        if not day_s and ev_ts > 0:
-            day_s = datetime.fromtimestamp(ev_ts).astimezone().date().isoformat()
-        if not day_s:
+        ev_ts = _safe_float(ev.get("ts"), 0.0)
+        if ev_ts > 0:
+            if oldest_ev_ts <= 0 or ev_ts < oldest_ev_ts:
+                oldest_ev_ts = ev_ts
+            try:
+                day_s = datetime.fromtimestamp(ev_ts).astimezone().date().isoformat()
+            except (OverflowError, OSError, ValueError):
+                day_s = str(ev.get("day") or "")
+        else:
+            day_s = str(ev.get("day") or "")
+        if not day_s or day_s > today_str:
             continue
-        up_b = max(0, int(ev.get("up_b") or 0))
-        up_raw_b = max(0, int(ev.get("up_raw_b") or 0))
-        up_skip_b = max(0, int(ev.get("up_skip_b") or 0))
-        dn_b = max(0, int(ev.get("dn_b") or 0))
-        up_n = max(0, int(ev.get("up_n") or 0))
-        up_skip_n = max(0, int(ev.get("up_skip_n") or 0))
-        dn_n = max(0, int(ev.get("dn_n") or 0))
-        api_c = max(0, int(ev.get("api_calls") or 0))
+        up_b = max(0, _safe_int(ev.get("up_b")))
+        up_raw_b = max(0, _safe_int(ev.get("up_raw_b")))
+        up_skip_b = max(0, _safe_int(ev.get("up_skip_b")))
+        dn_b = max(0, _safe_int(ev.get("dn_b")))
+        up_n = max(0, _safe_int(ev.get("up_n")))
+        up_skip_n = max(0, _safe_int(ev.get("up_skip_n")))
+        dn_n = max(0, _safe_int(ev.get("dn_n")))
+        api_c = max(0, _safe_int(ev.get("api_calls")))
         is_ok = 1 if str(ev.get("status") or "") == "ok" else 0
 
         def _acc(target: dict[str, Any]) -> None:
@@ -2767,9 +2965,9 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
 
         if day_s == today_str:
             _acc(win_today)
-        if day_s >= d7_start:
+        if d7_start <= day_s <= today_str:
             _acc(win_d7)
-        if day_s >= d30_start:
+        if d30_start <= day_s <= today_str:
             _acc(win_d30)
             slot = daily_map.get(day_s)
             if slot is None:
@@ -2785,7 +2983,6 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
 
     # Local shard breakdown (current snapshot merged with cumulative per-shard upload stats)
     local_shards: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
     by_kind: dict[str, dict[str, int]] = {
         "usage": {"files": 0, "gz_bytes": 0, "raw_bytes": 0, "items": 0, "upload_count": 0, "total_uploaded_bytes": 0},
         "quota": {"files": 0, "gz_bytes": 0, "raw_bytes": 0, "items": 0, "upload_count": 0, "total_uploaded_bytes": 0},
@@ -2798,16 +2995,15 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
         fname = str(sh.get("name") or "").strip()
         if not fname:
             continue
-        seen_names.add(fname)
         kind = str(sh.get("kind") or _classify_sync_shard_name(fname)[0])
         month = str(sh.get("month") or _classify_sync_shard_name(fname)[2])
-        items_n = max(0, int(sh.get("items") or 0))
-        raw_b = max(0, int(sh.get("raw_bytes") or 0))
-        gz_b = max(0, int(sh.get("gz_bytes") or 0))
+        items_n = max(0, _safe_int(sh.get("items")))
+        raw_b = max(0, _safe_int(sh.get("raw_bytes")))
+        gz_b = max(0, _safe_int(sh.get("gz_bytes")))
         st_rec = shard_traffic.get(fname) if isinstance(shard_traffic.get(fname), dict) else {}
-        up_cnt = max(0, int(st_rec.get("upload_count") or 0))
-        tot_up_b = max(0, int(st_rec.get("total_bytes") or 0))
-        last_up = float(st_rec.get("last_uploaded_at") or 0)
+        up_cnt = max(0, _safe_int(st_rec.get("upload_count")))
+        tot_up_b = max(0, _safe_int(st_rec.get("total_bytes")))
+        last_up = _safe_float(st_rec.get("last_uploaded_at"), 0.0)
         saved_pct = round((1.0 - gz_b / raw_b) * 100.0, 1) if raw_b > 0 and gz_b <= raw_b else 0.0
         bpi = round(gz_b / items_n, 1) if items_n > 0 and gz_b > 0 else None
         local_shards.append(
@@ -2857,36 +3053,39 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
             if kind in by_kind:
                 by_kind[kind]["files"] += 1
 
-    # Sort local shards: usage (newest month first) -> quota -> manifest
-    kind_order = {"usage": 0, "quota": 1, "manifest": 2, "other": 3}
-    local_shards.sort(key=lambda s: (kind_order.get(s["kind"], 9), "" if s["kind"] != "usage" else s["month"]), reverse=False)
-    # Keep usage shards newest-month first while preserving kind order
+    # Sort local shards: usage (newest date/month first) -> quota -> manifest
+    kind_order = {"quota": 1, "manifest": 2, "other": 3}
     usage_sh = sorted([s for s in local_shards if s["kind"] == "usage"], key=lambda s: s["month"], reverse=True)
-    other_sh = [s for s in local_shards if s["kind"] != "usage"]
+    other_sh = sorted([s for s in local_shards if s["kind"] != "usage"], key=lambda s: (kind_order.get(s["kind"], 9), s["name"]))
     local_shards = usage_sh + other_sh
 
-    peer_cache_bytes, peer_files_count, peer_devices = _scan_peer_disk_storage()
-    local_cloud_bytes = sum(s["gz_bytes"] for s in local_shards) or max(0, int(last_stats.get("bytes_total_local") or 0))
+    eff_local_id = local_device_id or get_device_identity()[0]
+    peer_cache_bytes, peer_files_count, peer_devices = _scan_peer_disk_storage(eff_local_id)
+    local_cloud_bytes = sum(s["gz_bytes"] for s in local_shards) or max(0, _safe_int(last_stats.get("bytes_total_local")))
     local_raw_bytes = sum(s["raw_bytes"] for s in local_shards)
 
-    tot_up_b = max(0, int(raw_totals.get("bytes_uploaded") or 0))
-    tot_up_raw_b = max(0, int(raw_totals.get("bytes_uploaded_raw") or 0))
-    tot_up_skip_b = max(0, int(raw_totals.get("bytes_skipped_upload") or 0))
-    tot_dn_b = max(0, int(raw_totals.get("bytes_downloaded") or 0))
-    tot_up_files = max(0, int(raw_totals.get("upload_files") or 0))
-    tot_skip_files = max(0, int(raw_totals.get("skipped_upload_files") or 0))
-    tot_dn_files = max(0, int(raw_totals.get("download_files") or 0))
-    tot_dn_skip_files = max(0, int(raw_totals.get("skipped_download_files") or 0))
-    tot_runs = max(0, int(raw_totals.get("sync_runs") or 0))
-    tot_ok = max(0, int(raw_totals.get("ok_runs") or 0))
-    tot_fail = max(0, int(raw_totals.get("failed_runs") or 0))
-    tot_api = max(0, int(raw_totals.get("api_calls") or 0))
-    first_ts = float(raw_totals.get("first_ts") or 0)
+    tot_up_b = max(0, _safe_int(raw_totals.get("bytes_uploaded")))
+    tot_up_raw_b = max(0, _safe_int(raw_totals.get("bytes_uploaded_raw")))
+    tot_up_skip_b = max(0, _safe_int(raw_totals.get("bytes_skipped_upload")))
+    tot_dn_b = max(0, _safe_int(raw_totals.get("bytes_downloaded")))
+    tot_up_files = max(0, _safe_int(raw_totals.get("upload_files")))
+    tot_skip_files = max(0, _safe_int(raw_totals.get("skipped_upload_files")))
+    tot_dn_files = max(0, _safe_int(raw_totals.get("download_files")))
+    tot_dn_skip_files = max(0, _safe_int(raw_totals.get("skipped_download_files")))
+    tot_runs = max(0, _safe_int(raw_totals.get("sync_runs")))
+    tot_ok = max(0, _safe_int(raw_totals.get("ok_runs")))
+    tot_fail = max(0, _safe_int(raw_totals.get("failed_runs")))
+    tot_api = max(0, _safe_int(raw_totals.get("api_calls")))
+    first_ts = _safe_float(raw_totals.get("first_ts"), 0.0)
 
-    if tot_up_raw_b > 0 and tot_up_b <= tot_up_raw_b:
+    # Prefer cumulative compressed upload ratio when actual compressed shards have been uploaded;
+    # fall back to local shard ratio if only uncompressed manifest heartbeats were tracked so far.
+    if tot_up_raw_b > tot_up_b and tot_up_raw_b > 0:
         comp_saved_pct: float | None = round((1.0 - tot_up_b / tot_up_raw_b) * 100.0, 1)
-    elif local_raw_bytes > 0 and local_cloud_bytes <= local_raw_bytes:
+    elif local_raw_bytes > local_cloud_bytes and local_raw_bytes > 0:
         comp_saved_pct = round((1.0 - local_cloud_bytes / local_raw_bytes) * 100.0, 1)
+    elif tot_up_raw_b > 0 and tot_up_b <= tot_up_raw_b:
+        comp_saved_pct = round((1.0 - tot_up_b / tot_up_raw_b) * 100.0, 1)
     else:
         comp_saved_pct = None
 
@@ -2897,11 +3096,13 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
     usage_gz = by_kind["usage"]["gz_bytes"]
     bytes_per_request: float | None = round(usage_gz / usage_items, 1) if usage_items > 0 and usage_gz > 0 else None
 
-    # Active tracking span in days (clamped to [1, 30]) for daily average & monthly projection
-    earliest_30d_ts = first_ts if first_ts > 0 else (events[0]["ts"] if events else 0.0)
+    # Active tracking span in days (clamped to retained log span and [1, 30]) for daily avg & monthly projection
+    if oldest_ev_ts > 0 and first_ts > 0:
+        earliest_30d_ts = max(first_ts, oldest_ev_ts) if (oldest_ev_ts - first_ts) > 86400 else first_ts
+    else:
+        earliest_30d_ts = oldest_ev_ts or first_ts
     if earliest_30d_ts > 0 and win_d30["up_b"] > 0:
         raw_span_days = max(0.0, (ts_now - earliest_30d_ts) / 86400.0)
-        # Use whole-day calendar granularity so a 10-minute session counts as 1 day (not 1/144 day)
         span_days_cal = max(1, min(30, int(raw_span_days) + 1))
         avg_daily_up_b = round(win_d30["up_b"] / span_days_cal)
         est_monthly_up_b = round(avg_daily_up_b * 30)
@@ -2914,26 +3115,27 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
     for ev in reversed(events[-30:]):
         recent_out.append(
             {
-                "ts": round(float(ev.get("ts") or 0), 3),
+                "ts": round(_safe_float(ev.get("ts"), 0.0), 3),
                 "iso": str(ev.get("iso") or ""),
                 "day": str(ev.get("day") or ""),
                 "status": str(ev.get("status") or ""),
                 "reason": str(ev.get("reason") or ""),
                 "trigger": str(ev.get("trigger") or "auto"),
-                "dur_ms": max(0, int(ev.get("dur_ms") or 0)),
-                "api_calls": max(0, int(ev.get("api_calls") or 0)),
-                "up_n": max(0, int(ev.get("up_n") or 0)),
-                "up_skip_n": max(0, int(ev.get("up_skip_n") or 0)),
-                "up_b": max(0, int(ev.get("up_b") or 0)),
-                "up_raw_b": max(0, int(ev.get("up_raw_b") or 0)),
-                "up_skip_b": max(0, int(ev.get("up_skip_b") or 0)),
-                "dn_n": max(0, int(ev.get("dn_n") or 0)),
-                "dn_b": max(0, int(ev.get("dn_b") or 0)),
+                "dur_ms": max(0, _safe_int(ev.get("dur_ms"))),
+                "api_calls": max(0, _safe_int(ev.get("api_calls"))),
+                "up_n": max(0, _safe_int(ev.get("up_n"))),
+                "up_skip_n": max(0, _safe_int(ev.get("up_skip_n"))),
+                "up_b": max(0, _safe_int(ev.get("up_b"))),
+                "up_raw_b": max(0, _safe_int(ev.get("up_raw_b"))),
+                "up_skip_b": max(0, _safe_int(ev.get("up_skip_b"))),
+                "dn_n": max(0, _safe_int(ev.get("dn_n"))),
+                "dn_b": max(0, _safe_int(ev.get("dn_b"))),
                 "files": ev.get("files") if isinstance(ev.get("files"), list) else [],
             }
         )
 
     return {
+        "omitted": False,
         "seeded_from_last_sync": seeded,
         "totals": {
             "sync_runs": tot_runs,
@@ -2975,7 +3177,11 @@ def read_drive_traffic_summary(raw_state: dict[str, Any] | None = None, now_ts: 
     }
 
 
-def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
+def read_drive_sync_status(
+    now_ts: float | None = None,
+    include_traffic: bool = True,
+    local_device_id: str = "",
+) -> dict[str, Any]:
     """Fast non-blocking summary of Google Drive multi-device sync state."""
     ts_now = time.time() if now_ts is None else now_ts
     cfg = load_ui_settings()
@@ -2984,10 +3190,13 @@ def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
     interval_sec = int(cfg.get("drive_sync_interval_sec", 600))
     gdrive_bin, bin_mode = _find_gdrive_binary()
     raw = _read_raw_drive_sync_state() or {}
-    last_sync_at = float(raw.get("last_sync_at") or 0)
-    last_attempt_at = float(raw.get("last_attempt_at") or 0)
-    backoff_until = float(raw.get("backoff_until") or 0)
-    status = str(raw.get("status") or ("idle" if gdrive_bin else "cli_missing"))
+    raw_folder = str(raw.get("folder_name") or "")
+    folder_changed = bool(raw_folder and raw_folder != folder_name)
+    last_sync_at = 0.0 if folder_changed else _safe_float(raw.get("last_sync_at"), 0.0)
+    last_attempt_at = _safe_float(raw.get("last_attempt_at"), 0.0)
+    backoff_until = _safe_float(raw.get("backoff_until"), 0.0)
+    raw_status = str(raw.get("status") or ("idle" if gdrive_bin else "cli_missing"))
+    status = "idle" if (folder_changed and raw_status == "ok") else raw_status
     if not enabled:
         status = "disabled"
     elif not gdrive_bin:
@@ -2996,8 +3205,18 @@ def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
     backoff_remaining = max(0, round(backoff_until - ts_now)) if backoff_until > ts_now else 0
     needs_sync = False
     if enabled and gdrive_bin and interval_sec > 0 and backoff_remaining <= 0:
-        if last_attempt_at <= 0 or (ts_now - last_attempt_at) >= interval_sec:
+        if (
+            folder_changed
+            or last_attempt_at <= 0
+            or raw_status != "ok"
+            or (ts_now - last_attempt_at) >= interval_sec
+        ):
             needs_sync = True
+    traffic_obj = (
+        read_drive_traffic_summary(raw, ts_now, local_device_id=local_device_id)
+        if include_traffic
+        else _read_drive_traffic_brief(raw)
+    )
     return {
         "enabled": enabled,
         "cli_available": bool(gdrive_bin),
@@ -3006,17 +3225,17 @@ def read_drive_sync_status(now_ts: float | None = None) -> dict[str, Any]:
         "reason": str(raw.get("reason") or ""),
         "message": str(raw.get("message") or ""),
         "folder_name": folder_name,
-        "folder_id": str(raw.get("folder_id") or ""),
+        "folder_id": "" if folder_changed else str(raw.get("folder_id") or ""),
         "interval_sec": interval_sec,
         "last_sync_at": last_sync_at,
-        "last_sync_iso": str(raw.get("last_sync_iso") or ""),
+        "last_sync_iso": "" if folder_changed else str(raw.get("last_sync_iso") or ""),
         "last_attempt_at": last_attempt_at,
         "backoff_until": round(backoff_until, 3) if backoff_until > 0 else 0.0,
         "age_sec": age_sec,
         "backoff_remaining_sec": backoff_remaining,
         "needs_sync": needs_sync,
-        "stats": raw.get("last_stats") if isinstance(raw.get("last_stats"), dict) else {},
-        "traffic": read_drive_traffic_summary(raw, ts_now),
+        "stats": {} if folder_changed else (raw.get("last_stats") if isinstance(raw.get("last_stats"), dict) else {}),
+        "traffic": traffic_obj,
     }
 
 
@@ -3308,7 +3527,10 @@ def _decode_usage_shard_v2(
         if not isinstance(grp, list) or len(grp) < 5:
             continue
         cid = str(grp[0] or "")[:64]
-        ag_i, k_i, count, t0 = int(grp[1]), int(grp[2]), int(grp[3]), int(grp[4])
+        ag_i = _safe_int(grp[1], 0)
+        k_i = _safe_int(grp[2], 0)
+        count = _safe_int(grp[3], 0)
+        t0 = _safe_int(grp[4], 0)
         agent = str(ags[ag_i]) if 0 <= ag_i < len(ags) else "Antigravity"
         kind = "cli" if (0 <= k_i < len(ks) and ks[k_i] == "cli") else "app"
         cur_t = t0
@@ -3317,22 +3539,26 @@ def _decode_usage_shard_v2(
         for _ in range(max(0, count)):
             if pos >= total_n:
                 break
-            cur_t += max(0, int(dt_col[pos]))
-            cur_st += int(st_col[pos])
-            cur_cr += int(cr_col[pos])
+            cur_t += max(0, _safe_int(dt_col[pos], 0))
+            cur_st += _safe_int(st_col[pos], 0)
+            cur_cr += _safe_int(cr_col[pos], 0)
             ts = cur_t / ts_div
             if ts <= 0:
                 pos += 1
                 continue
-            at = fromtimestamp(ts).astimezone()
-            mi = int(m_col[pos])
-            rmi = int(rm_col[pos])
-            spki = int(spk_col[pos])
+            try:
+                at = fromtimestamp(ts).astimezone()
+            except (OverflowError, OSError, ValueError):
+                pos += 1
+                continue
+            mi = _safe_int(m_col[pos], 0)
+            rmi = _safe_int(rm_col[pos], 0)
+            spki = _safe_int(spk_col[pos], 0)
             raw_model = str(rms[rmi]) if 0 <= rmi < len(rms) else ""
             model = _resolve_synced_model(str(ms[mi]) if 0 <= mi < len(ms) else "", raw_model)
-            inp = max(0, int(in_col[pos]))
-            out = max(0, int(out_col[pos]))
-            th_enc = int(th_col[pos])
+            inp = max(0, _safe_int(in_col[pos], 0))
+            out = max(0, _safe_int(out_col[pos], 0))
+            th_enc = _safe_int(th_col[pos], -1)
             if th_enc < 0:
                 th = 0
                 an = 0
@@ -3340,9 +3566,9 @@ def _decode_usage_shard_v2(
                 th = min(out, th_enc)
                 an = max(0, out - th)
             cr = max(0, cur_cr)
-            cw = max(0, int(cw_col[pos]))
-            ttft = max(0, int(ttft_col[pos]))
-            dur = max(0, int(dur_col[pos]))
+            cw = max(0, _safe_int(cw_col[pos], 0))
+            ttft = max(0, _safe_int(ttft_col[pos], 0))
+            dur = max(0, _safe_int(dur_col[pos], 0))
             spk = str(spks[spki]) if 0 <= spki < len(spks) else ""
             sp, spo, is_e2e = _reconstruct_speed_fields(out, ttft, dur, th, an, spk)
             append(
@@ -3388,32 +3614,45 @@ def _build_local_sync_artifacts_detailed(
     quota_history: list[dict[str, Any]],
     device_id: str,
     device_name: str,
+    now_ts: float | None = None,
 ) -> tuple[dict[str, tuple[bytes, str, str]], dict[str, dict[str, Any]]]:
-    """Build deterministic, maximally compressed per-device metadata-only sync payloads + size metadata."""
+    """Build deterministic, maximally compressed per-device metadata-only sync payloads + size metadata.
+
+    Active current-month usage is sharded by UTC day (`usage_<dev>_YYYY-MM-DD.jsonl.gz`, ~2-6 KB/day)
+    so frequent 10m syncs only re-upload today's delta instead of the whole month, while historical
+    months automatically compact into frozen monthly archives (`usage_<dev>_YYYY-MM.jsonl.gz`).
+    """
     artifacts: dict[str, tuple[bytes, str, str]] = {}
     shard_meta: dict[str, dict[str, Any]] = {}
-    by_month: dict[str, list[dict[str, Any]]] = {}
+    ts_ref = time.time() if now_ts is None else now_ts
+    cur_utc_month = datetime.fromtimestamp(ts_ref, tz=timezone.utc).strftime("%Y-%m")
+    by_bucket: dict[str, list[dict[str, Any]]] = {}
+    months_seen: set[str] = set()
     for rec in records:
         ts_val = rec.get("ts")
         if ts_val is None and rec.get("time") is not None:
             ts_val = rec["time"].timestamp()
         if not ts_val or ts_val <= 0:
             continue
-        month = datetime.fromtimestamp(float(ts_val), tz=timezone.utc).strftime("%Y-%m")
-        by_month.setdefault(month, []).append(rec)
+        dt_utc = datetime.fromtimestamp(float(ts_val), tz=timezone.utc)
+        rec_month = dt_utc.strftime("%Y-%m")
+        months_seen.add(rec_month)
+        bucket_key = dt_utc.strftime("%Y-%m-%d") if rec_month >= cur_utc_month else rec_month
+        by_bucket.setdefault(bucket_key, []).append(rec)
 
-    months = sorted(by_month.keys())
-    for month in months:
-        raw_bytes = _encode_usage_shard_v2(by_month[month], device_id, device_name)
+    months = sorted(months_seen)
+    shard_keys = sorted(by_bucket.keys())
+    for bucket_key in shard_keys:
+        raw_bytes = _encode_usage_shard_v2(by_bucket[bucket_key], device_id, device_name)
         gz_bytes = _gzip_deterministic(raw_bytes)
         sha = hashlib.sha256(raw_bytes).hexdigest()
-        fname = f"usage_{device_id}_{month}.jsonl.gz"
+        fname = f"usage_{device_id}_{bucket_key}.jsonl.gz"
         artifacts[fname] = (gz_bytes, sha, "application/gzip")
         shard_meta[fname] = {
             "name": fname,
             "kind": "usage",
-            "month": month,
-            "items": len(by_month[month]),
+            "month": bucket_key,
+            "items": len(by_bucket[bucket_key]),
             "raw_bytes": len(raw_bytes),
             "gz_bytes": len(gz_bytes),
         }
@@ -3437,13 +3676,14 @@ def _build_local_sync_artifacts_detailed(
 
     plat = _sanitize_sync_ident(f"{platform.system()}-{platform.machine()}".strip("-"), 48, "unknown")
     # Hash only structural device identity fields (not volatile record/snapshot counts) so
-    # `device_<id>.json` is uploaded once per device / rename / new month, cutting write calls ~33%.
+    # `device_<id>.json` is uploaded once per device / rename / new shard bucket, cutting write calls.
     stable_manifest_sig_core = {
         "v": DRIVE_SYNC_SCHEMA_VERSION,
         "device_id": device_id,
         "device_name": device_name,
         "platform": plat,
         "months": months,
+        "shards": shard_keys,
     }
     manifest_sig = hashlib.sha256(
         json.dumps(stable_manifest_sig_core, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -3604,8 +3844,13 @@ def _sync_google_drive_locked(
     remote_files_state = {} if folder_changed else dict(prev_state.get("remote_files") or {})
     manifest_uploaded_at = 0.0 if folder_changed else float(prev_state.get("manifest_uploaded_at") or 0.0)
 
-    # Lifetime traffic counters & per-shard upload counters persist across folder switches
+    # Lifetime traffic counters & per-shard upload counters persist across folder switches.
+    # If upgrading from a legacy state without `traffic_totals`, preserve the seeded `last_stats` baseline
+    # (or reconstruct from drive-traffic.jsonl if state was reset) so cumulative bytes never drop to 0.
     raw_prev_totals = prev_state.get("traffic_totals") if isinstance(prev_state.get("traffic_totals"), dict) else {}
+    if not raw_prev_totals:
+        existing_ev = _read_drive_traffic_events()
+        raw_prev_totals = _reconstruct_totals_from_events(existing_ev) if existing_ev else _seed_totals_from_last_stats(prev_state)
     prev_shard_traffic = prev_state.get("shard_traffic") if isinstance(prev_state.get("shard_traffic"), dict) else {}
     shard_traffic: dict[str, dict[str, Any]] = {
         str(k): dict(v) for k, v in prev_shard_traffic.items() if isinstance(v, dict)
@@ -3700,6 +3945,10 @@ def _sync_google_drive_locked(
             "shard_traffic": shard_traffic,
             "local_shards": local_shards_snapshot,
         }
+        if folder_changed:
+            state["last_sync_at"] = 0.0
+            state["last_sync_iso"] = ""
+            state["last_stats"] = {}
         _write_drive_sync_state(state)
         return read_drive_sync_status(done_ts)
 
@@ -3833,8 +4082,6 @@ def _sync_google_drive_locked(
             rc, out, err = _run_gdrive(gdrive_bin, args, allow_retry=allow_retry, call_counter=api_calls)
             if rc != 0:
                 err_kind, err_msg = _classify_gdrive_error(out, err, rc)
-                # Persist partial progress so completed uploads aren't redone next time
-                prev_state = {**prev_state, "folder_id": folder_id, "folder_name": folder_name, "uploaded_hashes": uploaded_hashes}
                 return _fail(err_kind, err_kind, err_msg)
             now_up = time.time()
             uploaded_hashes[fname] = content_sha
@@ -3861,6 +4108,31 @@ def _sync_google_drive_locked(
             st_slot["total_bytes"] = int(st_slot.get("total_bytes") or 0) + gz_len
             st_slot["total_raw_bytes"] = int(st_slot.get("total_raw_bytes") or 0) + raw_len
             st_slot["last_uploaded_at"] = round(now_up, 3)
+
+    # 3b. Best-effort cleanup of superseded own-device usage shards on Drive
+    #     (e.g. old current-month monolithic shard replaced by daily shards, or prior-month daily
+    #      shards after month-end compaction into a single monthly archive) & prune stale state keys.
+    active_artifact_names = set(artifacts.keys())
+    for rem_fname, rem_entry in sorted(remote_by_name.items()):
+        m_own = PEER_USAGE_FILE_RE.match(rem_fname)
+        if m_own and m_own.group(1).lower() == dev_id and rem_fname not in active_artifact_names:
+            rem_fid = str(rem_entry.get("id") or "")
+            if rem_fid:
+                _run_gdrive(
+                    gdrive_bin,
+                    ["mutate", "trash", rem_fid, "--json"],
+                    allow_retry=False,
+                    call_counter=api_calls,
+                )
+    uploaded_hashes = {k: v for k, v in uploaded_hashes.items() if k in active_artifact_names}
+    if len(shard_traffic) > len(active_artifact_names) + 36:
+        inactive_keys = sorted(
+            (k for k in shard_traffic.keys() if k not in active_artifact_names),
+            key=lambda k: _safe_float((shard_traffic.get(k) or {}).get("last_uploaded_at"), 0.0),
+            reverse=True,
+        )[:36]
+        keep_keys = active_artifact_names | set(inactive_keys)
+        shard_traffic = {k: v for k, v in shard_traffic.items() if k in keep_keys}
 
     # 4. Download ONLY new/changed peer device files into sync-peers/
     peers_dir = _sync_peers_dir()
@@ -3907,13 +4179,6 @@ def _sync_google_drive_locked(
                     except OSError:
                         pass
                     err_kind, err_msg = _classify_gdrive_error(out, err, rc)
-                    prev_state = {
-                        **prev_state,
-                        "folder_id": folder_id,
-                        "folder_name": folder_name,
-                        "uploaded_hashes": uploaded_hashes,
-                        "remote_files": remote_files_state,
-                    }
                     return _fail(err_kind, err_kind, err_msg)
                 os.replace(tmp_dl, dest)
                 try:
@@ -4088,7 +4353,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
                     if raw_manifest_name:
                         rec["device_name"] = raw_manifest_name[:48]
                     peer_records.append(rec)
-        except (OSError, EOFError, gzip.BadGzipFile):
+        except (OSError, EOFError, gzip.BadGzipFile, TypeError, ValueError, OverflowError, KeyError, IndexError):
             continue
 
     peer_quota: list[dict[str, Any]] = []
@@ -4097,7 +4362,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
             with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as gz:
                 lines = gz.read().splitlines()
             peer_quota.extend(_parse_quota_history_lines(lines, fallback_device_id=did))
-        except (OSError, EOFError, gzip.BadGzipFile):
+        except (OSError, EOFError, gzip.BadGzipFile, TypeError, ValueError, OverflowError, KeyError, IndexError):
             continue
 
     return peer_records, peer_quota, manifests
@@ -4435,15 +4700,54 @@ def build_reconciliation(
         meta = series_meta[bk]
         g_key = meta["group_key"]
 
+        win_dur_sec = 5 * 3600 if meta["window"] == "5h" else (7 * 86400 if meta["window"] == "weekly" else 0)
+
         # Sanitize per-series timeline against multi-device clock skew and same-second collisions:
-        # 1. Drop stale pre-reset snapshots from a fast clock whose `reset_time` jumps backward > 1h
-        #    behind a newer window we already observed.
-        # 2. Coalesce simultaneous / <=1.5s multi-device snapshots within the same window so two
-        #    replicas at identical `ts` never emit a 0-second `unaccounted` interval.
+        # 1. Reject slow-clock peer outliers whose `reset_time` sits impossibly far ahead of their
+        #    own `ts` (`> win_dur_sec + 1800`) OR jumps >1h ahead of subsequent snapshots from other
+        #    devices, so a single slow-clock peer can never poison `max_rt_dt` and wipe accurate peers.
+        # 2. Drop stale pre-reset snapshots from a fast clock whose `reset_time` jumps backward >1h
+        #    behind a verified newer window.
+        # 3. Coalesce simultaneous / <=1.5s multi-device snapshots within the same window (excluding
+        #    `rt_passed` / `rt_jumped` / rebound resets) while preserving non-empty `rt`.
+        raw_rts = [parse_time(p["rt"]) if p["rt"] else None for p in raw_pts]
+        has_multi_dev = len({p["device_id"] for p in raw_pts}) >= 2
         pts: list[dict[str, Any]] = []
         max_rt_dt: datetime | None = None
-        for cand in raw_pts:
-            cand_rt_dt = parse_time(cand["rt"]) if cand["rt"] else None
+        for r_idx, cand in enumerate(raw_pts):
+            cand_rt_dt = raw_rts[r_idx]
+            if cand_rt_dt is not None and has_multi_dev and r_idx + 1 < len(raw_pts):
+                # 1. Slow-clock cross-device outlier guard:
+                #    Only applies when multiple devices exist and this snapshot jumps >1h ahead of a
+                #    later snapshot from ANOTHER device. Drop it if either:
+                #    (a) no other device ever confirms `cand_rt_dt` within the window, OR
+                #    (b) `cand` is self-inconsistent (`rt - ts > win_dur + 30m`) while another
+                #        well-clocked device (`rt - ts <= win_dur + 30m`) is still in the older
+                #        window >2 minutes later.
+                cand_over_win = win_dur_sec > 0 and (cand_rt_dt.timestamp() - cand["ts"]) > win_dur_sec + 1800
+                later_older = False
+                later_older_sustained_valid = False
+                later_newer = False
+                look_end = cand["ts"] + (win_dur_sec if win_dur_sec > 0 else 18000)
+                for k_next in range(r_idx + 1, len(raw_pts)):
+                    nxt = raw_pts[k_next]
+                    if nxt["ts"] > look_end:
+                        break
+                    nxt_rt = raw_rts[k_next]
+                    if nxt_rt is None or nxt["device_id"] == cand["device_id"]:
+                        continue
+                    if (cand_rt_dt - nxt_rt).total_seconds() > 3600:
+                        later_older = True
+                        if (
+                            cand_over_win
+                            and (nxt["ts"] - cand["ts"]) > 120.0
+                            and (nxt_rt.timestamp() - nxt["ts"]) <= win_dur_sec + 1800
+                        ):
+                            later_older_sustained_valid = True
+                    elif (nxt_rt - cand_rt_dt).total_seconds() >= -300:
+                        later_newer = True
+                if (later_older and not later_newer) or later_older_sustained_valid:
+                    continue
             if cand_rt_dt is not None and max_rt_dt is not None:
                 if (max_rt_dt - cand_rt_dt).total_seconds() > 3600:
                     continue
@@ -4457,6 +4761,15 @@ def build_reconciliation(
                         and cand_rt_dt is not None
                         and (cand_rt_dt - prev_rt_p).total_seconds() > 3600
                     )
+                    near_rt_passed = bool(
+                        prev_rt_p is not None
+                        and prev_rt_p.timestamp() < cand["ts"]
+                        and (
+                            cand["r"] >= 0.9995
+                            or cand_rt_dt is None
+                            or (cand_rt_dt - prev_rt_p).total_seconds() > 3600
+                        )
+                    )
                     near_rebound_reset = bool(
                         not near_rt_jumped
                         and (cand["r"] - prev_p["r"]) >= 0.05
@@ -4467,11 +4780,14 @@ def build_reconciliation(
                             or abs((cand_rt_dt - prev_rt_p).total_seconds()) > 300
                         )
                     )
-                    if not near_rt_jumped and not near_rebound_reset:
+                    if not near_rt_jumped and not near_rt_passed and not near_rebound_reset:
                         # Same window, <=1.5s apart: keep the lower remaining_fraction (fresher deduction)
-                        # to avoid emitting a 0-second phantom drop between two server replicas.
+                        # and preserve non-empty `rt` to avoid losing reset metadata.
+                        eff_rt = cand["rt"] or prev_p["rt"]
                         if cand["r"] < prev_p["r"] - 1e-9:
-                            pts[-1] = {**cand, "ts": max(prev_p["ts"], cand["ts"])}
+                            pts[-1] = {**cand, "ts": max(prev_p["ts"], cand["ts"]), "rt": eff_rt}
+                        elif not prev_p["rt"] and cand["rt"]:
+                            pts[-1] = {**prev_p, "rt": cand["rt"]}
                         if cand_rt_dt is not None and (max_rt_dt is None or cand_rt_dt > max_rt_dt):
                             max_rt_dt = cand_rt_dt
                         continue
@@ -4480,8 +4796,6 @@ def build_reconciliation(
                 max_rt_dt = cand_rt_dt
         if not pts:
             continue
-
-        win_dur_sec = 5 * 3600 if meta["window"] == "5h" else (7 * 86400 if meta["window"] == "weekly" else 0)
 
         # Pass 1: Build raw snapshot-to-snapshot intervals & partition timeline into reset-delimited windows
         intervals: list[dict[str, Any]] = []
@@ -4533,17 +4847,21 @@ def build_reconciliation(
                 mid_rt_iso = ""
                 if has_mid_rt and prev_rt_dt is not None:
                     mid_rt_ts = prev_rt_dt.timestamp()
-                    # Across multi-window sleep gaps (e.g. >5h for 5h window), clamp the new window's
-                    # reset origin to `curr_rt_dt - win_dur_sec` so expired-window calls aren't pulled in.
+                    # Across multi-window sleep gaps (e.g. >5h for 5h window), `prev_rt_dt` belongs to
+                    # an expired window; clamp the new window's reset origin to `curr_rt_dt - win_dur_sec`,
+                    # or drop `mid_rt_ts` if `curr` already landed at/before the clamped start.
                     if (
                         win_dur_sec > 0
                         and curr_rt_dt is not None
                         and (curr_rt_dt - prev_rt_dt).total_seconds() > win_dur_sec + 300
                     ):
                         clamped_start = curr_rt_dt.timestamp() - win_dur_sec
-                        if mid_rt_ts < clamped_start < curr["ts"]:
+                        if prev["ts"] < clamped_start < curr["ts"]:
                             mid_rt_ts = clamped_start
-                    mid_rt_iso = datetime.fromtimestamp(mid_rt_ts).astimezone().isoformat(timespec="seconds")
+                        else:
+                            mid_rt_ts = None
+                    if mid_rt_ts is not None:
+                        mid_rt_iso = datetime.fromtimestamp(mid_rt_ts).astimezone().isoformat(timespec="seconds")
                 if mid_rt_ts is not None and curr["r"] < 0.9995:
                     rt_ts = mid_rt_ts
                     rt_iso = mid_rt_iso
@@ -4911,7 +5229,25 @@ def build_reconciliation(
                 # so the expanded sub_intervals always sum cleanly to the parent episode row.
                 if sub_anchor["ts"] < ep["ts"]:
                     rem_delta = ep["r"] - sub_anchor["r"]
-                    if abs(rem_delta) >= 1e-6 or _has_records(g_key, sub_anchor["ts"], ep["ts"]):
+                    has_tail_recs = _has_records(g_key, sub_anchor["ts"], ep["ts"])
+                    if rem_delta < 0 and abs(rem_delta) < QUOTA_DELTA_MIN and not has_tail_recs:
+                        # Fold tiny sub-0.05% zero-call quantization residue into the last drop row
+                        # so we never emit a false red "unaccounted" sub-row inside a calibrated episode.
+                        last_drop_sub = next((si for si in reversed(subs) if si.get("kind") == "drop"), None)
+                        if last_drop_sub is not None:
+                            new_drop = round(last_drop_sub["drop_pct"] + (-rem_delta) * 100, 2)
+                            last_drop_sub["end_ts"] = round(ep["ts"], 3)
+                            last_drop_sub["end_iso"] = ep["iso"]
+                            last_drop_sub["to_pct"] = round(ep["r"] * 100, 1)
+                            last_drop_sub["to_pct_exact"] = round(ep["r"] * 100, 2)
+                            last_drop_sub["drop_pct"] = new_drop
+                            if last_drop_sub.get("cost_per_pct") is not None and new_drop > 0 and last_drop_sub.get("cost", 0) > 0:
+                                last_drop_sub["cost_per_pct"] = round(last_drop_sub["cost"] / new_drop, 4)
+                        elif abs(rem_delta) >= 1e-6:
+                            _append_sub(ep, rem_delta)
+                            if subs and ep_summary["requests"] > 0 and subs[-1].get("status") == "unaccounted":
+                                subs[-1]["status"] = "matched"
+                    elif abs(rem_delta) >= 1e-6 or has_tail_recs:
                         _append_sub(ep, rem_delta)
 
                 sub_total = len(subs)
@@ -5198,7 +5534,15 @@ def build_reconciliation(
             for ep in cal_priced
             if ep["drop_pct"] >= 0.5 and ep.get("cost_per_pct") is not None
         ]
-        cal_mode = "calibrated" if cal_avg_cpp is not None else ("provisional" if (prov_avg_cpp is not None or avg_cost_per_pct is not None) else "empty")
+        cal_mode = (
+            "calibrated"
+            if (cal_avg_cpp is not None or cal_avg_tpp is not None)
+            else (
+                "provisional"
+                if (prov_avg_cpp is not None or avg_cost_per_pct is not None or prov_avg_tpp is not None)
+                else "empty"
+            )
+        )
 
         # Compact timeline points including synthetic 100% reset origins (excluding zero-call in-place idle jitter dips)
         chart_pts_src = [wp for win in windows for wp in win["pts"] if id(wp) not in idle_jitter_ids]
@@ -5841,6 +6185,7 @@ class UsageStore:
         device: str = "all",
         include_reconcile: bool = True,
         include_intervals: bool = False,
+        include_traffic: bool = True,
     ) -> dict[str, Any]:
         records, files, errors, side_duplicates = self.load()
         ui_settings = load_ui_settings()
@@ -5937,7 +6282,7 @@ class UsageStore:
             local_device_id=local_dev_id,
             local_device_name=local_dev_name,
             devices=self._devices_summary,
-            drive_sync=read_drive_sync_status(),
+            drive_sync=read_drive_sync_status(include_traffic=include_traffic, local_device_id=local_dev_id),
             reconciliation=reconciliation,
             ui_settings=ui_settings,
             cached_quota=display_quota,
@@ -6802,6 +7147,7 @@ def run_worker() -> int:
                 offset = number(req.get("offset", 0))
                 include_reconcile = bool(req.get("include_reconcile", True))
                 include_intervals = bool(req.get("include_intervals", False))
+                include_traffic = bool(req.get("include_traffic", True))
                 payload = store.query_report(
                     period,
                     source,
@@ -6814,11 +7160,17 @@ def run_worker() -> int:
                     device=req_device,
                     include_reconcile=include_reconcile,
                     include_intervals=include_intervals,
+                    include_traffic=include_traffic,
                 )
                 resp = {"id": req_id, "ok": True, "data": payload}
         except Exception as exc:
             resp = {"id": req_id, "ok": False, "error": str(exc)}
-        sys.stdout.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
+        out_line = (
+            json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        sys.stdout.write(out_line + "\n")
         sys.stdout.flush()
     return 0
 
@@ -6840,6 +7192,7 @@ def main() -> int:
     parser.add_argument("--sync-status", action="store_true", help="Print cached Google Drive sync status JSON")
     parser.add_argument("--reconcile", action="store_true", help="Print multi-device quota reconciliation report")
     parser.add_argument("--no-reconcile", action="store_true", help="Skip multi-device quota reconciliation computation in --json output")
+    parser.add_argument("--no-traffic", action="store_true", help="Omit detailed Drive sync traffic history from --json output")
     parser.add_argument("--include-intervals", action="store_true", help="Include legacy raw intervals array alongside episodes in reconciliation JSON")
     parser.add_argument("--force", action="store_true", help="Bypass cache/interval TTL when used with --quota or --sync-drive")
     parser.add_argument("--activity-sig", default=None, help="Optional local session activity signature for quota caching")
@@ -6965,6 +7318,7 @@ def main() -> int:
                     device=args.device,
                     include_reconcile=not args.no_reconcile,
                     include_intervals=args.include_intervals,
+                    include_traffic=not args.no_traffic,
                 ),
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -6982,6 +7336,7 @@ def main() -> int:
             req_query=args.q,
             device=args.device,
             include_reconcile=False,
+            include_traffic=False,
         )
         print(
             markdown(

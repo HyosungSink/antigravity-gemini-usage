@@ -122,14 +122,16 @@ GDRIVE=~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive
 
 ```text
 Google Drive / AntigravityGeminiUsage/
-├── device_<device_id>.json                   # 设备清单（设备名、平台、已同步月份，~260 B）
+├── device_<device_id>.json                   # 设备清单（设备名、平台、已同步分片清单，~280 B）
 ├── quota_<device_id>.jsonl.gz                # 服务端额度变化台账（gzip-9，含变动/重置/沉降确认/30m 心跳）
-├── usage_<device_id>_2026-11.jsonl.gz        # 历史月份分片（无新请求时永久跳过上传）
-└── usage_<device_id>_2026-12.jsonl.gz        # 当月分片（SHA-256 未变化时跳过上传）
+├── usage_<device_id>_2026-11.jsonl.gz        # 历史月份冻结归档分片（无新请求时永久跳过上传）
+├── usage_<device_id>_2026-12-22.jsonl.gz     # 当月历史日分片（跨天后冻结、永久跳过上传）
+└── usage_<device_id>_2026-12-23.jsonl.gz     # 当日活跃分片（仅 ~2–6 KB，SHA-256 未变化时跳过上传）
 ```
 
+- **当月按日活跃分片 + 历史月归并**：当月数据按 UTC 日期分片（`usage_<dev>_YYYY-MM-DD.jsonl.gz`），跨天后昨日分片即冻结永不重传，跨月后自动归并为月分片（`usage_<dev>_YYYY-MM.jsonl.gz`）并尽最大努力将已被取代的本机旧分片移入云盘回收站，相比整月重传可降低 **10×–30×** 日常上传带宽，同时保持跨版本完全兼容。
 - **高压缩比 & 毫秒无损（v2 格式）**：使用按会话分组 + 枚举字典化 + 毫秒时间戳/Step/Cache 差分列式 JSON + `gzip-9` 压缩，实测约 **17 B / 请求**（7,000 次调用总云端体积约 **120 KB**），且全字段往返零精度损失。
-- **内置上传流量监控**：可在插件 **「设置 → 流量监控」** 二级页面查看累计与今日/近 7 天/近 30 天上传下载流量、压缩前后体积与节约率、SHA-256 跳过免传流量、各分片体积与上传次数、Drive API 调用次数及最近 30 次同步流水（统计日志仅保存在本机 `~/.cache/antigravity-gemini-usage/drive-traffic.jsonl`，不会额外上传至云盘）。
+- **按需内置上传流量监控**：可在插件 **「设置 → 流量监控」** 二级页面按需查看累计与今日/近 7 天/近 30 天上传下载流量、压缩前后体积与节约率、SHA-256 跳过免传流量、各分片体积与上传次数、Drive API 调用次数及最近 30 次同步流水（统计日志按 35 天窗口仅保存在本机 `~/.cache/antigravity-gemini-usage/drive-traffic.jsonl`，常规 10 秒轮询不加载完整流水、不额外上传至云盘）。
 - **跨设备去重**：即使两台机器间手工复制过会话目录，合并时仍会通过响应 ID 与调用指纹自动去重，不重复计费。
 - **绝不常驻后台轮询**：仅在插件页面打开且可见时按设定间隔（默认 10 分钟，设置页可调 `仅手动 / 5 分钟 / 10 分钟 / 30 分钟`）自动检查，配合跨进程文件锁避免 Antigravity 与 Magpie 同时运行时的重复调用。
 

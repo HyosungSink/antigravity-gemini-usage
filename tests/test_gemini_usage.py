@@ -1,3 +1,4 @@
+import gzip
 import importlib.util
 import json
 import os
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -274,8 +276,47 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(records[1]["duration_ms"], 5000)
 
     def test_worker_and_mcp_server_end_to_end(self):
-        with tempfile.TemporaryDirectory() as tmpcache:
-            env = {**os.environ, "ANTIGRAVITY_USAGE_CACHE_DIR": tmpcache}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tmpcache = root / "cache"
+            fake_home = root / "home"
+            brain_root = root / "data" / "brain"
+            settings_path = root / "settings.json"
+            logs_dir = brain_root / "conv-e2e" / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            fake_home.mkdir()
+            now_dt = datetime.now().astimezone()
+            synth_lines = [
+                json.dumps({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "created_at": (now_dt - timedelta(minutes=10)).isoformat(timespec="seconds"),
+                    "completed_at": (now_dt - timedelta(minutes=10) + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "cache_read_tokens": 20000,
+                }),
+                json.dumps({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "created_at": (now_dt - timedelta(minutes=5)).isoformat(timespec="seconds"),
+                    "completed_at": (now_dt - timedelta(minutes=5) + timedelta(seconds=1)).isoformat(timespec="seconds"),
+                    "model": "gemini-4-argon-low",
+                    "input_tokens": 800,
+                    "output_tokens": 180,
+                    "cache_read_tokens": 12000,
+                }),
+            ]
+            (logs_dir / "transcript_full.jsonl").write_text("\n".join(synth_lines), encoding="utf-8")
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "ANTIGRAVITY_DATA_ROOT": str(root / "data"),
+                "ANTIGRAVITY_BRAIN_ROOT": str(brain_root),
+                "ANTIGRAVITY_USAGE_CACHE_DIR": str(tmpcache),
+                "ANTIGRAVITY_USAGE_SETTINGS_PATH": str(settings_path),
+            }
             with subprocess.Popen(
                 ["node", str(MCP_SCRIPT)],
                 stdin=subprocess.PIPE,
@@ -299,6 +340,7 @@ class UsageTests(unittest.TestCase):
                     self.assertIn("show_gemini_usage", names)
                     self.assertIn("get_usage_data", names)
                     self.assertIn("save_settings", names)
+                    self.assertIn("include_traffic", tool_map["get_usage_data"]["inputSchema"]["properties"])
                     # aux_pane must hide floating composer so bottom pagination bar is never obscured
                     aux_eps = [
                         ep for ep in tool_map["show_gemini_usage"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
@@ -327,9 +369,21 @@ class UsageTests(unittest.TestCase):
                         "params": {"name": "show_gemini_usage", "arguments": {"period": "7d"}},
                     })
                     self.assertIn("structuredContent", call["result"])
-                    self.assertIn("totals", call["result"]["structuredContent"])
-                    self.assertEqual(call["result"]["structuredContent"]["heatmap"]["weeks"], 12)
-                    self.assertIn("series", call["result"]["structuredContent"])
+                    sc = call["result"]["structuredContent"]
+                    self.assertIn("totals", sc)
+                    self.assertEqual(sc["totals"]["requests"], 2)
+                    self.assertEqual(sc["heatmap"]["weeks"], 12)
+                    self.assertIn("series", sc)
+                    self.assertTrue(sc["drive_sync"]["traffic"]["omitted"])
+
+                    traffic_call = rpc({
+                        "jsonrpc": "2.0",
+                        "id": 41,
+                        "method": "tools/call",
+                        "params": {"name": "get_usage_data", "arguments": {"period": "7d", "include_traffic": True}},
+                    })
+                    self.assertFalse(traffic_call["result"]["structuredContent"]["drive_sync"]["traffic"]["omitted"])
+                    self.assertIn("daily", traffic_call["result"]["structuredContent"]["drive_sync"]["traffic"])
 
                     custom_call = rpc({
                         "jsonrpc": "2.0",
@@ -355,6 +409,7 @@ class UsageTests(unittest.TestCase):
                     })
                     fc = filtered_call["result"]["structuredContent"]
                     self.assertEqual(fc["requests_filter"]["model"], "gemini-4-argon")
+                    self.assertEqual(len(fc["requests"]), 1)
                     self.assertTrue(all(r["model"] == "gemini-4-argon" for r in fc["requests"]))
                 finally:
                     proc.terminate()
@@ -3791,6 +3846,550 @@ console.log("MAGPIE_R6_OK");
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = old
+
+    def test_round7_backend_daily_shards_traffic_and_reconcile_fixes(self) -> None:
+        # 1. [P1-B8, P1-B9] gdrive error classification with whitespace stderr + JSON warning prefixes
+        self.assertEqual(
+            module._classify_gdrive_error("googleapi: Error 401: Invalid Credentials", "\n", 1)[0],
+            "auth_required",
+        )
+        self.assertEqual(
+            module._parse_gdrive_json_output('Warning: token refreshed\n{"id":"folder123","parents":["root"]}'),
+            {"id": "folder123", "parents": ["root"]},
+        )
+        self.assertEqual(
+            module._parse_gdrive_json_output('[WARN] notice\n[{"id":"f1"}]'),
+            [{"id": "f1"}],
+        )
+
+        # 2. [P1-B6] CHECKPOINT and MODEL reusing step_index within 5s must NOT be merged as streaming duplicates
+        with tempfile.TemporaryDirectory() as tmp_sm:
+            sm_jf = Path(tmp_sm) / "sm.jsonl"
+            sm_jf.write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 5,
+                        "source": "SYSTEM",
+                        "type": "CHECKPOINT",
+                        "created_at": "2026-12-23T02:00:00Z",
+                        "input_tokens": 5000,
+                        "output_tokens": 300,
+                    }),
+                    json.dumps({
+                        "step_index": 5,
+                        "source": "MODEL",
+                        "created_at": "2026-12-23T02:00:02Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2000,
+                        "output_tokens": 400,
+                    }),
+                ]),
+                encoding="utf-8",
+            )
+            sm_recs, _ = module._parse_file_checked(sm_jf, "conv-sm", "Antigravity", "app")
+            self.assertEqual(len(sm_recs), 2)
+
+        # 3. [P3-B1] STALE_TMP_RE matches .drive-traffic-*.tmp
+        self.assertIsNotNone(module.STALE_TMP_RE.match(".drive-traffic-1234.tmp"))
+
+        # 4. [P2-A1, P2-A2, P1-B1, P1-B2, P1-B5, P1-B7, P2-B2, P2-B3, P2-B4, P2-B9, P3-B2, P3-B3]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            settings_file = root / "settings.json"
+            fake_home = root / "home"
+            brain_dir = root / "data" / "brain" / "conv-r7" / ".system_generated" / "logs"
+            brain_dir.mkdir(parents=True)
+            fake_home.mkdir()
+            drive_store = root / "fake_drive"
+            drive_store.mkdir()
+
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "HOME",
+                    "ANTIGRAVITY_USAGE_CACHE_DIR",
+                    "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                    "ANTIGRAVITY_DATA_ROOT",
+                    "ANTIGRAVITY_BRAIN_ROOT",
+                    "ANTIGRAVITY_GDRIVE_BIN",
+                    "ANTIGRAVITY_GDRIVE_NO_RETRY",
+                    "ANTIGRAVITY_DEVICE_ID",
+                    "ANTIGRAVITY_DEVICE_NAME",
+                )
+            }
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_file)
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+                os.environ["ANTIGRAVITY_GDRIVE_NO_RETRY"] = "1"
+                os.environ["ANTIGRAVITY_DEVICE_ID"] = "mac-r7"
+                os.environ["ANTIGRAVITY_DEVICE_NAME"] = "Mac-R7"
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                module._GDRIVE_BIN_CACHE = (None, 0.0, (None, "missing"))
+                module._PEER_DISK_STORAGE_CACHE = (None, (0, 0, []))
+
+                # [P1-B5] BYOM CHECKPOINT must inherit sevenai/* instead of bare DB gemini-4-neon
+                byom_jf = root / "byom_transcript.jsonl"
+                byom_jf.write_text(
+                    "\n".join([
+                        json.dumps({
+                            "step_index": 1,
+                            "source": "MODEL",
+                            "created_at": "2026-12-23T01:00:00Z",
+                            "model": "sevenai/gemini-4-neon-high",
+                            "input_tokens": 500,
+                            "output_tokens": 100,
+                        }),
+                        json.dumps({
+                            "step_index": 2,
+                            "source": "SYSTEM",
+                            "type": "CHECKPOINT",
+                            "created_at": "2026-12-23T01:01:00Z",
+                            "input_tokens": 4000,
+                            "output_tokens": 400,
+                        }),
+                    ]),
+                    encoding="utf-8",
+                )
+                with unittest.mock.patch.object(
+                    module,
+                    "_database_info_checked",
+                    return_value=(
+                        {
+                            2: {
+                                "time": module.parse_time("2026-12-23T01:01:00Z"),
+                                "input": 4000,
+                                "output": 400,
+                                "cache_read": 0,
+                                "model": "gemini-4-neon",
+                                "duration_ms": 2000,
+                                "ttft_ms": 500,
+                            }
+                        },
+                        True,
+                    ),
+                ):
+                    byom_recs, _ = module._parse_file_checked(byom_jf, "conv-byom", "Antigravity", "app")
+                self.assertEqual(len(byom_recs), 2)
+                self.assertTrue(byom_recs[1]["model"].startswith("sevenai/"), f"Unexpected BYOM checkpoint model: {byom_recs[1]['model']}")
+
+                # [P2-A1] Active current UTC month shards by day (YYYY-MM-DD); historical month stays monthly (YYYY-MM)
+                now_utc = datetime.now(timezone.utc)
+                cur_ym = now_utc.strftime("%Y-%m")
+                cur_day = now_utc.strftime("%Y-%m-%d")
+                prev_month_dt = (now_utc.replace(day=1) - timedelta(days=5))
+                prev_ym = prev_month_dt.strftime("%Y-%m")
+                recs = [
+                    {
+                        "conversation": "c1", "step": 1, "ts": prev_month_dt.timestamp(),
+                        "time": prev_month_dt.isoformat(), "day": prev_month_dt.strftime("%Y-%m-%d"),
+                        "agent": "Antigravity", "kind": "app", "model": "gemini-4-neon", "raw_model": "gemini-4-neon-high",
+                        "effort": "high", "input": 1000, "output": 200, "cache_read": 5000, "cache_write": 0,
+                        "thinking_tokens": 0, "answer_tokens": 200, "ttft_ms": 1000, "duration_ms": 3000,
+                        "speed": 100.0, "speed_e2e": False, "speed_kind": "decode", "cost": 0.01,
+                    },
+                    {
+                        "conversation": "c2", "step": 1, "ts": now_utc.timestamp() - 120,
+                        "time": (now_utc - timedelta(seconds=120)).isoformat(), "day": cur_day,
+                        "agent": "Antigravity", "kind": "app", "model": "gemini-4-neon", "raw_model": "gemini-4-neon-high",
+                        "effort": "high", "input": 1200, "output": 250, "cache_read": 6000, "cache_write": 0,
+                        "thinking_tokens": 0, "answer_tokens": 250, "ttft_ms": 900, "duration_ms": 2800,
+                        "speed": 130.0, "speed_e2e": False, "speed_kind": "decode", "cost": 0.012,
+                    },
+                ]
+                arts, art_meta = module._build_local_sync_artifacts_detailed(recs, [], "mac-r7", "Mac-R7")
+                self.assertIn(f"usage_mac-r7_{prev_ym}.jsonl.gz", arts)
+                self.assertIn(f"usage_mac-r7_{cur_day}.jsonl.gz", arts)
+                self.assertNotIn(f"usage_mac-r7_{cur_ym}.jsonl.gz", arts)
+                self.assertIsNotNone(module.PEER_USAGE_FILE_RE.match(f"usage_mac-r7_{cur_day}.jsonl.gz"))
+                self.assertIsNotNone(module.PEER_USAGE_FILE_RE.match(f"usage_mac-r7_{prev_ym}.jsonl.gz"))
+
+                # Seed transcript + fake gdrive with a superseded monthly shard for cur_ym to verify trash cleanup
+                (brain_dir / "transcript_full.jsonl").write_text(
+                    json.dumps({
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "created_at": (now_utc - timedelta(minutes=2)).isoformat(timespec="seconds"),
+                        "completed_at": (now_utc - timedelta(minutes=2) + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1200,
+                        "output_tokens": 250,
+                        "cache_read_tokens": 6000,
+                    }),
+                    encoding="utf-8",
+                )
+                fake_gd = root / "fake_gdrive_r7.py"
+                fake_gd.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, shutil, sys\n"
+                    "from pathlib import Path\n"
+                    f"store = Path({str(drive_store)!r})\n"
+                    "meta_p = store / 'meta.json'; blobs = store / 'blobs'; blobs.mkdir(exist_ok=True)\n"
+                    "meta = json.loads(meta_p.read_text()) if meta_p.exists() else {'seq': 0, 'items': {}, 'trashed': []}\n"
+                    "def save(): meta_p.write_text(json.dumps(meta))\n"
+                    "def nid(): meta['seq'] += 1; return f'fid_{meta[\"seq\"]}'\n"
+                    "args = sys.argv[1:]\n"
+                    "if args[:2] == ['readonly', 'search']:\n"
+                    "  name = args[args.index('--name-exact') + 1]\n"
+                    "  res = [it for it in meta['items'].values() if it['name'] == name and it['mimeType'] == 'application/vnd.google-apps.folder']\n"
+                    "  print(json.dumps(res)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'mkdir']:\n"
+                    "  fid = nid(); it = {'id': fid, 'name': args[2], 'mimeType': 'application/vnd.google-apps.folder', 'modifiedTime': '2026-12-23T00:00:00Z'}\n"
+                    "  meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'ls']:\n"
+                    "  parent = args[2]\n"
+                    "  res = [it for it in meta['items'].values() if it.get('parent') == parent]\n"
+                    "  print(json.dumps(res)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'trash']:\n"
+                    "  fid = args[2]; meta.setdefault('trashed', []).append(fid); meta['items'].pop(fid, None); save()\n"
+                    "  print(json.dumps({'id': fid, 'trashed': True})); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'upload']:\n"
+                    "  src = Path(args[2]); parent = args[args.index('--parent') + 1]; fid = nid()\n"
+                    "  shutil.copyfile(src, blobs / fid)\n"
+                    "  it = {'id': fid, 'name': src.name, 'mimeType': 'application/octet-stream', 'parent': parent, 'modifiedTime': '2026-12-23T00:01:00Z'}\n"
+                    "  meta['items'][fid] = it; save(); print(json.dumps(it)); sys.exit(0)\n"
+                    "if args[:2] == ['mutate', 'update']:\n"
+                    "  fid = args[2]; shutil.copyfile(Path(args[3]), blobs / fid)\n"
+                    "  meta['items'][fid]['modifiedTime'] = '2026-12-23T00:02:00Z'; save()\n"
+                    "  print(json.dumps(meta['items'][fid])); sys.exit(0)\n"
+                    "if args[:2] == ['readonly', 'download']:\n"
+                    "  shutil.copyfile(blobs / args[2], Path(args[args.index('--out') + 1])); sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                fake_gd.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gd)
+
+                # Pre-populate drive folder with old superseded monthly shard usage_mac-r7_<cur_ym>.jsonl.gz
+                (drive_store / "blobs").mkdir(exist_ok=True)
+                (drive_store / "blobs" / "fid_old_mo").write_bytes(b"old")
+                (drive_store / "meta.json").write_text(json.dumps({
+                    "seq": 10,
+                    "trashed": [],
+                    "items": {
+                        "fid_dir": {"id": "fid_dir", "name": "AntigravityGeminiUsage", "mimeType": "application/vnd.google-apps.folder", "modifiedTime": "2026-12-23T00:00:00Z"},
+                        "fid_old_mo": {"id": "fid_old_mo", "name": f"usage_mac-r7_{cur_ym}.jsonl.gz", "mimeType": "application/octet-stream", "parent": "fid_dir", "modifiedTime": "2026-12-23T00:00:01Z"},
+                    },
+                }), encoding="utf-8")
+
+                # Pre-seed a legacy state WITHOUT traffic_totals to verify P1-B7 baseline survival
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                module._write_drive_sync_state({
+                    "version": 1,
+                    "status": "error",
+                    "folder_name": "AntigravityGeminiUsage",
+                    "folder_id": "fid_dir",
+                    "last_sync_at": time.time() - 600,
+                    "uploaded_hashes": {f"usage_mac-r7_{cur_ym}.jsonl.gz": "stalehash", "usage_other_2025-01.jsonl.gz": "dead"},
+                    "last_stats": {"uploaded": 1, "skipped_upload": 0, "bytes_uploaded": 40960, "bytes_total_local": 40960},
+                })
+                st_after = module.sync_google_drive(force=True, store=module.UsageStore(async_save=False))
+                self.assertEqual(st_after["status"], "ok")
+                # Superseded monthly shard trashed & stale uploaded_hashes pruned
+                meta_after = json.loads((drive_store / "meta.json").read_text(encoding="utf-8"))
+                self.assertIn("fid_old_mo", meta_after["trashed"])
+                raw_st = module._read_raw_drive_sync_state() or {}
+                self.assertNotIn("usage_other_2025-01.jsonl.gz", raw_st.get("uploaded_hashes", {}))
+                # [P1-B7] Legacy 40960 baseline survived into traffic_totals (never regressed to 0!)
+                self.assertGreaterEqual(st_after["traffic"]["totals"]["bytes_uploaded"], 40960)
+                self.assertEqual(st_after["traffic"]["totals"]["failed_runs"], 0)
+
+                # [P2-A2] Lazy traffic status omits daily/recent/local_shards while preserving totals
+                brief_st = module.read_drive_sync_status(include_traffic=False)
+                self.assertTrue(brief_st["traffic"]["omitted"])
+                self.assertGreaterEqual(brief_st["traffic"]["totals"]["bytes_uploaded"], 40960)
+                self.assertNotIn("daily", brief_st["traffic"])
+                full_st = module.read_drive_sync_status(include_traffic=True)
+                self.assertFalse(full_st["traffic"]["omitted"])
+                self.assertIn("daily", full_st["traffic"])
+
+                # [P1-B2] Corrupt line in drive-traffic.jsonl & corrupt peer v2 shard do not crash
+                tf_path = module._drive_traffic_log_path()
+                with tf_path.open("a", encoding="utf-8") as fh:
+                    fh.write('{"ts":"not-a-number","up_b":"oops"}\n')
+                    fh.write('{"ts":' + str(time.time() + 86400 * 5) + ',"day":"2099-01-01","up_b":999999,"dn_b":0,"status":"ok"}\n')
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                tf_clean = module.read_drive_traffic_summary(raw_st)
+                # [P2-B2] Future-dated event excluded from d7/d30
+                self.assertLess(tf_clean["windows"]["d30"]["up_b"], 999999)
+                # [P1-B7] Deleted state file reconstructs totals from drive-traffic.jsonl
+                tf_recon = module.read_drive_traffic_summary({})
+                self.assertGreater(tf_recon["totals"]["sync_runs"], 0)
+                self.assertGreater(tf_recon["totals"]["bytes_uploaded"], 0)
+
+                # Corrupt peer shard + own device_id in sync-peers/ excluded from peer storage ([P1-B2, P3-B3])
+                pdir = module._sync_peers_dir()
+                pdir.mkdir(parents=True, exist_ok=True)
+                with gzip.open(pdir / "usage_peerbad_2026-12.jsonl.gz", "wb") as gz:
+                    gz.write(json.dumps({"v": 2, "models": [], "convs": [{"t0": "bad"}]}).encode("utf-8"))
+                (pdir / "device_mac-r7.json").write_text('{"device_id":"mac-r7","device_name":"Self"}', encoding="utf-8")
+                module._PEER_DISK_STORAGE_CACHE = (None, (0, 0, []))
+                peer_recs, _peer_snaps, _peer_devs = module._load_peer_sync_files("mac-r7")
+                self.assertIsInstance(peer_recs, list)
+                _pb, _pf, pdevs = module._scan_peer_disk_storage("mac-r7")
+                self.assertFalse(any(d["device_id"] == "mac-r7" for d in pdevs))
+
+                # [P2-B9] Manifest-only upload (raw == gz) falls back to local shard compression ratio
+                tf_manifest_only = module.read_drive_traffic_summary(
+                    {
+                        "traffic_totals": {
+                            "sync_runs": 1, "ok_runs": 1, "failed_runs": 0,
+                            "bytes_uploaded": 260, "bytes_uploaded_raw": 260,
+                            "upload_files": 1,
+                        },
+                        "local_shards": [
+                            {"name": "usage_mac-r7_2026-12.jsonl.gz", "kind": "usage", "month": "2026-12", "gz_bytes": 1000, "raw_bytes": 5000, "items": 50},
+                            {"name": "device_mac-r7.json", "kind": "manifest", "month": "", "gz_bytes": 260, "raw_bytes": 260, "items": 0},
+                        ],
+                    },
+                    now_ts=time.time(),
+                )
+                self.assertGreater(tf_manifest_only["totals"]["compression_saved_pct"], 50.0)
+
+                # [P2-B3] Folder rename & expired backoff force needs_sync=True
+                module.save_ui_settings({"drive_sync_enabled": True, "drive_sync_folder": "RenamedFolder"})
+                st_renamed = module.read_drive_sync_status(include_traffic=False)
+                self.assertTrue(st_renamed["needs_sync"])
+                self.assertEqual(st_renamed["folder_id"], "")
+
+                # [P2-B4] Initial plateau records settle milestone & 900s poll + 300s settle does not stall
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                if (cache_dir / "quota-history.jsonl").exists():
+                    (cache_dir / "quota-history.jsonl").unlink()
+                t0 = 1766400000.0
+                q_snap = lambda ts_v: {
+                    "status": "ok",
+                    "fetched_at": ts_v,
+                    "fetched_at_iso": datetime.fromtimestamp(ts_v, tz=timezone.utc).isoformat(),
+                    "groups": [{"name": "Gemini Models", "short_name": "Gemini", "buckets": [{"id": "g5h", "window": "5h", "remaining_fraction": 0.90, "reset_time": "2026-12-23T12:00:00Z"}]}],
+                }
+                module.save_ui_settings({"quota_refresh_sec": 900, "reconcile_settle_sec": 300})
+                self.assertTrue(module.record_quota_snapshot(q_snap(t0), device_id="mac-r7", device_name="Mac-R7"))
+                self.assertTrue(module.record_quota_snapshot(q_snap(t0 + 900), device_id="mac-r7", device_name="Mac-R7"))
+
+                # [P1-B3, P1-B4, P2-B5, P2-B6, P2-B7] Reconciliation edge cases
+                # Slow-clock peer B (local ts 2h behind real time) must not wipe accurate peer A snapshots
+                base_t = 1766440000.0
+                mk_hsnap = lambda ts_v, did, dname, bk, gname, w, r, rt: {
+                    "v": 1,
+                    "ts": ts_v,
+                    "iso": datetime.fromtimestamp(ts_v, tz=timezone.utc).isoformat(timespec="seconds"),
+                    "device_id": did,
+                    "device_name": dname,
+                    "buckets": {bk: {"g": gname, "w": w, "r": r, "rt": rt}},
+                }
+                rt_a = datetime.fromtimestamp(base_t + 10800, tz=timezone.utc).isoformat(timespec="seconds")
+                rt_b = datetime.fromtimestamp(base_t + 28800, tz=timezone.utc).isoformat(timespec="seconds")
+                snaps_clock = [
+                    mk_hsnap(base_t + 60, "slow-b", "SlowB", "gemini:5h", "Gemini", "5h", 0.95, rt_b),
+                    mk_hsnap(base_t + 300, "fast-a", "FastA", "gemini:5h", "Gemini", "5h", 0.90, rt_a),
+                    mk_hsnap(base_t + 900, "fast-a", "FastA", "gemini:5h", "Gemini", "5h", 0.85, rt_a),
+                    # Even when FastA eventually enters the next window (rt_b), SlowB's premature stamp must be dropped!
+                    mk_hsnap(base_t + 11100, "fast-a", "FastA", "gemini:5h", "Gemini", "5h", 0.99, rt_b),
+                ]
+                rec_clock = module.build_reconciliation([], snaps_clock, [], None, "fast-a", "FastA", settle_sec=300)
+                self.assertTrue(rec_clock["series"])
+                self.assertEqual(rec_clock["series"][0]["snapshot_count"], 3)
+
+                # Multi-window sleep with clamped_start >= curr["ts"] must not attribute expired-window calls
+                rt_old = datetime.fromtimestamp(base_t + 3600, tz=timezone.utc).isoformat(timespec="seconds")
+                rt_new = datetime.fromtimestamp(base_t + 3600 + 36000, tz=timezone.utc).isoformat(timespec="seconds")  # 2 windows later
+                snaps_sleep = [
+                    mk_hsnap(base_t, "mac-r7", "Mac-R7", "gemini:5h", "Gemini", "5h", 0.90, rt_old),
+                    mk_hsnap(base_t + 3600 + 36000 - 18000 - 10, "mac-r7", "Mac-R7", "gemini:5h", "Gemini", "5h", 0.95, rt_new),
+                ]
+                expired_call = [{
+                    "conversation": "exp", "step": 1, "ts": base_t + 5000, "duration_ms": 1000,
+                    "time": datetime.fromtimestamp(base_t + 5000, tz=timezone.utc),
+                    "day": "2026-12-23", "model": "gemini-4-neon", "raw_model": "gemini-4-neon",
+                    "input": 50000, "output": 5000, "cache_read": 0, "cache_write": 0, "cost": 50.0,
+                    "device_id": "mac-r7", "device_name": "Mac-R7",
+                }]
+                rec_sleep = module.build_reconciliation(expired_call, snaps_sleep, [], None, "mac-r7", "Mac-R7", settle_sec=300)
+                drops_sleep = [ep for ep in rec_sleep["series"][0]["episodes"] if ep["kind"] == "drop"]
+                self.assertEqual(sum(ep["cost"] for ep in drops_sleep), 0.0)
+
+                # [P2-B7] claude_gpt unpriced calibrated segment sets mode == "calibrated"
+                rt_cg = datetime.fromtimestamp(base_t + 18000, tz=timezone.utc).isoformat(timespec="seconds")
+                snaps_cg = [
+                    mk_hsnap(base_t, "mac-r7", "Mac-R7", "claude_gpt:5h", "Claude / GPT", "5h", 0.95, rt_cg),
+                    mk_hsnap(base_t + 1200, "mac-r7", "Mac-R7", "claude_gpt:5h", "Claude / GPT", "5h", 0.90, rt_cg),
+                    mk_hsnap(base_t + 1600, "mac-r7", "Mac-R7", "claude_gpt:5h", "Claude / GPT", "5h", 0.90, rt_cg),
+                ]
+                calls_cg = [{
+                    "conversation": "cg1", "step": 1, "ts": base_t + 400, "duration_ms": 1000,
+                    "time": datetime.fromtimestamp(base_t + 400, tz=timezone.utc),
+                    "day": "2026-12-23", "model": "claude-sonnet-4-5", "raw_model": "claude-sonnet-4-5",
+                    "input": 10000, "output": 2000, "cache_read": 0, "cache_write": 0, "cost": None,
+                    "device_id": "mac-r7", "device_name": "Mac-R7",
+                }]
+                rec_cg = module.build_reconciliation(calls_cg, snaps_cg, [], None, "mac-r7", "Mac-R7", settle_sec=300)
+                self.assertEqual(rec_cg["series"][0]["calibration_summary"]["mode"], "calibrated")
+            finally:
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+                module._QUOTA_HISTORY_MEM_CACHE = (None, [])
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                module._GDRIVE_BIN_CACHE = (None, 0.0, (None, "missing"))
+                module._PEER_DISK_STORAGE_CACHE = (None, (0, 0, []))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
+
+    def test_round7_mcp_magpie_and_ui_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "ANTIGRAVITY_DATA_ROOT": str(root / "data"),
+                "ANTIGRAVITY_BRAIN_ROOT": str(root / "data" / "brain"),
+                "ANTIGRAVITY_USAGE_CACHE_DIR": str(root / "cache"),
+                "ANTIGRAVITY_USAGE_SETTINGS_PATH": str(root / "settings.json"),
+            }
+            (root / "home").mkdir()
+            (root / "data" / "brain").mkdir(parents=True)
+
+            # 1. [P1-M1, P2-A2, P3-M1, P3-M5] Magpie restart race, stale stop(), IPv6 Origin, Host/Origin 403, lazy traffic, SSR escaping
+            magpie_r7_js = r"""
+import assert from "node:assert/strict";
+import http from "node:http";
+import { startServer } from "./magpie/service.mjs";
+
+const getFreePort = async () => {
+  const s = http.createServer();
+  await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
+  const p = s.address().port;
+  await new Promise((resolve) => s.close(resolve));
+  return p;
+};
+
+const p1 = await getFreePort();
+const s1 = await startServer({ port: p1 });
+await s1.stop();
+const p2 = await getFreePort();
+const s2 = await startServer({ port: p2 });
+// Calling stale s1.stop() twice AFTER s2 started must NOT kill s2!
+await s1.stop();
+await s1.stop();
+try {
+  // Default /api/data omits full traffic payload; ?traffic=1 includes it
+  const d0 = await (await fetch(`http://127.0.0.1:${p2}/api/data?period=7d`)).json();
+  assert.equal(d0.drive_sync.traffic.omitted, true);
+  const d1 = await (await fetch(`http://127.0.0.1:${p2}/api/data?period=7d&traffic=1`)).json();
+  assert.equal(d1.drive_sync.traffic.omitted, false);
+  assert.ok(Array.isArray(d1.drive_sync.traffic.daily));
+
+  // [P3-M1] IPv6 loopback Origin allowed on POST
+  const okV6 = await fetch(`http://127.0.0.1:${p2}/api/settings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Origin": `http://[::1]:${p2}`,
+      "X-Magpie-Plugin": "antigravity-gemini-usage",
+    },
+    body: JSON.stringify({ device_name: "</script>\u2028TestDev" }),
+  });
+  assert.equal(okV6.status, 200);
+
+  // [P3-M5] SSR HTML escapes </script> and \u2028 inside __BOOT_DATA__
+  // Prime worker cache after settings save so SSR inline injection completes within 220ms budget
+  await fetch(`http://127.0.0.1:${p2}/api/data?period=7d`);
+  const ssrHtml = await (await fetch(`http://127.0.0.1:${p2}/?period=7d`)).text();
+  assert.ok(ssrHtml.includes("window.__BOOT_DATA__="), "Expected SSR __BOOT_DATA__ script");
+  assert.ok(ssrHtml.includes("<\\/script>"), "Expected escaped </script> in SSR HTML");
+  assert.ok(ssrHtml.includes("\\u2028TestDev"), "Expected escaped U+2028 line separator in SSR HTML");
+  assert.ok(!ssrHtml.includes("</script>\u2028TestDev"), "Raw </script> leaked into SSR HTML");
+
+  // [P3-M5] Evil Origin rejected with 403
+  const badOrigin = await fetch(`http://127.0.0.1:${p2}/api/settings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Origin": "https://evil.example",
+      "X-Magpie-Plugin": "antigravity-gemini-usage",
+    },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(badOrigin.status, 403);
+
+  // Evil Host rejected with 403 via raw http.request
+  const badHostStatus = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: p2, path: "/api/health", headers: { Host: "evil.example", Connection: "close" } }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(badHostStatus, 403);
+} finally {
+  await s2.stop();
+}
+console.log("MAGPIE_R7_OK");
+"""
+            res = subprocess.run(
+                ["node", "--input-type=module", "-e", magpie_r7_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, f"Magpie R7 check failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("MAGPIE_R7_OK", res.stdout)
+
+            # 2. [P1-M3] MCP process.stdout EPIPE exits cleanly (RC == 0, no uncaught exception)
+            epipe_js = r"""
+import { spawn } from "node:child_process";
+const child = spawn("node", ["./scripts/gemini_usage_mcp.mjs"], { stdio: ["pipe", "pipe", "pipe"] });
+let stderr = "";
+child.stderr.on("data", (d) => { stderr += d.toString(); });
+child.stdout.destroy();
+child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+child.stdin.end();
+const code = await new Promise((resolve) => child.on("close", resolve));
+if (code !== 0 || /EPIPE|Unhandled/i.test(stderr)) {
+  console.error("EPIPE_FAIL", code, stderr);
+  process.exit(1);
+}
+console.log("MCP_EPIPE_OK");
+"""
+            res_ep = subprocess.run(
+                ["node", "--input-type=module", "-e", epipe_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_ep.returncode, 0, f"MCP EPIPE test failed:\nSTDOUT:\n{res_ep.stdout}\nSTDERR:\n{res_ep.stderr}")
+            self.assertIn("MCP_EPIPE_OK", res_ep.stdout)
+
+            # 3. [P3-M5] Build artifact parity + [P1-F1, P2-F1] CSS/UI static invariants
+            self.assertEqual(
+                (ROOT / "skills" / "antigravity-local-usage" / "scripts" / "gemini_usage.py").read_bytes(),
+                (ROOT / "magpie" / "scripts" / "gemini_usage.py").read_bytes(),
+            )
+            self.assertEqual(
+                (ROOT / "ui" / "dashboard.css").read_bytes(),
+                (ROOT / "magpie" / "static" / "style.css").read_bytes(),
+            )
+            css_text = (ROOT / "ui" / "dashboard.css").read_text(encoding="utf-8")
+            self.assertIn("--text-subtle:", css_text)
+            base_idx = css_text.index(".traffic-kpi-grid {\n  display: grid;")
+            media_820_idx = css_text.index("grid-template-columns: repeat(2, minmax(0, 1fr));", base_idx)
+            media_560_idx = css_text.index("grid-template-columns: 1fr;", media_820_idx)
+            self.assertGreater(media_820_idx, base_idx)
+            self.assertGreater(media_560_idx, media_820_idx)
 
 
 if __name__ == "__main__":

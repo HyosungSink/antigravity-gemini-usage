@@ -204,7 +204,7 @@ async function sendWorkerWithRetry(req) {
   }
 }
 
-async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, bypassCache = false } = {}) {
+async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, includeTraffic = false, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -216,7 +216,21 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
   const selectedQ = typeof q === "string" ? q.trim() : "";
   const fitFlag = ensurePageFit ? 1 : 0;
   const reconFlag = includeReconcile ? 1 : 0;
-  const key = `${selectedPeriod}:${selectedStart}:${selectedEnd}:${selectedSource}:${selectedDevice}:${selectedLimit}:${selectedOffset}:${fitFlag}:${reconFlag}:${selectedModel}:${selectedQ}`;
+  const trafficFlag = includeTraffic ? 1 : 0;
+  const key = JSON.stringify([
+    selectedPeriod,
+    selectedStart,
+    selectedEnd,
+    selectedSource,
+    selectedDevice,
+    selectedLimit,
+    selectedOffset,
+    fitFlag,
+    reconFlag,
+    trafficFlag,
+    selectedModel,
+    selectedQ,
+  ]);
 
   if (!bypassCache) {
     const cached = getMicroCache(key);
@@ -238,6 +252,7 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
       offset: selectedOffset || undefined,
       ensure_page_fit: ensurePageFit || undefined,
       include_reconcile: Boolean(includeReconcile),
+      include_traffic: Boolean(includeTraffic),
       model: selectedModel || undefined,
       q: selectedQ || undefined,
     };
@@ -261,7 +276,7 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
 }
 
 function killProcTree(proc) {
-  if (!proc || proc.killed) return;
+  if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
     try {
       process.kill(-proc.pid, "SIGTERM");
@@ -284,11 +299,19 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
     return Promise.reject(new Error("usage server is shutting down"));
   }
   const forced = Boolean(force);
-  if (quotaInflight && (!forced || quotaInflightForced)) {
-    return quotaInflight;
-  }
-  if (forced && quotaProc) {
-    stopQuotaProc();
+  if (quotaInflight) {
+    if (!forced || quotaInflightForced) {
+      return quotaInflight;
+    }
+    const prev = quotaInflight;
+    return prev.catch(() => null).then((res) => {
+      if (shuttingDown) throw new Error("usage server is shutting down");
+      const age = res && res.fetched_at ? (Date.now() / 1000 - Number(res.fetched_at)) : Infinity;
+      if (res && res.status === "ok" && age >= -5 && age < 15) {
+        return res;
+      }
+      return queryQuota({ force: true, activitySig });
+    });
   }
   const args = [REPORTER, "--quota"];
   if (forced) args.push("--force");
@@ -305,8 +328,9 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
   }
   quotaProc = proc;
   const run = new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stderrBytes = 0;
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -327,11 +351,19 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
       stopQuotaProc(proc);
       finish(new Error("quota query timed out"));
     }, 60000);
-    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
-    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.stdout.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+    proc.stderr.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes < 8192) {
+        stderrChunks.push(buf);
+        stderrBytes += buf.length;
+      }
+    });
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
       if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").slice(-2048);
       try {
         const parsed = JSON.parse(stdout.trim());
         finish(null, parsed);
@@ -358,11 +390,19 @@ function runDriveSync({ force = false } = {}) {
     return Promise.reject(new Error("usage server is shutting down"));
   }
   const forced = Boolean(force);
-  if (syncInflight && (!forced || syncInflightForced)) {
-    return syncInflight;
-  }
-  if (forced && syncProc) {
-    stopSyncProc();
+  if (syncInflight) {
+    if (!forced || syncInflightForced) {
+      return syncInflight;
+    }
+    const prev = syncInflight;
+    return prev.catch(() => null).then((res) => {
+      if (shuttingDown) throw new Error("usage server is shutting down");
+      const age = res && res.last_sync_at ? (Date.now() / 1000 - Number(res.last_sync_at)) : Infinity;
+      if (res && res.status === "ok" && age >= -5 && age < 15) {
+        return res;
+      }
+      return runDriveSync({ force: true });
+    });
   }
   const args = [REPORTER, "--sync-drive"];
   if (forced) args.push("--force");
@@ -378,8 +418,9 @@ function runDriveSync({ force = false } = {}) {
   }
   syncProc = proc;
   const run = new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stderrBytes = 0;
     let settled = false;
     const finish = (err, val) => {
       if (settled) return;
@@ -400,11 +441,19 @@ function runDriveSync({ force = false } = {}) {
       stopSyncProc(proc);
       finish(new Error("drive sync timed out"));
     }, 120000);
-    proc.stdout.on("data", (chunk) => { stdout += String(chunk); });
-    proc.stderr.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+    proc.stdout.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+    proc.stderr.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes < 8192) {
+        stderrChunks.push(buf);
+        stderrBytes += buf.length;
+      }
+    });
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
       if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").slice(-2048);
       try {
         const parsed = JSON.parse(stdout.trim());
         finish(null, parsed);
@@ -423,7 +472,7 @@ function triggerWarmup() {
   warmupStarted = true;
   setImmediate(() => {
     if (shuttingDown) return;
-    void queryUsage({ period: "default", source: "all", limit: 250, ensurePageFit: true, includeReconcile: false }).catch(() => {});
+    void queryUsage({ period: "default", source: "all", limit: 250, ensurePageFit: true, includeReconcile: false, includeTraffic: false }).catch(() => {});
   });
 }
 
@@ -527,7 +576,12 @@ function reportMarkdown(data) {
 // --- JSON-RPC MCP Protocol ---
 function result(id, value) { return { jsonrpc: "2.0", id, result: value }; }
 function error(id, code, message) { return { jsonrpc: "2.0", id, error: { code, message } }; }
-function send(message) { process.stdout.write(`${JSON.stringify(message)}\n`); }
+function send(message) {
+  if (shuttingDown || process.stdout.destroyed || !process.stdout.writable) return;
+  try {
+    process.stdout.write(`${JSON.stringify(message)}\n`);
+  } catch {}
+}
 
 const showTool = {
   name: "show_gemini_usage",
@@ -569,6 +623,7 @@ const appDataTool = {
       limit: { type: "integer", minimum: 1, maximum: 2000, default: 250 },
       offset: { type: "integer", minimum: 0, default: 0 },
       include_reconcile: { type: "boolean", default: false, description: "Include multi-device quota reconciliation payload (needed only on the Reconcile tab)" },
+      include_traffic: { type: "boolean", default: false, description: "Include full Google Drive sync traffic history (needed only on Settings -> Sync Traffic)" },
     },
   },
   _meta: {
@@ -699,6 +754,7 @@ async function handle(message) {
           limit: 250,
           ensurePageFit: true,
           includeReconcile: false,
+          includeTraffic: false,
         });
         const mdText = reportMarkdown(data);
         const mdBytes = Buffer.byteLength(mdText, "utf8");
@@ -729,7 +785,23 @@ async function handle(message) {
                   })),
                 }
               : data.reconciliation;
-            structured = { ...data, requests: (data.requests || []).slice(0, 15), reconciliation: compactRecon };
+            const compactDriveSync = data.drive_sync && data.drive_sync.traffic && !data.drive_sync.traffic.omitted
+              ? {
+                  ...data.drive_sync,
+                  traffic: {
+                    ...data.drive_sync.traffic,
+                    recent: Array.isArray(data.drive_sync.traffic.recent)
+                      ? data.drive_sync.traffic.recent.slice(0, 5).map(({ files: _dropF, ...ev }) => ev)
+                      : [],
+                  },
+                }
+              : data.drive_sync;
+            structured = {
+              ...data,
+              requests: (data.requests || []).slice(0, 15),
+              reconciliation: compactRecon,
+              drive_sync: compactDriveSync,
+            };
             payload.structuredContent = structured;
             encoded = `${JSON.stringify(result(message.id, payload))}\n`;
           }
@@ -738,7 +810,9 @@ async function handle(message) {
             encoded = `${JSON.stringify(result(message.id, payload))}\n`;
           }
         }
-        process.stdout.write(encoded);
+        if (!shuttingDown && !process.stdout.destroyed && process.stdout.writable) {
+          try { process.stdout.write(encoded); } catch {}
+        }
         return;
       }
       if (name === appDataTool.name || name === "get_gemini_usage_data") {
@@ -753,6 +827,7 @@ async function handle(message) {
           limit: args.limit || 250,
           offset: args.offset || 0,
           includeReconcile: Boolean(args.include_reconcile),
+          includeTraffic: Boolean(args.include_traffic),
           bypassCache: true,
         });
         send(result(message.id, {
@@ -787,8 +862,16 @@ async function handle(message) {
       }
       if (name === appSyncTool.name) {
         const syncRes = await runDriveSync({ force: Boolean(args.force) });
+        const syncTextBrief = syncRes && typeof syncRes === "object"
+          ? {
+              ...syncRes,
+              traffic: syncRes.traffic && typeof syncRes.traffic === "object"
+                ? { omitted: true, totals: syncRes.traffic.totals || {} }
+                : syncRes.traffic,
+            }
+          : syncRes;
         send(result(message.id, {
-          content: [{ type: "text", text: JSON.stringify(syncRes) }],
+          content: [{ type: "text", text: JSON.stringify(syncTextBrief) }],
           structuredContent: syncRes,
         }));
         return;
@@ -824,6 +907,12 @@ function shutdownAll() {
 }
 
 input.on("close", shutdownAll);
+process.stdout.on("error", (err) => {
+  if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) {
+    shutdownAll();
+    process.exit(0);
+  }
+});
 process.on("SIGTERM", () => { shutdownAll(); process.exit(0); });
 process.on("SIGINT", () => { shutdownAll(); process.exit(0); });
 process.on("exit", shutdownAll);

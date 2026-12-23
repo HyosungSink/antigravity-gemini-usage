@@ -246,16 +246,13 @@ const I18N = {
     kpi: {
       tokens: "Token",
       tokenBreakdown: "Token 构成",
-      requests: "请求",
       cost: "估算费用",
       cacheHit: "缓存命中率",
-      speed: "输出速度",
       input: "输入",
       output: "输出",
       cache: "缓存",
       cacheReadShort: "读取",
       cacheWriteShort: "写入",
-      activeDays: (n) => `活跃 ${n} 天`,
       unpriced: (n) => `${n} 次调用未计价`,
       allPriced: "按公开价目本地估算",
       cacheDetail: (r, d) => `命中 ${r} / 输入 ${d}`,
@@ -513,6 +510,7 @@ const I18N = {
       kpiApiFoot: (d7, avg) => `近 7 天 ${d7} 次${avg != null ? ` · 平均 ${avg} 次/同步` : ""}`,
       chartTitle: "每日同步流量趋势",
       chartDays: (d) => `近 ${d} 天`,
+      chartEmpty: "暂无同步流量趋势数据",
       legendUpload: "上传",
       legendDownload: "下载",
       tipUpload: "上传流量",
@@ -522,6 +520,7 @@ const I18N = {
       tipApi: "API 调用",
       shardsTitle: "本机上传分片与压缩效率",
       shardsMeta: (n, sz) => `${n} 个分片 · 云端合计 ${sz}`,
+      shardsEmpty: "尚未生成本机同步分片",
       kindUsage: "用量分片",
       kindQuota: "额度台账",
       kindManifest: "设备清单",
@@ -671,16 +670,13 @@ const I18N = {
     kpi: {
       tokens: "Tokens",
       tokenBreakdown: "Token Mix",
-      requests: "Requests",
       cost: "Est. Cost",
       cacheHit: "Cache Hit Rate",
-      speed: "Output Speed",
       input: "In",
       output: "Out",
       cache: "Cache",
       cacheReadShort: "Read",
       cacheWriteShort: "Write",
-      activeDays: (n) => `${n} active days`,
       unpriced: (n) => `${n} unpriced calls`,
       allPriced: "Local list-price estimate",
       cacheDetail: (r, d) => `${r} hit / ${d} input`,
@@ -938,6 +934,7 @@ const I18N = {
       kpiApiFoot: (d7, avg) => `${d7} in last 7d${avg != null ? ` · avg ${avg}/sync` : ""}`,
       chartTitle: "Daily Sync Traffic",
       chartDays: (d) => `${d}d`,
+      chartEmpty: "No daily sync traffic yet",
       legendUpload: "Upload",
       legendDownload: "Download",
       tipUpload: "Uploaded",
@@ -947,6 +944,7 @@ const I18N = {
       tipApi: "API calls",
       shardsTitle: "Local Shards & Compression Efficiency",
       shardsMeta: (n, sz) => `${n} shards · ${sz} in Drive`,
+      shardsEmpty: "No local sync shards generated yet",
       kindUsage: "Usage",
       kindQuota: "Quota",
       kindManifest: "Manifest",
@@ -1127,7 +1125,7 @@ function formatMetricVal(metric, value, lang) {
   if (metric === "cost") return money(n, true);
   if (metric === "requests") return String(Math.round(n));
   if (metric === "cache_hit") return `${n.toFixed(1)}%`;
-  if (metric === "speed") return n > 0 ? `${Math.round(n)} ${lang === "zh" ? "tok/s" : "tok/s"}` : "0";
+  if (metric === "speed") return n > 0 ? `${Math.round(n)} tok/s` : "0";
   if (metric === "ttft_ms") return n > 0 ? `${(n / 1000).toFixed(1)}s` : "0s";
   return String(n);
 }
@@ -1486,7 +1484,15 @@ export function createUsageDashboard(mount, adapter) {
   let reconActiveDragCleanup = null;
   let reconDragActive = false;
   let pendingQuotaViewUpdate = false;
+  let pendingQuotaViewReason = "quota";
   let lastValidReconcile = null;
+  let reconcileStale = false;
+  let inFlightIncludesReconcile = false;
+  let lastValidTraffic = null;
+  let trafficStale = false;
+  let inFlightIncludesTraffic = false;
+  let searchComposing = false;
+  let pendingSearchRender = false;
   let isPointerDown = false;
   let pendingBlurCommit = null;
   let darkMediaQuery = null;
@@ -1523,8 +1529,10 @@ export function createUsageDashboard(mount, adapter) {
       return;
     }
     if (pendingQuotaViewUpdate) {
+      const reason = pendingQuotaViewReason;
       pendingQuotaViewUpdate = false;
-      updateQuotaViewsInPlace();
+      pendingQuotaViewReason = "quota";
+      updateQuotaViewsInPlace(reason);
     }
   }
 
@@ -1615,6 +1623,7 @@ export function createUsageDashboard(mount, adapter) {
   function scheduleAutoRefresh() {
     clearTimeout(autoRefreshTimer);
     autoRefreshTimer = null;
+    if (typeof document !== "undefined" && document.hidden) return;
     const sec = state.settings.auto_refresh_sec || 0;
     if (sec <= 0) return;
     autoRefreshTimer = setTimeout(() => {
@@ -1628,11 +1637,13 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function flushPendingBlurCommit() {
-    if (!pendingBlurCommit) return;
+    if (!pendingBlurCommit) return Promise.resolve();
     const item = pendingBlurCommit;
     pendingBlurCommit = null;
-    if (typeof item === "function") item();
-    else if (item && typeof item.run === "function") item.run();
+    let res;
+    if (typeof item === "function") res = item();
+    else if (item && typeof item.run === "function") res = item.run();
+    return Promise.resolve(res);
   }
 
   function adoptCachedQuota(quota) {
@@ -1703,19 +1714,58 @@ export function createUsageDashboard(mount, adapter) {
     return true;
   }
 
+  function getEffectiveTraffic(ds) {
+    const raw = ds && ds.traffic;
+    if (raw && !raw.omitted) return raw;
+    if (lastValidTraffic) {
+      return raw && raw.totals
+        ? { ...lastValidTraffic, totals: { ...(lastValidTraffic.totals || {}), ...raw.totals } }
+        : lastValidTraffic;
+    }
+    return raw || {};
+  }
+
   function adoptDriveSyncStatus(ds) {
     if (!ds || typeof ds !== "object") return false;
     const cur = state.driveSync;
     const curTs = Number(cur?.last_attempt_at || cur?.last_sync_at || 0);
     const nextTs = Number(ds.last_attempt_at || ds.last_sync_at || 0);
-    if (!cur || nextTs >= curTs || cur.status !== ds.status || cur.enabled !== ds.enabled || cur.folder_name !== ds.folder_name) {
-      state.driveSync = ds;
+    const settingsReset = nextTs === 0 && Boolean(cur) && (cur.enabled !== ds.enabled || cur.folder_name !== ds.folder_name);
+    const sameTsUpgrade =
+      Boolean(cur) &&
+      nextTs === curTs &&
+      (cur.status !== ds.status ||
+        cur.enabled !== ds.enabled ||
+        cur.folder_name !== ds.folder_name ||
+        (Boolean(cur.traffic?.omitted) && Boolean(ds.traffic) && !ds.traffic.omitted));
+    if (!cur || nextTs > curTs || sameTsUpgrade || settingsReset) {
+      let nextDs = ds;
+      if (ds.traffic && !ds.traffic.omitted) {
+        lastValidTraffic = ds.traffic;
+        trafficStale = false;
+      } else if (ds.traffic && ds.traffic.omitted) {
+        if (lastValidTraffic) {
+          const prevTot = lastValidTraffic.totals || {};
+          const nextTot = ds.traffic.totals || {};
+          if (
+            Number(nextTot.sync_runs || 0) !== Number(prevTot.sync_runs || 0) ||
+            Number(nextTot.bytes_uploaded || 0) !== Number(prevTot.bytes_uploaded || 0)
+          ) {
+            trafficStale = true;
+          }
+          nextDs = {
+            ...ds,
+            traffic: { ...lastValidTraffic, omitted: true, totals: { ...prevTot, ...nextTot } },
+          };
+        }
+      }
+      state.driveSync = nextDs;
       return true;
     }
     return false;
   }
 
-  function updateQuotaViewsInPlace() {
+  function updateQuotaViewsInPlace(reason = "quota") {
     if (!state.data) return;
     if (state.activeTab === "overview") {
       const oldCell = mount.querySelector("#kpi-cost-cell");
@@ -1734,8 +1784,10 @@ export function createUsageDashboard(mount, adapter) {
       }
     } else if (state.activeTab === "settings") {
       if (state.settingsSubTab === "traffic") {
+        if (reason !== "sync") return;
         if (isPointerDown) {
           pendingQuotaViewUpdate = true;
+          pendingQuotaViewReason = "sync";
         } else {
           render();
         }
@@ -1755,21 +1807,30 @@ export function createUsageDashboard(mount, adapter) {
         const nextEl = tpl.content.firstElementChild;
         if (nextEl) syncStatusEl.replaceWith(nextEl);
       }
+      const dsCur = state.driveSync || state.data?.drive_sync || {};
       const syncBtnEl = mount.querySelector("[data-action='sync-drive']");
       if (syncBtnEl) {
         const st = t().settings;
-        syncBtnEl.disabled = Boolean(state.driveSyncLoading);
+        const canSync = Boolean(state.settings.drive_sync_enabled && dsCur.cli_available);
+        syncBtnEl.disabled = Boolean(state.driveSyncLoading) || !canSync;
         syncBtnEl.classList.toggle("spinning", Boolean(state.driveSyncLoading));
         syncBtnEl.textContent = state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow;
       }
-      const trafficPill = mount.querySelector("[data-settings-subtab='traffic'] .settings-subtab-pill");
-      const upBytes = Number((state.driveSync || state.data?.drive_sync)?.traffic?.totals?.bytes_uploaded || 0);
-      if (trafficPill && upBytes > 0) {
+      const upBytes = Number(dsCur.traffic?.totals?.bytes_uploaded || 0);
+      const trafficTab = mount.querySelector("[data-settings-subtab='traffic']");
+      if (trafficTab && upBytes > 0) {
+        let trafficPill = trafficTab.querySelector(".settings-subtab-pill");
+        if (!trafficPill) {
+          trafficPill = document.createElement("span");
+          trafficPill.className = "settings-subtab-pill num";
+          trafficTab.appendChild(trafficPill);
+        }
         trafficPill.textContent = formatBytes(upBytes);
       }
     } else if (state.activeTab === "reconcile") {
       if (isPointerDown || reconDragActive) {
         pendingQuotaViewUpdate = true;
+        pendingQuotaViewReason = reason;
       } else {
         render();
       }
@@ -1819,8 +1880,11 @@ export function createUsageDashboard(mount, adapter) {
           state.quota = res;
         }
         const nextFp = quotaBucketFingerprint(res);
-        if (res.status === "ok" && (force || nextFp !== prevFp || state.activeTab === "reconcile")) {
-          shouldReloadReport = true;
+        if (res.status === "ok") {
+          reconcileStale = true;
+          if (force || nextFp !== prevFp || state.activeTab === "reconcile") {
+            shouldReloadReport = true;
+          }
         }
       }
     } catch {
@@ -1845,7 +1909,7 @@ export function createUsageDashboard(mount, adapter) {
     } finally {
       if (seq === quotaFetchSeq) {
         state.quotaLoading = false;
-        updateQuotaViewsInPlace();
+        updateQuotaViewsInPlace("quota");
         scheduleMultiDeviceTimer();
         if (shouldReloadReport && state.data) {
           void refresh({ keepScroll: true, silent: !force, forceReload: true });
@@ -1885,24 +1949,31 @@ export function createUsageDashboard(mount, adapter) {
     const seq = ++syncFetchSeq;
     driveSyncAutoAttempted = true;
     state.driveSyncLoading = true;
-    updateQuotaViewsInPlace();
+    updateQuotaViewsInPlace("sync");
     const prevPeerCount = Math.max(0, (state.data?.devices?.length || 1) - 1);
     let shouldReload = false;
     try {
       const res = await adapter.syncDrive({ force });
       if (seq !== syncFetchSeq) return;
       if (res && typeof res === "object") {
+        if (res.traffic && !res.traffic.omitted) {
+          lastValidTraffic = res.traffic;
+          trafficStale = false;
+        }
         state.driveSync = res;
         if (state.data) state.data.drive_sync = res;
         const nextPeerCount = Number(res.stats?.peers ?? prevPeerCount);
-        if (res.status === "ok" && (force || (res.stats && res.stats.downloaded > 0) || nextPeerCount !== prevPeerCount)) {
-          shouldReload = true;
+        if (res.status === "ok") {
+          reconcileStale = true;
+          if (force || (res.stats && res.stats.downloaded > 0) || nextPeerCount !== prevPeerCount) {
+            shouldReload = true;
+          }
         }
       }
     } catch (err) {
       if (seq !== syncFetchSeq) return;
       state.driveSync = {
-        ...(state.driveSync || {}),
+        ...(state.driveSync || state.data?.drive_sync || {}),
         status: "error",
         reason: "exec_error",
         message: err?.message || String(err),
@@ -1911,7 +1982,7 @@ export function createUsageDashboard(mount, adapter) {
     } finally {
       if (seq === syncFetchSeq) {
         state.driveSyncLoading = false;
-        updateQuotaViewsInPlace();
+        updateQuotaViewsInPlace("sync");
         scheduleMultiDeviceTimer();
         if (shouldReload && state.data) {
           void refresh({ keepScroll: true, silent: !force, forceReload: true });
@@ -2059,6 +2130,8 @@ export function createUsageDashboard(mount, adapter) {
         render();
       }
       if (needsDataReload && state.data) {
+        reconcileStale = true;
+        trafficStale = true;
         pendingForceReload = false;
         void refresh({ keepScroll: true, silent: true, forceReload: true });
       } else {
@@ -2084,6 +2157,10 @@ export function createUsageDashboard(mount, adapter) {
       darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
       onDarkMediaChange = () => {
         if (!state.data) return;
+        if (!state.themeOverride) {
+          const themeBtn = mount.querySelector("[data-action='theme']");
+          if (themeBtn) themeBtn.innerHTML = isDarkActive() ? ICONS.sun : ICONS.moon;
+        }
         if (state.activeTab === "overview") renderChartCanvas();
         else if (state.activeTab === "reconcile") renderReconcileChartCanvas();
       };
@@ -2392,6 +2469,10 @@ export function createUsageDashboard(mount, adapter) {
     const seq = ++fetchSeq;
     const start = performance.now();
     const wantFilter = getDesiredRequestFilter();
+    const wantReconcile = state.activeTab === "reconcile";
+    const wantTraffic = state.activeTab === "settings" && state.settingsSubTab === "traffic";
+    inFlightIncludesReconcile = wantReconcile;
+    inFlightIncludesTraffic = wantTraffic;
     try {
       const data = await adapter.fetchData({
         period: state.period,
@@ -2403,12 +2484,18 @@ export function createUsageDashboard(mount, adapter) {
         offset: state.fetchOffset,
         model: wantFilter.model,
         q: wantFilter.q,
-        includeReconcile: state.activeTab === "reconcile",
+        includeReconcile: wantReconcile,
+        includeTraffic: wantTraffic,
         bypassCache: Boolean(forceReload || !silent),
       });
       if (seq !== fetchSeq) return;
       if (data.reconciliation && !data.reconciliation.omitted) {
         lastValidReconcile = data.reconciliation;
+        reconcileStale = false;
+      }
+      if (data.drive_sync?.traffic && !data.drive_sync.traffic.omitted) {
+        lastValidTraffic = data.drive_sync.traffic;
+        trafficStale = false;
       }
       const hadError = Boolean(state.error);
       const nextFp = computeDataFingerprint(data);
@@ -2425,7 +2512,7 @@ export function createUsageDashboard(mount, adapter) {
       state.error = null;
       if (unchanged) {
         if (data.quota && adoptCachedQuota(data.quota)) {
-          updateQuotaViewsInPlace();
+          updateQuotaViewsInPlace("quota");
         }
         if (data.drive_sync) adoptDriveSyncStatus(data.drive_sync);
         const subEl = mount.querySelector(".brand-sub");
@@ -2471,9 +2558,13 @@ export function createUsageDashboard(mount, adapter) {
           return;
         }
       }
-      const scrollY = keepScroll ? window.scrollY : 0;
-      render();
-      if (keepScroll && scrollY > 0) window.scrollTo(0, scrollY);
+      if (searchComposing && state.activeTab === "requests") {
+        pendingSearchRender = true;
+      } else {
+        const scrollY = keepScroll ? window.scrollY : 0;
+        render();
+        if (keepScroll && scrollY > 0) window.scrollTo(0, scrollY);
+      }
       maybeRefreshQuota();
       maybeAutoSyncDrive();
       scheduleAutoRefresh();
@@ -2490,8 +2581,10 @@ export function createUsageDashboard(mount, adapter) {
       render();
       scheduleAutoRefresh();
     } finally {
-      if (silent && seq === fetchSeq) {
-        silentRefreshInFlight = false;
+      if (seq === fetchSeq) {
+        inFlightIncludesReconcile = false;
+        inFlightIncludesTraffic = false;
+        if (silent) silentRefreshInFlight = false;
       }
       if (pendingForceReload && !state.loading && !silentRefreshInFlight && seq === fetchSeq) {
         pendingForceReload = false;
@@ -2504,9 +2597,16 @@ export function createUsageDashboard(mount, adapter) {
     if (!data) return;
     fetchSeq++;
     silentRefreshInFlight = false;
+    inFlightIncludesReconcile = false;
+    inFlightIncludesTraffic = false;
     state.data = data;
     if (data.reconciliation && !data.reconciliation.omitted) {
       lastValidReconcile = data.reconciliation;
+      reconcileStale = false;
+    }
+    if (data.drive_sync?.traffic && !data.drive_sync.traffic.omitted) {
+      lastValidTraffic = data.drive_sync.traffic;
+      trafficStale = false;
     }
     lastDataFingerprint = computeDataFingerprint(data);
     lastFetchCompletedAt = Date.now();
@@ -3001,9 +3101,7 @@ export function createUsageDashboard(mount, adapter) {
     if (ds.status === "ok") {
       const peers = Number(ds.stats?.peers ?? Math.max(0, (state.data?.devices?.length || 1) - 1));
       const totalBytes = Number(ds.stats?.bytes_total_local || 0);
-      const sizeStr = totalBytes > 0
-        ? (totalBytes >= 1024 * 1024 ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB` : `${(totalBytes / 1024).toFixed(1)} KB`)
-        : "";
+      const sizeStr = totalBytes > 0 ? formatBytes(totalBytes) : "";
       const msg = st.driveStatusOk(formatSyncAge(ds), peers, sizeStr);
       return { kind: "ok", badge: msg, text: msg };
     }
@@ -4631,13 +4729,15 @@ export function createUsageDashboard(mount, adapter) {
       showTooltip(`<div class="tip-title"><span>${esc(timeStr)}</span></div>${detailRows}`, clientX, clientY);
     };
 
+    let hoverPendingX = 0;
+    let hoverPendingY = 0;
     overlayCanvas.onmousemove = (ev) => {
-      const cx = ev.clientX;
-      const cy = ev.clientY;
+      hoverPendingX = ev.clientX;
+      hoverPendingY = ev.clientY;
       if (hoverRafId) return;
       hoverRafId = requestAnimationFrame(() => {
         hoverRafId = 0;
-        drawHover(cx, cy);
+        drawHover(hoverPendingX, hoverPendingY);
       });
     };
     overlayCanvas.onmouseleave = () => {
@@ -5085,6 +5185,13 @@ export function createUsageDashboard(mount, adapter) {
           <div class="skel" style="height:36px"></div>
           <div class="skel" style="height:348px"></div>
         </div>`;
+    } else if (!active && state.error) {
+      bodyHtml = `
+        <div class="card recon-empty-card">
+          <div class="recon-empty-title">${esc(tr.loadFailed)}</div>
+          <div class="recon-empty-desc">${esc(state.error)}</div>
+          <div style="margin-top:8px"><button class="more-btn" type="button" data-action="refresh">${esc(tr.retry)}</button></div>
+        </div>`;
     } else if (!active) {
       bodyHtml = `
         <div class="card recon-empty-card">
@@ -5374,7 +5481,7 @@ export function createUsageDashboard(mount, adapter) {
 
       bodyHtml = `
         <div class="recon-subnav-row">
-          <div class="recon-subnav" role="tablist">
+          <div class="recon-subnav" role="tablist" aria-label="${esc(rc.title)}">
             <button class="recon-subtab${subTab === "chart" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "chart"}" data-recon-subtab="chart">${esc(rc.subTabChart)}</button>
             <button class="recon-subtab${subTab === "table" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "table"}" data-recon-subtab="table">${esc(rc.subTabTable)}<span class="recon-subtab-cnt num">${episodes.length}</span></button>
           </div>
@@ -5814,6 +5921,10 @@ export function createUsageDashboard(mount, adapter) {
     }
 
     const dark = isDarkActive();
+    const surfaceColor =
+      (typeof getComputedStyle === "function"
+        ? (getComputedStyle(document.documentElement).getPropertyValue("--surface") || "").trim()
+        : "") || (dark ? "#151822" : "#ffffff");
     const gridColor = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.14)";
     const dividerColor = dark ? "rgba(148,163,184,0.24)" : "rgba(100,116,139,0.22)";
     const axisColor = dark ? "#8c96ab" : "#747e94";
@@ -6320,7 +6431,7 @@ export function createUsageDashboard(mount, adapter) {
         if (isCleanAnchor) {
           ctx.beginPath();
           ctx.arc(p.x, p.y, 4.1, 0, Math.PI * 2);
-          ctx.fillStyle = dark ? "#151822" : "#ffffff";
+          ctx.fillStyle = surfaceColor;
           ctx.fill();
           ctx.strokeStyle = p.anchor === "confirmed" ? costLineColor : lineColor;
           ctx.lineWidth = 2.1;
@@ -6409,12 +6520,12 @@ export function createUsageDashboard(mount, adapter) {
           if (sp.isCal && !sp.isSmall) {
             ctx.fillStyle = costLineColor;
             ctx.fill();
-            ctx.strokeStyle = dark ? "#151822" : "#ffffff";
+            ctx.strokeStyle = surfaceColor;
             ctx.lineWidth = 1.5;
             ctx.stroke();
           } else {
             ctx.globalAlpha = 0.82;
-            ctx.fillStyle = dark ? "#151822" : "#ffffff";
+            ctx.fillStyle = surfaceColor;
             ctx.fill();
             ctx.strokeStyle = costLineColor;
             ctx.lineWidth = 1.5;
@@ -6561,6 +6672,7 @@ export function createUsageDashboard(mount, adapter) {
         drawBrushCurtain();
 
         const onMove = (me) => {
+          if (me.pointerId !== pointerId) return;
           if (me.buttons === 0) {
             cleanup(false);
             return;
@@ -6622,8 +6734,14 @@ export function createUsageDashboard(mount, adapter) {
             setTimeout(drainDeferredUpdates, 0);
           }
         };
-        const onUp = () => cleanup(false);
-        const onCancel = () => cleanup(true);
+        const onUp = (me) => {
+          if (me.pointerId !== pointerId) return;
+          cleanup(false);
+        };
+        const onCancel = (me) => {
+          if (me.pointerId !== pointerId) return;
+          cleanup(true);
+        };
 
         reconActiveDragCleanup = cleanup;
         window.addEventListener("pointermove", onMove, true);
@@ -6704,6 +6822,7 @@ export function createUsageDashboard(mount, adapter) {
       try { overlay.setPointerCapture(pointerId); } catch {}
 
       const onMove = (me) => {
+        if (me.pointerId !== pointerId) return;
         if (me.buttons === 0) {
           cleanup(false);
           return;
@@ -6743,8 +6862,14 @@ export function createUsageDashboard(mount, adapter) {
           setTimeout(drainDeferredUpdates, 0);
         }
       };
-      const onUp = () => cleanup(false);
-      const onCancel = () => cleanup(true);
+      const onUp = (me) => {
+        if (me.pointerId !== pointerId) return;
+        cleanup(false);
+      };
+      const onCancel = (me) => {
+        if (me.pointerId !== pointerId) return;
+        cleanup(true);
+      };
 
       reconActiveDragCleanup = cleanup;
       window.addEventListener("pointermove", onMove, true);
@@ -6816,7 +6941,7 @@ export function createUsageDashboard(mount, adapter) {
         octx.arc(hoverX, fy, 4.5, 0, Math.PI * 2);
         octx.fillStyle = costLineColor;
         octx.fill();
-        octx.strokeStyle = dark ? "#151822" : "#ffffff";
+        octx.strokeStyle = surfaceColor;
         octx.lineWidth = 1.8;
         octx.stroke();
       } else if (!useStackedFullPanel && fallbackCostAxis && cumCostVal != null) {
@@ -6825,7 +6950,7 @@ export function createUsageDashboard(mount, adapter) {
         octx.arc(hoverX, cy, 4.2, 0, Math.PI * 2);
         octx.fillStyle = costLineColor;
         octx.fill();
-        octx.strokeStyle = dark ? "#151822" : "#ffffff";
+        octx.strokeStyle = surfaceColor;
         octx.lineWidth = 1.8;
         octx.stroke();
       }
@@ -6837,7 +6962,7 @@ export function createUsageDashboard(mount, adapter) {
         octx.arc(hoverX, ey, 4.5, 0, Math.PI * 2);
         octx.fillStyle = estLineColor;
         octx.fill();
-        octx.strokeStyle = dark ? "#151822" : "#ffffff";
+        octx.strokeStyle = surfaceColor;
         octx.lineWidth = 1.8;
         octx.stroke();
       }
@@ -6848,7 +6973,7 @@ export function createUsageDashboard(mount, adapter) {
         octx.arc(hoverX, hoverY, snapToPoint ? 5 : 4, 0, Math.PI * 2);
         octx.fillStyle = lineColor;
         octx.fill();
-        octx.strokeStyle = dark ? "#151822" : "#ffffff";
+        octx.strokeStyle = surfaceColor;
         octx.lineWidth = 2;
         octx.stroke();
       }
@@ -6898,14 +7023,16 @@ export function createUsageDashboard(mount, adapter) {
       }
       showTooltip(html, clientX, clientY);
     };
+    let reconHoverX = 0;
+    let reconHoverY = 0;
     overlay.onmousemove = (ev) => {
       if (mainBrushDragging || brushActiveMode) return;
-      const cx = ev.clientX;
-      const cy = ev.clientY;
+      reconHoverX = ev.clientX;
+      reconHoverY = ev.clientY;
       if (reconHoverRafId) return;
       reconHoverRafId = requestAnimationFrame(() => {
         reconHoverRafId = 0;
-        drawReconHover(cx, cy);
+        drawReconHover(reconHoverX, reconHoverY);
       });
     };
     overlay.onmouseleave = () => {
@@ -6925,7 +7052,9 @@ export function createUsageDashboard(mount, adapter) {
     const st = tr.settings;
     const tf = tr.traffic;
     const ds = state.driveSync || state.data?.drive_sync || {};
-    const traffic = ds.traffic || {};
+    const rawTraffic = ds.traffic || {};
+    const waitingFirstTraffic = Boolean(rawTraffic.omitted && !lastValidTraffic && state.loading);
+    const traffic = getEffectiveTraffic(ds);
     const totals = traffic.totals || {};
     const windows = traffic.windows || {};
     const storage = traffic.storage || {};
@@ -6938,18 +7067,20 @@ export function createUsageDashboard(mount, adapter) {
     const syncInfo = describeDriveSyncStatus();
     const syncPillCls = syncInfo.kind === "ok" ? " ok" : syncInfo.kind === "warn" ? " warn" : "";
     const tipAttr = syncInfo.rawMessage ? ` title="${esc(syncInfo.rawMessage)}"` : "";
+    const canSyncNow = Boolean(state.settings.drive_sync_enabled && ds.cli_available);
     const syncBtnHtml = adapter.syncDrive
-      ? `<button class="primary-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading ? "disabled" : ""}>${esc(state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow)}</button>`
+      ? `<button class="primary-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading || !canSyncNow ? "disabled" : ""}>${esc(state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow)}</button>`
       : "";
 
     const localCloudBytes = Number(storage.local_cloud_bytes || 0);
     const peerCacheBytes = Number(storage.peer_cache_bytes || 0);
+    const colonSep = state.lang === "zh" ? "：" : ": ";
     const heroHtml = `
       <div class="card traffic-hero-card">
         <div class="traffic-hero-top">
           <div class="traffic-hero-meta">
             <span class="settings-status-pill${syncPillCls}"${tipAttr}>${esc(syncInfo.badge)}</span>
-            <span>${esc(tf.folderLabel)}：<strong class="mono">${esc(ds.folder_name || state.settings.drive_sync_folder || "AntigravityGeminiUsage")}</strong></span>
+            <span>${esc(tf.folderLabel)}${colonSep}<strong class="mono">${esc(ds.folder_name || state.settings.drive_sync_folder || "AntigravityGeminiUsage")}</strong></span>
             ${localCloudBytes > 0 ? `<span class="traffic-hero-sep">·</span><span class="num">${esc(tf.cloudLocal(formatBytes(localCloudBytes)))}</span>` : ""}
             ${peerCacheBytes > 0 ? `<span class="traffic-hero-sep">·</span><span class="num">${esc(tf.peerCache(formatBytes(peerCacheBytes), peerDevices.length))}</span>` : ""}
           </div>
@@ -6957,6 +7088,17 @@ export function createUsageDashboard(mount, adapter) {
         </div>
         ${traffic.seeded_from_last_sync ? `<div class="traffic-hero-note">${esc(tf.seededNote)}</div>` : ""}
       </div>`;
+
+    if (waitingFirstTraffic) {
+      return `
+        <div class="traffic-stack">
+          ${heroHtml}
+          <div class="skeleton-wrap">
+            <div class="skel" style="height:98px"></div>
+            <div class="skel" style="height:178px"></div>
+          </div>
+        </div>`;
+    }
 
     const syncRuns = Number(totals.sync_runs || 0);
     if (syncRuns === 0 && localShards.length === 0) {
@@ -6967,7 +7109,6 @@ export function createUsageDashboard(mount, adapter) {
             <div class="traffic-empty-title">${esc(tf.emptyTitle)}</div>
             <div class="traffic-empty-desc">${esc(tf.emptyDesc)}</div>
             <div class="traffic-empty-actions">
-              ${state.settings.drive_sync_enabled && ds.cli_available ? syncBtnHtml : ""}
               <button class="more-btn" type="button" data-action="go-sync-settings">${esc(tf.goSyncConfig)}</button>
             </div>
           </div>
@@ -7003,7 +7144,7 @@ export function createUsageDashboard(mount, adapter) {
     const effSub = effSubParts.length ? effSubParts.join(" · ") : tf.kpiEfficiencyPending;
     const effFoot = (upSkipB > 0 || dedupPct != null)
       ? tf.kpiEfficiencySkip(formatBytes(upSkipB), dedupPct)
-      : tf.kpiEfficiencyPending;
+      : (effSubParts.length ? tf.kpiEfficiencyPending : "—");
 
     const kpiGridHtml = `
       <div class="traffic-kpi-grid">
@@ -7041,14 +7182,23 @@ export function createUsageDashboard(mount, adapter) {
       const up = Number(d.up_b || 0);
       const dn = Number(d.dn_b || 0);
       const tot = up + dn;
+      const ariaLbl = `${d.day}: ${tf.legendUpload} ${formatBytes(up)}, ${tf.legendDownload} ${formatBytes(dn)}`;
       if (tot <= 0 || maxDayBytes <= 0) {
-        return `<div class="traffic-bar-col" data-traffic-bar="${idx}"><div class="traffic-bar-zero"></div></div>`;
+        return `<div class="traffic-bar-col" data-traffic-bar="${idx}" tabindex="0" role="button" aria-label="${esc(ariaLbl)}"><div class="traffic-bar-zero"></div></div>`;
       }
-      const totalH = Math.max(4, Math.round((tot / maxDayBytes) * 100));
-      const upH = up > 0 ? Math.max(2, Math.round((up / tot) * totalH)) : 0;
-      const dnH = dn > 0 ? Math.max(2, totalH - upH) : 0;
+      const totalH = Math.max(4, Math.min(98, Math.round((tot / maxDayBytes) * 98)));
+      let upH = 0;
+      let dnH = 0;
+      if (up > 0 && dn > 0) {
+        upH = Math.max(2, Math.min(totalH - 2, Math.round((up / tot) * totalH)));
+        dnH = Math.max(2, totalH - upH);
+      } else if (up > 0) {
+        upH = totalH;
+      } else {
+        dnH = totalH;
+      }
       return `
-        <div class="traffic-bar-col" data-traffic-bar="${idx}">
+        <div class="traffic-bar-col" data-traffic-bar="${idx}" tabindex="0" role="button" aria-label="${esc(ariaLbl)}">
           <div class="traffic-bar-stack">
             ${dnH > 0 ? `<div class="traffic-bar-seg dn" style="height:${dnH}%"></div>` : ""}
             ${upH > 0 ? `<div class="traffic-bar-seg up" style="height:${upH}%"></div>` : ""}
@@ -7056,8 +7206,18 @@ export function createUsageDashboard(mount, adapter) {
         </div>`;
     }).join("");
     const firstDay = dailySlice[0]?.day?.slice(5) || "";
-    const midDay = dailySlice[Math.floor(dailySlice.length / 2)]?.day?.slice(5) || "";
-    const lastDay = dailySlice[dailySlice.length - 1]?.day?.slice(5) || "";
+    const midDay = dailySlice.length >= 3 ? (dailySlice[Math.floor(dailySlice.length / 2)]?.day?.slice(5) || "") : "";
+    const lastDay = dailySlice.length >= 2 ? (dailySlice[dailySlice.length - 1]?.day?.slice(5) || "") : "";
+    const chartBodyHtml = dailySlice.length === 0
+      ? `<div class="traffic-chart-body"><div style="text-align:center;color:var(--text-muted);padding:24px 8px;font-size:12px">${esc(tf.chartEmpty)}</div></div>`
+      : `<div class="traffic-chart-body">
+          <div class="traffic-bars-wrap">${barsHtml}</div>
+          <div class="traffic-axis-row num">
+            <span>${esc(firstDay)}</span>
+            ${midDay ? `<span>${esc(midDay)}</span>` : ""}
+            ${lastDay ? `<span>${esc(lastDay)}</span>` : ""}
+          </div>
+        </div>`;
 
     const chartCardHtml = `
       <div class="card settings-card">
@@ -7071,20 +7231,13 @@ export function createUsageDashboard(mount, adapter) {
               <span class="traffic-legend-item"><span class="traffic-dot up"></span>${esc(tf.legendUpload)}</span>
               <span class="traffic-legend-item"><span class="traffic-dot dn"></span>${esc(tf.legendDownload)}</span>
             </div>
-            <div class="seg" role="radiogroup">
-              <button class="seg-btn${daysCount === 14 ? " active" : ""}" type="button" data-traffic-days="14">${esc(tf.chartDays(14))}</button>
-              <button class="seg-btn${daysCount === 30 ? " active" : ""}" type="button" data-traffic-days="30">${esc(tf.chartDays(30))}</button>
+            <div class="seg" role="radiogroup" aria-label="${esc(tf.chartTitle)}">
+              <button class="seg-btn${daysCount === 14 ? " active" : ""}" type="button" role="radio" aria-checked="${daysCount === 14}" data-traffic-days="14">${esc(tf.chartDays(14))}</button>
+              <button class="seg-btn${daysCount === 30 ? " active" : ""}" type="button" role="radio" aria-checked="${daysCount === 30}" data-traffic-days="30">${esc(tf.chartDays(30))}</button>
             </div>
           </div>
         </div>
-        <div class="traffic-chart-body">
-          <div class="traffic-bars-wrap">${barsHtml}</div>
-          <div class="traffic-axis-row num">
-            <span>${esc(firstDay)}</span>
-            <span>${esc(midDay)}</span>
-            <span>${esc(lastDay)}</span>
-          </div>
-        </div>
+        ${chartBodyHtml}
       </div>`;
 
     // 3. Local Shards & Compression Efficiency Card
@@ -7121,33 +7274,36 @@ export function createUsageDashboard(mount, adapter) {
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
     };
 
-    const shardRowsHtml = localShards.map((sh) => {
-      const kindLabel = sh.kind === "usage"
-        ? `${tf.kindUsage}${sh.month ? ` ${sh.month}` : ""}`
-        : sh.kind === "quota"
-          ? tf.kindQuota
-          : sh.kind === "manifest"
-            ? tf.kindManifest
-            : tf.kindOther;
-      const badgeCls = sh.kind === "usage" || sh.kind === "quota" || sh.kind === "manifest" ? sh.kind : "usage";
-      const sizeHtml = sh.gz_bytes > 0
-        ? (sh.raw_bytes > sh.gz_bytes
-          ? `<span class="num">${esc(formatBytes(sh.raw_bytes))} → <strong>${esc(formatBytes(sh.gz_bytes))}</strong></span><span class="traffic-save-pill num">-${sh.saved_pct}%</span>`
-          : `<strong class="num">${esc(formatBytes(sh.gz_bytes))}</strong>`)
-        : "—";
-      const cumHtml = sh.upload_count > 0
-        ? `<span class="num">${esc(formatBytes(sh.total_uploaded_bytes))} (${sh.upload_count}×)</span>`
-        : "—";
-      return `
-        <tr>
-          <td><span class="traffic-kind-badge ${badgeCls}">${esc(kindLabel)}</span><span class="mono" style="font-size:11px;color:var(--text-muted)">${esc(sh.name)}</span></td>
-          <td class="r num">${sh.items > 0 ? esc(Number(sh.items).toLocaleString()) : "—"}</td>
-          <td class="r">${sizeHtml}</td>
-          <td class="r num">${sh.bytes_per_item != null ? `${sh.bytes_per_item} B` : "—"}</td>
-          <td class="r">${cumHtml}</td>
-          <td class="r num" style="color:var(--text-muted)">${esc(fmtTsShort(sh.last_uploaded_at))}</td>
-        </tr>`;
-    }).join("");
+    const shardRowsHtml = localShards.length
+      ? localShards.map((sh) => {
+          const kindLabel = sh.kind === "usage"
+            ? `${tf.kindUsage}${sh.month ? ` ${sh.month}` : ""}`
+            : sh.kind === "quota"
+              ? tf.kindQuota
+              : sh.kind === "manifest"
+                ? tf.kindManifest
+                : tf.kindOther;
+          const badgeCls = sh.kind === "usage" || sh.kind === "quota" || sh.kind === "manifest" ? sh.kind : "usage";
+          const savedPct = sh.saved_pct ?? 0;
+          const sizeHtml = sh.gz_bytes > 0
+            ? (sh.raw_bytes > sh.gz_bytes
+              ? `<span class="num">${esc(formatBytes(sh.raw_bytes))} → <strong>${esc(formatBytes(sh.gz_bytes))}</strong></span><span class="traffic-save-pill num">-${savedPct}%</span>`
+              : `<strong class="num">${esc(formatBytes(sh.gz_bytes))}</strong>`)
+            : "—";
+          const cumHtml = sh.upload_count > 0
+            ? `<span class="num">${esc(formatBytes(sh.total_uploaded_bytes))} (${sh.upload_count}×)</span>`
+            : "—";
+          return `
+            <tr>
+              <td><span class="traffic-kind-badge ${badgeCls}">${esc(kindLabel)}</span><span class="mono" style="font-size:11px;color:var(--text-muted)">${esc(sh.name)}</span></td>
+              <td class="r num">${sh.items > 0 ? esc(Number(sh.items).toLocaleString()) : "—"}</td>
+              <td class="r">${sizeHtml}</td>
+              <td class="r num">${sh.bytes_per_item != null ? `${sh.bytes_per_item} B` : "—"}</td>
+              <td class="r">${cumHtml}</td>
+              <td class="r num" style="color:var(--text-muted)">${esc(fmtTsShort(sh.last_uploaded_at))}</td>
+            </tr>`;
+        }).join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:16px">${esc(tf.shardsEmpty)}</td></tr>`;
 
     const peerStripHtml = peerDevices.length > 0
       ? `
@@ -7201,6 +7357,7 @@ export function createUsageDashboard(mount, adapter) {
       const ts = Number(ev.ts || 0);
       if (!ts) return "—";
       const d = new Date(ts * 1000);
+      if (Number.isNaN(d.getTime())) return "—";
       const pad2 = (x) => String(x).padStart(2, "0");
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
     };
@@ -7215,7 +7372,9 @@ export function createUsageDashboard(mount, adapter) {
                 ? tf.fileUsageTag(f.m, sz)
                 : f.k === "quota"
                   ? tf.fileQuotaTag(sz)
-                  : tf.fileManifestTag(sz);
+                  : f.k === "manifest"
+                    ? tf.fileManifestTag(sz)
+                    : `${tf.kindOther} ${sz}`;
               return `<span class="traffic-file-tag num">${esc(tag)}</span>`;
             }).join("");
           } else if (ev.up_n === 0 && ev.up_skip_n > 0) {
@@ -7309,7 +7468,7 @@ export function createUsageDashboard(mount, adapter) {
     const showResetBtn = subTab === "display" || subTab === "sync" || subTab === "charts";
     const subnavHtml = `
       <div class="settings-subnav-row">
-        <div class="settings-subnav" role="tablist">
+        <div class="settings-subnav" role="tablist" aria-label="${esc(st.title)}">
           <button class="settings-subtab${subTab === "display" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "display"}" data-settings-subtab="display">${esc(st.subTabDisplay)}</button>
           <button class="settings-subtab${subTab === "sync" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "sync"}" data-settings-subtab="sync">${esc(st.subTabSync)}</button>
           <button class="settings-subtab${subTab === "traffic" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "traffic"}" data-settings-subtab="traffic">${esc(st.subTabTraffic)}${cumUpBytes > 0 ? `<span class="settings-subtab-pill num">${esc(formatBytes(cumUpBytes))}</span>` : ""}</button>
@@ -7350,9 +7509,9 @@ export function createUsageDashboard(mount, adapter) {
                 <div class="settings-row-desc">${esc(st.modelDisplayDesc)}</div>
               </div>
               <div class="seg" role="radiogroup" aria-label="${esc(st.modelDisplayLabel)}">
-                <button class="seg-btn${cfg.model_display === "element" ? " active" : ""}" data-setting="model_display" data-value="element">${esc(st.modelDisplayElement)}</button>
-                <button class="seg-btn${cfg.model_display === "element_name" ? " active" : ""}" data-setting="model_display" data-value="element_name">${esc(st.modelDisplayBoth)}</button>
-                <button class="seg-btn${cfg.model_display === "text" ? " active" : ""}" data-setting="model_display" data-value="text">${esc(st.modelDisplayText)}</button>
+                <button class="seg-btn${cfg.model_display === "element" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.model_display === "element"}" data-setting="model_display" data-value="element">${esc(st.modelDisplayElement)}</button>
+                <button class="seg-btn${cfg.model_display === "element_name" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.model_display === "element_name"}" data-setting="model_display" data-value="element_name">${esc(st.modelDisplayBoth)}</button>
+                <button class="seg-btn${cfg.model_display === "text" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.model_display === "text"}" data-setting="model_display" data-value="text">${esc(st.modelDisplayText)}</button>
               </div>
             </div>
             <div class="model-preview-box">
@@ -7373,9 +7532,9 @@ export function createUsageDashboard(mount, adapter) {
               <div class="settings-row-desc">${esc(st.langDesc)}</div>
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.langLabel)}">
-              <button class="seg-btn${cfg.lang === "auto" ? " active" : ""}" data-setting="lang" data-value="auto">${esc(st.langAuto)}</button>
-              <button class="seg-btn${cfg.lang === "zh" ? " active" : ""}" data-setting="lang" data-value="zh">${esc(st.langZh)}</button>
-              <button class="seg-btn${cfg.lang === "en" ? " active" : ""}" data-setting="lang" data-value="en">${esc(st.langEn)}</button>
+              <button class="seg-btn${cfg.lang === "auto" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.lang === "auto"}" data-setting="lang" data-value="auto">${esc(st.langAuto)}</button>
+              <button class="seg-btn${cfg.lang === "zh" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.lang === "zh"}" data-setting="lang" data-value="zh">${esc(st.langZh)}</button>
+              <button class="seg-btn${cfg.lang === "en" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.lang === "en"}" data-setting="lang" data-value="en">${esc(st.langEn)}</button>
             </div>
           </div>
 
@@ -7386,7 +7545,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.defaultPeriodLabel)}">
               ${["1h", "today", "7d", "30d", "all"]
-                .map((p) => `<button class="seg-btn${cfg.default_period === p ? " active" : ""}" data-setting="default_period" data-value="${p}">${esc(tr.periods[p])}</button>`)
+                .map((p) => `<button class="seg-btn${cfg.default_period === p ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.default_period === p}" data-setting="default_period" data-value="${p}">${esc(tr.periods[p])}</button>`)
                 .join("")}
             </div>
           </div>
@@ -7399,7 +7558,7 @@ export function createUsageDashboard(mount, adapter) {
             <div class="rows-setting-control">
               <div class="seg" role="radiogroup" aria-label="${esc(st.rowsPerPageLabel)}">
                 ${[15, 25, 50, 100]
-                  .map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-setting="rows_per_page" data-value="${n}">${n}</button>`)
+                  .map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.rows_per_page === n}" data-setting="rows_per_page" data-value="${n}">${n}</button>`)
                   .join("")}
               </div>
               <label class="num-input-wrap">
@@ -7416,7 +7575,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.autoRefreshLabel)}">
               ${[0, 5, 10, 30]
-                .map((s) => `<button class="seg-btn${cfg.auto_refresh_sec === s ? " active" : ""}" data-setting="auto_refresh_sec" data-value="${s}">${esc(s === 0 ? st.autoRefreshOff : st.autoRefreshSec(s))}</button>`)
+                .map((s) => `<button class="seg-btn${cfg.auto_refresh_sec === s ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.auto_refresh_sec === s}" data-setting="auto_refresh_sec" data-value="${s}">${esc(s === 0 ? st.autoRefreshOff : st.autoRefreshSec(s))}</button>`)
                 .join("")}
             </div>
           </div>
@@ -7466,7 +7625,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.quotaRefreshLabel)}">
               ${[300, 600, 900]
-                .map((s) => `<button class="seg-btn${(cfg.quota_refresh_sec || 300) === s ? " active" : ""}" data-setting="quota_refresh_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
+                .map((s) => `<button class="seg-btn${(cfg.quota_refresh_sec || 300) === s ? " active" : ""}" type="button" role="radio" aria-checked="${(cfg.quota_refresh_sec || 300) === s}" data-setting="quota_refresh_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
                 .join("")}
             </div>
           </div>
@@ -7478,7 +7637,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.reconcileSettleLabel)}">
               ${[180, 300, 600, 900, 1800]
-                .map((s) => `<button class="seg-btn${(cfg.reconcile_settle_sec || 600) === s ? " active" : ""}" data-setting="reconcile_settle_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
+                .map((s) => `<button class="seg-btn${(cfg.reconcile_settle_sec || 600) === s ? " active" : ""}" type="button" role="radio" aria-checked="${(cfg.reconcile_settle_sec || 600) === s}" data-setting="reconcile_settle_sec" data-value="${s}">${esc(st.quotaMin(s / 60))}</button>`)
                 .join("")}
             </div>
           </div>
@@ -7490,7 +7649,7 @@ export function createUsageDashboard(mount, adapter) {
               ${renderSettingsDriveStatus()}
             </div>
             <div class="sync-setting-actions">
-              ${adapter.syncDrive ? `<button class="more-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading ? "disabled" : ""}>${esc(state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow)}</button>` : ""}
+              ${adapter.syncDrive ? `<button class="more-btn${state.driveSyncLoading ? " spinning" : ""}" type="button" data-action="sync-drive" ${state.driveSyncLoading || !cfg.drive_sync_enabled || !ds.cli_available ? "disabled" : ""}>${esc(state.driveSyncLoading ? st.driveSyncing : st.driveSyncNow)}</button>` : ""}
               <button
                 class="toggle-switch${cfg.drive_sync_enabled ? " on" : ""}"
                 type="button"
@@ -7527,7 +7686,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.driveIntervalLabel)}">
               ${[0, 300, 600, 1800]
-                .map((s) => `<button class="seg-btn${(cfg.drive_sync_interval_sec ?? 600) === s ? " active" : ""}" data-setting="drive_sync_interval_sec" data-value="${s}">${esc(s === 0 ? st.driveIntervalManual : st.quotaMin(s / 60))}</button>`)
+                .map((s) => `<button class="seg-btn${(cfg.drive_sync_interval_sec ?? 600) === s ? " active" : ""}" type="button" role="radio" aria-checked="${(cfg.drive_sync_interval_sec ?? 600) === s}" data-setting="drive_sync_interval_sec" data-value="${s}">${esc(s === 0 ? st.driveIntervalManual : st.quotaMin(s / 60))}</button>`)
                 .join("")}
             </div>
           </div>
@@ -7544,8 +7703,8 @@ export function createUsageDashboard(mount, adapter) {
               <div class="settings-row-desc">${esc(st.defaultXScaleDesc)}</div>
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.defaultXScaleLabel)}">
-              <button class="seg-btn${cfg.default_x_scale === "active" ? " active" : ""}" data-setting="default_x_scale" data-value="active">${esc(tr.scaleActive)}</button>
-              <button class="seg-btn${cfg.default_x_scale === "linear" ? " active" : ""}" data-setting="default_x_scale" data-value="linear">${esc(tr.scaleLinear)}</button>
+              <button class="seg-btn${cfg.default_x_scale === "active" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.default_x_scale === "active"}" data-setting="default_x_scale" data-value="active">${esc(tr.scaleActive)}</button>
+              <button class="seg-btn${cfg.default_x_scale === "linear" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.default_x_scale === "linear"}" data-setting="default_x_scale" data-value="linear">${esc(tr.scaleLinear)}</button>
             </div>
           </div>
 
@@ -7555,8 +7714,8 @@ export function createUsageDashboard(mount, adapter) {
               <div class="settings-row-desc">${esc(st.defaultAdditiveDesc)}</div>
             </div>
             <div class="seg" role="radiogroup" aria-label="${esc(st.defaultAdditiveLabel)}">
-              <button class="seg-btn${cfg.default_additive_mode === "cumulative" ? " active" : ""}" data-setting="default_additive_mode" data-value="cumulative">${esc(st.additiveCum)}</button>
-              <button class="seg-btn${cfg.default_additive_mode === "per_call" ? " active" : ""}" data-setting="default_additive_mode" data-value="per_call">${esc(st.additivePerCall)}</button>
+              <button class="seg-btn${cfg.default_additive_mode === "cumulative" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.default_additive_mode === "cumulative"}" data-setting="default_additive_mode" data-value="cumulative">${esc(st.additiveCum)}</button>
+              <button class="seg-btn${cfg.default_additive_mode === "per_call" ? " active" : ""}" type="button" role="radio" aria-checked="${cfg.default_additive_mode === "per_call"}" data-setting="default_additive_mode" data-value="per_call">${esc(st.additivePerCall)}</button>
             </div>
           </div>
 
@@ -7693,11 +7852,16 @@ export function createUsageDashboard(mount, adapter) {
     const activeSearchFocused = document.activeElement && document.activeElement.id === "usage-search";
     const searchSelStart = activeSearchFocused ? document.activeElement.selectionStart : null;
     const searchSelEnd = activeSearchFocused ? document.activeElement.selectionEnd : null;
+    const prevSubnavEl = mount.querySelector(".settings-subnav-row");
+    const prevSubnavScrollLeft = prevSubnavEl ? prevSubnavEl.scrollLeft : 0;
     const reqTotalCount = data.requests_total ?? (data.totals && data.totals.requests) ?? 0;
     const devices = data.devices || [];
     const hasMultiDevices = devices.length > 1;
     const effReconForBadge = getEffectiveReconcile(data);
-    const unaccTotal = (effReconForBadge && (effReconForBadge.unaccounted_episodes_total ?? effReconForBadge.unaccounted_total)) || 0;
+    const suppressStaleBadge = Boolean(reconcileStale && data.reconciliation && data.reconciliation.omitted);
+    const unaccTotal = suppressStaleBadge
+      ? 0
+      : ((effReconForBadge && (effReconForBadge.unaccounted_episodes_total ?? effReconForBadge.unaccounted_total)) || 0);
 
     const pageBodyHtml = state.activeTab === "settings"
       ? renderSettingsSection()
@@ -7793,6 +7957,16 @@ export function createUsageDashboard(mount, adapter) {
       if (input) {
         input.focus();
         if (searchSelStart != null) input.setSelectionRange(searchSelStart, searchSelEnd ?? searchSelStart);
+      }
+    }
+    if (state.activeTab === "settings") {
+      const nextSubnavEl = mount.querySelector(".settings-subnav-row");
+      if (nextSubnavEl) {
+        if (prevSubnavScrollLeft > 0) nextSubnavEl.scrollLeft = prevSubnavScrollLeft;
+        const activeSubBtn = nextSubnavEl.querySelector(".settings-subtab.active");
+        if (activeSubBtn && typeof activeSubBtn.scrollIntoView === "function") {
+          activeSubBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
       }
     }
 
@@ -8144,11 +8318,181 @@ export function createUsageDashboard(mount, adapter) {
     bindHeatmapEvents();
   }
 
+  function commitRowsPerPageValue(rawValue, inputEl, { refetchIfNeeded = false } = {}) {
+    const parsed = parseInt(String(rawValue || "").trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      if (inputEl && inputEl.isConnected) inputEl.value = String(state.settings.rows_per_page);
+      return Promise.resolve();
+    }
+    const clamped = Math.min(500, Math.max(1, parsed));
+    if (inputEl && inputEl.isConnected) inputEl.value = String(clamped);
+    if (clamped === state.settings.rows_per_page) return Promise.resolve();
+    state.page = 1;
+    state.expandedKey = null;
+    let needsFetch = false;
+    if ((refetchIfNeeded || state.activeTab === "requests") && state.data) {
+      const winStart = state.data.requests_offset || 0;
+      const winEnd = winStart + (state.data.requests || []).length;
+      const totalMatched = isServerFilterSynced(state.data)
+        ? (state.data.requests_matched ?? state.data.requests_total ?? 0)
+        : 0;
+      if (totalMatched > 0 && (winStart > 0 || Math.min(totalMatched, clamped) > winEnd)) {
+        const win = alignedPageWindow(0, clamped);
+        state.fetchOffset = win.offset;
+        state.fetchLimit = win.limit;
+        state.loading = true;
+        needsFetch = true;
+      }
+    }
+    const p = updateSettings({ rows_per_page: clamped });
+    if (needsFetch) {
+      void refresh({ keepScroll: false });
+    }
+    return p;
+  }
+
+  function bindRowsInput(inputEl, opts) {
+    if (!inputEl) return;
+    const scheduleCommit = () => {
+      const val = inputEl.value;
+      if (isPointerDown) {
+        const parsed = parseInt(String(val || "").trim(), 10);
+        const patch = Number.isFinite(parsed) && parsed >= 1
+          ? { rows_per_page: Math.min(500, Math.max(1, parsed)) }
+          : null;
+        pendingBlurCommit = {
+          patch,
+          run: () => commitRowsPerPageValue(val, null, opts),
+        };
+      } else {
+        void commitRowsPerPageValue(val, inputEl, opts);
+      }
+    };
+    inputEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        pendingBlurCommit = null;
+        void commitRowsPerPageValue(inputEl.value, inputEl, opts);
+        if (inputEl.isConnected) inputEl.blur();
+      } else if (ev.key === "Escape") {
+        pendingBlurCommit = null;
+        inputEl.value = String(state.settings.rows_per_page);
+        inputEl.blur();
+      }
+    });
+    inputEl.addEventListener("change", scheduleCommit);
+    inputEl.addEventListener("blur", () => {
+      const parsed = parseInt(String(inputEl.value || "").trim(), 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        inputEl.value = String(state.settings.rows_per_page);
+      }
+    });
+  }
+
+  function bindRequestsDynamicEvents(root) {
+    if (!root) return;
+    root.querySelectorAll("[data-clear]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const which = btn.getAttribute("data-clear");
+        if (which === "series") {
+          state.selectedSeries = null;
+          state.page = 1;
+          state.fetchOffset = 0;
+          state.fetchLimit = defaultFetchLimit;
+          state.expandedKey = null;
+          if (needsServerRefetch(state.data)) {
+            state.loading = true;
+            render();
+            void refresh();
+            return;
+          }
+        }
+        if (which === "day") {
+          clearDayFilter();
+          return;
+        }
+        render();
+      });
+    });
+
+    root.querySelectorAll(".req-row").forEach((row) => {
+      row.addEventListener("click", () => {
+        const key = row.getAttribute("data-row");
+        state.expandedKey = state.expandedKey === key ? null : key;
+        render();
+      });
+    });
+
+    root.querySelectorAll("[data-page]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
+        const prevRows = state.settings.rows_per_page;
+        await flushPendingBlurCommit();
+        if (state.settings.rows_per_page !== prevRows) return;
+        const p = Number(btn.getAttribute("data-page"));
+        if (Number.isFinite(p) && p >= 1) {
+          goToPage(p);
+        }
+      });
+    });
+
+    bindRowsInput(root.querySelector("#req-page-size"), { refetchIfNeeded: true });
+
+    const pageJumpInput = root.querySelector("#page-jump-input");
+    if (pageJumpInput) {
+      const commitJump = () => {
+        const val = parseInt(pageJumpInput.value, 10);
+        if (Number.isFinite(val) && val >= 1) {
+          goToPage(val);
+        } else {
+          pageJumpInput.value = "";
+        }
+      };
+      pageJumpInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          commitJump();
+        } else if (ev.key === "Escape") {
+          pageJumpInput.value = "";
+          pageJumpInput.blur();
+        }
+      });
+      pageJumpInput.addEventListener("blur", () => {
+        const val = parseInt(pageJumpInput.value, 10);
+        if (!Number.isFinite(val) || val < 1) pageJumpInput.value = "";
+      });
+    }
+  }
+
+  function updateRequestsTableInPlace() {
+    if (!state.data || state.activeTab !== "requests") return;
+    const sec = mount.querySelector(".requests-section");
+    if (!sec) {
+      render();
+      return;
+    }
+    const tpl = document.createElement("template");
+    tpl.innerHTML = renderRequestsSection(state.data).trim();
+    const nextSec = tpl.content.firstElementChild;
+    if (!nextSec) {
+      render();
+      return;
+    }
+    const curSummary = sec.querySelector(".requests-summary-text");
+    const nextSummary = nextSec.querySelector(".requests-summary-text");
+    if (curSummary && nextSummary) curSummary.replaceWith(nextSummary);
+    const curCard = sec.querySelector(".table-card");
+    const nextCard = nextSec.querySelector(".table-card");
+    if (curCard && nextCard) curCard.replaceWith(nextCard);
+    bindRequestsDynamicEvents(sec);
+  }
+
   function bindEvents() {
     mount.querySelectorAll("[data-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const next = btn.getAttribute("data-tab");
         if (next && next !== state.activeTab) {
+          await flushPendingBlurCommit();
           const prevTab = state.activeTab;
           state.activeTab = next;
           if (next === "requests") {
@@ -8170,12 +8514,32 @@ export function createUsageDashboard(mount, adapter) {
               return;
             }
           }
-          if (next === "reconcile" && (!state.data?.reconciliation || state.data.reconciliation.omitted)) {
-            state.loading = true;
-            render();
-            window.scrollTo(0, 0);
-            void refresh({ keepScroll: false });
-            return;
+          if (next === "reconcile") {
+            const needRecon =
+              reconcileStale ||
+              !state.data?.reconciliation ||
+              Boolean(state.data.reconciliation.omitted) ||
+              ((state.loading || silentRefreshInFlight) && !inFlightIncludesReconcile);
+            if (needRecon) {
+              state.loading = true;
+              render();
+              window.scrollTo(0, 0);
+              void refresh({ keepScroll: false });
+              return;
+            }
+          }
+          if (next === "settings" && state.settingsSubTab === "traffic") {
+            const needTraffic =
+              !lastValidTraffic ||
+              trafficStale ||
+              (Boolean((state.driveSync || state.data?.drive_sync)?.traffic?.omitted) && !inFlightIncludesTraffic);
+            if (needTraffic) {
+              state.loading = true;
+              render();
+              window.scrollTo(0, 0);
+              void refresh({ keepScroll: false });
+              return;
+            }
           }
           render();
           window.scrollTo(0, 0);
@@ -8270,41 +8634,10 @@ export function createUsageDashboard(mount, adapter) {
       });
     });
 
-    mount.querySelectorAll("[data-clear]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const which = btn.getAttribute("data-clear");
-        if (which === "series") {
-          state.selectedSeries = null;
-          state.page = 1;
-          state.fetchOffset = 0;
-          state.fetchLimit = defaultFetchLimit;
-          state.expandedKey = null;
-          if (needsServerRefetch(state.data)) {
-            state.loading = true;
-            render();
-            void refresh();
-            return;
-          }
-        }
-        if (which === "day") {
-          clearDayFilter();
-          return;
-        }
-        render();
-      });
-    });
-
-    mount.querySelectorAll(".req-row").forEach((row) => {
-      row.addEventListener("click", () => {
-        const key = row.getAttribute("data-row");
-        state.expandedKey = state.expandedKey === key ? null : key;
-        render();
-      });
-    });
+    bindRequestsDynamicEvents(mount.querySelector(".requests-section") || mount);
 
     const searchEl = mount.querySelector("#usage-search");
     if (searchEl) {
-      let searchComposing = false;
       const applySearchInput = () => {
         state.search = searchEl.value;
         state.page = 1;
@@ -8319,13 +8652,17 @@ export function createUsageDashboard(mount, adapter) {
             void refresh();
           }, 180);
         }
-        render();
+        updateRequestsTableInPlace();
       };
       searchEl.addEventListener("compositionstart", () => {
         searchComposing = true;
       });
       searchEl.addEventListener("compositionend", () => {
         searchComposing = false;
+        if (pendingSearchRender) {
+          pendingSearchRender = false;
+          render();
+        }
         applySearchInput();
       });
       searchEl.addEventListener("input", (ev) => {
@@ -8337,114 +8674,7 @@ export function createUsageDashboard(mount, adapter) {
       });
     }
 
-    mount.querySelectorAll("[data-page]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (btn.disabled) return;
-        const p = Number(btn.getAttribute("data-page"));
-        if (Number.isFinite(p) && p >= 1) {
-          goToPage(p);
-        }
-      });
-    });
-
-    const commitRowsPerPageValue = (rawValue, inputEl, { refetchIfNeeded = false } = {}) => {
-      const parsed = parseInt(String(rawValue || "").trim(), 10);
-      if (!Number.isFinite(parsed) || parsed < 1) {
-        if (inputEl && inputEl.isConnected) inputEl.value = String(state.settings.rows_per_page);
-        return;
-      }
-      const clamped = Math.min(500, Math.max(1, parsed));
-      if (inputEl && inputEl.isConnected) inputEl.value = String(clamped);
-      if (clamped === state.settings.rows_per_page) return;
-      state.page = 1;
-      state.expandedKey = null;
-      let needsFetch = false;
-      if ((refetchIfNeeded || state.activeTab === "requests") && state.data) {
-        // Check against the incoming page size BEFORE updateSettings renders so we never flash "No data"
-        const winStart = state.data.requests_offset || 0;
-        const winEnd = winStart + (state.data.requests || []).length;
-        const totalMatched = isServerFilterSynced(state.data)
-          ? (state.data.requests_matched ?? state.data.requests_total ?? 0)
-          : 0;
-        if (totalMatched > 0 && (winStart > 0 || Math.min(totalMatched, clamped) > winEnd)) {
-          const win = alignedPageWindow(0, clamped);
-          state.fetchOffset = win.offset;
-          state.fetchLimit = win.limit;
-          state.loading = true;
-          needsFetch = true;
-        }
-      }
-      void updateSettings({ rows_per_page: clamped });
-      if (needsFetch) {
-        void refresh({ keepScroll: false });
-      }
-    };
-
-    const bindRowsInput = (inputEl, opts) => {
-      if (!inputEl) return;
-      const scheduleCommit = () => {
-        const val = inputEl.value;
-        if (isPointerDown) {
-          const parsed = parseInt(String(val || "").trim(), 10);
-          const patch = Number.isFinite(parsed) && parsed >= 1
-            ? { rows_per_page: Math.min(500, Math.max(1, parsed)) }
-            : null;
-          pendingBlurCommit = {
-            patch,
-            run: () => commitRowsPerPageValue(val, null, opts),
-          };
-        } else {
-          commitRowsPerPageValue(val, inputEl, opts);
-        }
-      };
-      inputEl.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          pendingBlurCommit = null;
-          commitRowsPerPageValue(inputEl.value, inputEl, opts);
-          if (inputEl.isConnected) inputEl.blur();
-        } else if (ev.key === "Escape") {
-          pendingBlurCommit = null;
-          inputEl.value = String(state.settings.rows_per_page);
-          inputEl.blur();
-        }
-      });
-      inputEl.addEventListener("change", scheduleCommit);
-      inputEl.addEventListener("blur", () => {
-        const parsed = parseInt(String(inputEl.value || "").trim(), 10);
-        if (!Number.isFinite(parsed) || parsed < 1) {
-          inputEl.value = String(state.settings.rows_per_page);
-        }
-      });
-    };
-
-    bindRowsInput(mount.querySelector("#req-page-size"), { refetchIfNeeded: true });
     bindRowsInput(mount.querySelector("#setting-rows-per-page"), { refetchIfNeeded: false });
-
-    const pageJumpInput = mount.querySelector("#page-jump-input");
-    if (pageJumpInput) {
-      const commitJump = () => {
-        const val = parseInt(pageJumpInput.value, 10);
-        if (Number.isFinite(val) && val >= 1) {
-          goToPage(val);
-        } else {
-          pageJumpInput.value = "";
-        }
-      };
-      pageJumpInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          commitJump();
-        } else if (ev.key === "Escape") {
-          pageJumpInput.value = "";
-          pageJumpInput.blur();
-        }
-      });
-      pageJumpInput.addEventListener("blur", () => {
-        const val = parseInt(pageJumpInput.value, 10);
-        if (!Number.isFinite(val) || val < 1) pageJumpInput.value = "";
-      });
-    }
 
     mount.querySelectorAll("[data-setting]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -8470,8 +8700,8 @@ export function createUsageDashboard(mount, adapter) {
       const commit = () => {
         const cleaned = cleanVal();
         if (el.isConnected) el.value = cleaned;
-        if (cleaned === (state.settings[key] || "")) return;
-        void updateSettings({ [key]: cleaned });
+        if (cleaned === (state.settings[key] || "")) return Promise.resolve();
+        return updateSettings({ [key]: cleaned });
       };
       el.addEventListener("change", () => {
         if (isPointerDown) {
@@ -8481,14 +8711,14 @@ export function createUsageDashboard(mount, adapter) {
             run: commit,
           };
         } else {
-          commit();
+          void commit();
         }
       });
       el.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") {
           ev.preventDefault();
           pendingBlurCommit = null;
-          commit();
+          void commit();
           if (el.isConnected) el.blur();
         } else if (ev.key === "Escape") {
           pendingBlurCommit = null;
@@ -8515,8 +8745,10 @@ export function createUsageDashboard(mount, adapter) {
     }
 
     mount.querySelectorAll("[data-action='sync-drive']").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
+      btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
+        if (btn.disabled) return;
+        await flushPendingBlurCommit();
         void triggerDriveSync({ force: true });
       });
     });
@@ -8532,7 +8764,8 @@ export function createUsageDashboard(mount, adapter) {
       });
     });
 
-    mount.querySelectorAll("[data-recon-subtab]").forEach((btn) => {
+    const reconSubTabs = [...mount.querySelectorAll("[data-recon-subtab]")];
+    reconSubTabs.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         const tab = btn.getAttribute("data-recon-subtab");
         if ((tab === "chart" || tab === "table") && tab !== state.reconcileSubTab) {
@@ -8542,17 +8775,55 @@ export function createUsageDashboard(mount, adapter) {
           render();
         }
       });
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        const nextIdx = (idx + (ev.key === "ArrowRight" ? 1 : -1) + reconSubTabs.length) % reconSubTabs.length;
+        const nextTab = reconSubTabs[nextIdx]?.getAttribute("data-recon-subtab");
+        if (nextTab && nextTab !== state.reconcileSubTab) {
+          cancelPendingChartWork({ abortDrag: true });
+          hideTooltip();
+          state.reconcileSubTab = nextTab;
+          render();
+          mount.querySelector(`[data-recon-subtab="${nextTab}"]`)?.focus();
+        }
+      });
     });
 
-    mount.querySelectorAll("[data-settings-subtab]").forEach((btn) => {
+    const switchSettingsSubTab = async (tab, { focusAfter = false } = {}) => {
+      if (!["display", "sync", "traffic", "charts", "about"].includes(tab) || tab === state.settingsSubTab) return;
+      hideTooltip();
+      state.settingsSubTab = tab;
+      await flushPendingBlurCommit();
+      if (tab === "traffic") {
+        const needTraffic =
+          !lastValidTraffic ||
+          trafficStale ||
+          (Boolean((state.driveSync || state.data?.drive_sync)?.traffic?.omitted) && !inFlightIncludesTraffic);
+        if (needTraffic) {
+          state.loading = true;
+          render();
+          if (focusAfter) mount.querySelector(`[data-settings-subtab="${tab}"]`)?.focus();
+          void refresh({ keepScroll: true });
+          return;
+        }
+      }
+      render();
+      if (focusAfter) mount.querySelector(`[data-settings-subtab="${tab}"]`)?.focus();
+    };
+
+    const settingsSubTabs = [...mount.querySelectorAll("[data-settings-subtab]")];
+    settingsSubTabs.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         const tab = btn.getAttribute("data-settings-subtab");
-        if (["display", "sync", "traffic", "charts", "about"].includes(tab) && tab !== state.settingsSubTab) {
-          flushPendingBlurCommit();
-          hideTooltip();
-          state.settingsSubTab = tab;
-          render();
-        }
+        void switchSettingsSubTab(tab);
+      });
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        const nextIdx = (idx + (ev.key === "ArrowRight" ? 1 : -1) + settingsSubTabs.length) % settingsSubTabs.length;
+        const nextTab = settingsSubTabs[nextIdx]?.getAttribute("data-settings-subtab");
+        if (nextTab) void switchSettingsSubTab(nextTab, { focusAfter: true });
       });
     });
 
@@ -8587,7 +8858,8 @@ export function createUsageDashboard(mount, adapter) {
     const trafficBars = mount.querySelectorAll("[data-traffic-bar]");
     if (trafficBars.length) {
       const ds = state.driveSync || state.data?.drive_sync || {};
-      const dailyAll = Array.isArray(ds.traffic?.daily) ? ds.traffic.daily : [];
+      const effTraffic = getEffectiveTraffic(ds);
+      const dailyAll = Array.isArray(effTraffic.daily) ? effTraffic.daily : [];
       const daysCount = state.trafficDays === 30 ? 30 : 14;
       const dailySlice = dailyAll.slice(-daysCount);
       const tf = t().traffic;
@@ -8595,7 +8867,7 @@ export function createUsageDashboard(mount, adapter) {
         const idx = Number(col.getAttribute("data-traffic-bar"));
         const d = dailySlice[idx];
         if (!d) return;
-        const onMove = (ev) => {
+        const buildTipHtml = () => {
           const rows = [
             `<div class="tip-title"><span>${esc(d.day)}</span></div>`,
             `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:var(--accent)"></span>${esc(tf.tipUpload)}</span><span class="tip-val num">${esc(formatBytes(d.up_b || 0))}${d.up_n > 0 ? ` (${d.up_n})` : ""}</span></div>`,
@@ -8608,11 +8880,20 @@ export function createUsageDashboard(mount, adapter) {
           if ((d.api_calls || 0) > 0) {
             rows.push(`<div class="tip-row"><span class="tip-name">${esc(tf.tipApi)}</span><span class="tip-val num">${d.api_calls}</span></div>`);
           }
-          showTooltip(rows.join(""), ev.clientX, ev.clientY);
+          return rows.join("");
+        };
+        const onMove = (ev) => {
+          showTooltip(buildTipHtml(), ev.clientX, ev.clientY);
+        };
+        const onFocus = () => {
+          const r = col.getBoundingClientRect();
+          showTooltip(buildTipHtml(), r.left + r.width / 2, r.top + 8);
         };
         col.addEventListener("mouseenter", onMove);
         col.addEventListener("mousemove", onMove);
         col.addEventListener("mouseleave", hideTooltip);
+        col.addEventListener("focus", onFocus);
+        col.addEventListener("blur", hideTooltip);
       });
     }
 
@@ -8658,12 +8939,20 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
-  const onMountPointerDown = () => { isPointerDown = true; };
+  const onMountPointerDown = (ev) => {
+    if (ev.button === 0) isPointerDown = true;
+  };
+  const onWindowContextMenu = () => {
+    isPointerDown = false;
+  };
+  const onAnyScroll = () => {
+    hideTooltip();
+  };
   const onWindowPointerUp = () => {
     if (!isPointerDown) return;
     isPointerDown = false;
     if (pendingBlurCommit) {
-      setTimeout(flushPendingBlurCommit, 0);
+      setTimeout(() => { void flushPendingBlurCommit(); }, 0);
     }
     setTimeout(drainDeferredUpdates, 0);
   };
@@ -8676,7 +8965,7 @@ export function createUsageDashboard(mount, adapter) {
       fn(true);
     }
     if (wasDown && pendingBlurCommit) {
-      setTimeout(flushPendingBlurCommit, 0);
+      setTimeout(() => { void flushPendingBlurCommit(); }, 0);
     }
     setTimeout(drainDeferredUpdates, 0);
   };
@@ -8712,16 +9001,17 @@ export function createUsageDashboard(mount, adapter) {
   // Trigger an immediate silent sync when returning to the tab/window (throttled to 3s)
   const MIN_FOCUS_REFRESH_MS = 3000;
   const triggerForegroundRefresh = () => {
-    if (!canRunSilentRefresh()) return;
-    if (Date.now() - lastFetchCompletedAt < MIN_FOCUS_REFRESH_MS) return;
+    if (!canRunSilentRefresh()) return false;
+    if (Date.now() - lastFetchCompletedAt < MIN_FOCUS_REFRESH_MS) return false;
     void refresh({ keepScroll: true, silent: true });
+    return true;
   };
   const onVisibilityChange = () => {
     if (typeof document !== "undefined" && !document.hidden) {
-      triggerForegroundRefresh();
+      const started = triggerForegroundRefresh();
       maybeRefreshQuota();
       maybeAutoSyncDrive();
-      scheduleAutoRefresh();
+      if (!started) scheduleAutoRefresh();
       scheduleMultiDeviceTimer();
     } else {
       clearTimeout(autoRefreshTimer);
@@ -8741,6 +9031,8 @@ export function createUsageDashboard(mount, adapter) {
   if (typeof window !== "undefined") {
     window.addEventListener("pointerup", onWindowPointerUp, true);
     window.addEventListener("pointercancel", onWindowPointerUp, true);
+    window.addEventListener("contextmenu", onWindowContextMenu, true);
+    window.addEventListener("scroll", onAnyScroll, { capture: true, passive: true });
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onWindowKeyDown);
     window.addEventListener("focus", onWindowFocus);
@@ -8765,6 +9057,8 @@ export function createUsageDashboard(mount, adapter) {
     if (typeof window !== "undefined") {
       window.removeEventListener("pointerup", onWindowPointerUp, true);
       window.removeEventListener("pointercancel", onWindowPointerUp, true);
+      window.removeEventListener("contextmenu", onWindowContextMenu, true);
+      window.removeEventListener("scroll", onAnyScroll, true);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onWindowKeyDown);
       window.removeEventListener("focus", onWindowFocus);

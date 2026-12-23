@@ -3,7 +3,7 @@
  * Build self-contained UI assets for both Antigravity MCP App and Magpie plugin,
  * and synchronize the shared Python reporter script.
  */
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -12,6 +12,32 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const UI_DIR = path.join(ROOT, "ui");
 const requireFromUi = createRequire(path.join(UI_DIR, "package.json"));
 const esbuild = requireFromUi("esbuild");
+
+function atomicWriteFile(dst, content) {
+  const dir = path.dirname(dst);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.build-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+  try {
+    writeFileSync(tmp, content, "utf8");
+    renameSync(tmp, dst);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function atomicCopyFile(src, dst) {
+  const dir = path.dirname(dst);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.build-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+  try {
+    copyFileSync(src, tmp);
+    renameSync(tmp, dst);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
 
 async function build() {
   const css = readFileSync(path.join(UI_DIR, "dashboard.css"), "utf8");
@@ -44,8 +70,7 @@ async function build() {
 </html>
 `;
 
-  mkdirSync(path.join(ROOT, "assets"), { recursive: true });
-  writeFileSync(path.join(ROOT, "assets", "usage-app.html"), mcpHtml, "utf8");
+  atomicWriteFile(path.join(ROOT, "assets", "usage-app.html"), mcpHtml);
 
   // 2. Bundle Magpie static assets
   const magpieBundle = await esbuild.build({
@@ -58,10 +83,9 @@ async function build() {
   });
 
   const magpieStatic = path.join(ROOT, "magpie", "static");
-  mkdirSync(magpieStatic, { recursive: true });
-  writeFileSync(path.join(magpieStatic, "style.css"), css, "utf8");
-  writeFileSync(path.join(magpieStatic, "app.js"), magpieBundle.outputFiles[0].text, "utf8");
-  writeFileSync(
+  atomicWriteFile(path.join(magpieStatic, "style.css"), css);
+  atomicWriteFile(path.join(magpieStatic, "app.js"), magpieBundle.outputFiles[0].text);
+  atomicWriteFile(
     path.join(magpieStatic, "index.html"),
     `<!doctype html>
 <html lang="zh-CN">
@@ -77,15 +101,13 @@ async function build() {
 <script src="app.js"></script>
 </body>
 </html>
-`,
-    "utf8"
+`
   );
 
   // 3. Synchronize shared Python usage reporter
   const srcPy = path.join(ROOT, "skills", "antigravity-local-usage", "scripts", "gemini_usage.py");
   const dstPy = path.join(ROOT, "magpie", "scripts", "gemini_usage.py");
-  mkdirSync(path.dirname(dstPy), { recursive: true });
-  copyFileSync(srcPy, dstPy);
+  atomicCopyFile(srcPy, dstPy);
 
   console.log(
     `Built assets/usage-app.html (${(Buffer.byteLength(mcpHtml) / 1024).toFixed(1)} KB), ` +

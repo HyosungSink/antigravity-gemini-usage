@@ -6,6 +6,16 @@
 
 ## [1.1.0] - 2026-12-20 ~ 2026-12-23
 
+### 2026-12-23 · 第 7 轮全栈审计修复、当月按日活跃分片（上传带宽直降 10×–30×）与按需流量加载
+- **当月按日活跃分片 + 历史月归并（`usage_<dev>_YYYY-MM-DD.jsonl.gz`）**
+  - 针对实盘遥测中「当月整月分片重复重传占总上传带宽 94.6%」的问题，保留历史月份（上月及更早）冻结为月分片 `usage_<dev>_YYYY-MM.jsonl.gz`，将**当月活跃数据自动按 UTC 日分片**（`usage_<dev>_YYYY-MM-DD.jsonl.gz`，单日仅约 2–6 KB，跨天后昨日分片永久哈希跳过，跨月自动归并），并尽最大努力清理云端已被取代的本机旧分片（`gdrive mutate trash`）与过期状态键，把日常上传流量再压缩 **10×–30×**；
+- **按需延迟加载同步流量分析（`include_traffic` / `--no-traffic`）与轮询降载**
+  - 概览、明细、对账与非流量设置页的 10 秒轮询默认省略 19+ KB 完整流量流水与分片表（仅保留 `totals` 摘要），切入「设置 → 流量监控」时再按需拉取；为 `gdrive` 可执行路径解析与 `sync-peers/` 磁盘占用扫描增加缓存，并扩展 MCP 二阶压缩裁剪 `drive_sync.traffic.recent`；
+- **第 7 轮全栈审计修复（57 项 P1–P3 加固）**
+  - **后端引擎、流量统计与对账**：将流量日志裁剪从 2,000 行升级为 **35 天按时留存**并对齐估算月均分母避免 3×–5.8× 低估；全面防护损坏 JSONL/对端分片异常字段；修复升级基线回填清零与删除状态后 `totals`/`windows` 矛盾；按当前本地时区重算 `d7`/`d30` 并加 `<= today` 上界；修复仅心跳上传把压缩节约率冲成 `0.0%`；修复跨多窗长休眠钳位回落、慢时钟设备污染 `max_rt_dt`、BYOM `CHECKPOINT` 误归入 Gemini、`_streaming_models_match()` 误吞回滚记录、初始平台漏记沉降锚点与 15m 轮询拖慢闭合、`<= 1.5s` 合并吞重置、`sub_intervals` `<0.05%` 尾差误标未匹配、`claude_gpt` 校准模式恒为 `empty`、`_classify_gdrive_error` 空行丢 `stdout`、`_parse_gdrive_json_output` 前置警告错解与 `_run_gdrive` 重试超预算；
+  - **MCP / Magpie / 构建同步**：为 Magpie 服务增加实例代数与序列化停启保护杜绝重启竞态卡死，允许 IPv6 `[::1]` Origin；`force` 同步/额度改为无损衔接在途子进程而非强杀丢账；MCP 与 Magpie 改用 `Buffer.concat` 防多字节 UTF-8 截断、`JSON.stringify` 防缓存键碰撞、为 `stdout` 增加 `EPIPE` 安全退出、`killProcTree` 增加退出态校验、`boot.js` 增加桥接超时与兜底；`build_ui.mjs` 与 `sync_installed_plugin.mjs` 升级原子临时文件替换并补齐测试隔离；
+  - **前端 UI 与交互**：修复 `.traffic-kpi-grid` 窄屏响应式断点失效、右键菜单永久锁死 `isPointerDown`、`pendingBlurCommit` 抢跑同步/翻页/切页、按需对账 4 类缓存竞态、`adoptDriveSyncStatus` 旧轮询覆盖新失败、`#usage-search` 中文 IME 打断与原地局部刷新、堆叠柱图高度溢出、空分片表与重复待定文案、多指拖拽 `pointerId` 过滤、`scheduleAutoRefresh` 隐藏页守卫、`--text-subtle` 主题变量、对账图动态 `--surface` 填充、键盘焦点提示与 ARIA 角色及 `mcp-entry.js` 安全解析。
+
 ### 2026-12-23 · 设置二级导航、云同步流量监控分析、第 6 轮全栈审计修复、按需对账加速与基础费率校准
 - **设置页二级导航与 Google Drive 上传流量监控统计**
   - **设置页二级导航**：将「设置」页重构为 5 个二级子页面（`展示与界面` / `多设备与同步` / `流量监控` / `图表与偏好` / `关于与说明`），界面结构清晰，切换自动保存待提交的文本配置；

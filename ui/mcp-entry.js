@@ -48,7 +48,7 @@ async function boot() {
     initialPeriod: "default",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false }) => {
+    fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false, includeTraffic = false }) => {
       const args = { period, limit };
       if (offset && offset > 0) args.offset = offset;
       if (start) args.start = start;
@@ -58,6 +58,7 @@ async function boot() {
       if (model) args.model = model;
       if (q) args.q = q;
       if (includeReconcile) args.include_reconcile = true;
+      if (includeTraffic) args.include_traffic = true;
       const res = await app.callServerTool({
         name: "get_usage_data",
         arguments: args,
@@ -91,7 +92,10 @@ async function boot() {
         return res.structuredContent;
       }
       if (res && res.content && res.content[0] && res.content[0].text) {
-        return JSON.parse(res.content[0].text);
+        try {
+          const parsed = JSON.parse(res.content[0].text);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch {}
       }
       return patch;
     },
@@ -111,7 +115,10 @@ async function boot() {
         return res.structuredContent;
       }
       if (res && res.content && res.content[0] && res.content[0].text) {
-        return JSON.parse(res.content[0].text);
+        try {
+          const parsed = JSON.parse(res.content[0].text);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch {}
       }
       return null;
     },
@@ -130,23 +137,36 @@ async function boot() {
         return res.structuredContent;
       }
       if (res && res.content && res.content[0] && res.content[0].text) {
-        return JSON.parse(res.content[0].text);
+        try {
+          const parsed = JSON.parse(res.content[0].text);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch {}
       }
       return null;
     },
   });
 
   // Register ALL handlers BEFORE connect() so no host notification is missed.
-  app.ontoolinput = ({ arguments: args }) => {
+  app.ontoolinput = (payload) => {
     receivedInput = true;
-    if (args) {
-      if (args.period) dashboard.getState().period = args.period;
-      if (args.source) dashboard.getState().source = args.source;
-      if (args.device) dashboard.getState().device = args.device;
-      if (args.start) dashboard.getState().customStart = args.start;
-      if (args.end) dashboard.getState().customEnd = args.end;
+    const args = payload && typeof payload === "object" ? payload.arguments : null;
+    if (args && typeof args === "object") {
+      const st = dashboard.getState();
+      st.customStart = "";
+      st.customEnd = "";
+      st.rangeOpen = false;
+      st.selectedDay = null;
+      st.page = 1;
+      st.fetchOffset = 0;
+      st.expandedKey = null;
+      if (args.period) st.period = args.period;
+      if (args.source) st.source = args.source;
+      if (args.device) st.device = args.device;
+      if (args.start) st.customStart = args.start;
+      if (args.end) st.customEnd = args.end;
       if (args.start || args.end) {
-        dashboard.getState().period = "custom";
+        st.period = "custom";
+        st.rangeOpen = true;
       }
     }
     if (!dashboard.getState().data) {

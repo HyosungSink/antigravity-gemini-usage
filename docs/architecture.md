@@ -60,7 +60,7 @@ flowchart LR
 
   subgraph Core["核心引擎（单源）"]
     PY["skills/.../gemini_usage.py\n(CLI / 常驻 --worker / 跨进程文件锁)"]
-    CACHE["~/.cache/antigravity-gemini-usage/\nrecords-cache / quota-history / sync-peers"]
+    CACHE["~/.cache/antigravity-gemini-usage/\nrecords-cache / quota-history / drive-traffic / sync-peers"]
     CFG["~/.config/antigravity-gemini-usage/\nsettings.json & device-id"]
   end
 
@@ -106,7 +106,7 @@ flowchart LR
 4. **本地配置与缓存文件**
    - `~/.config/antigravity-gemini-usage/settings.json`：UI 偏好与同步配置（原子写入）；
    - `~/.config/antigravity-gemini-usage/device-id`：本机稳定设备 ID（跨主机名/VPN/重置保持不变）；
-   - `~/.cache/antigravity-gemini-usage/`：解析缓存、额度缓存、额度历史台账 `quota-history.jsonl`、同步状态 `drive-sync-state.json` 及远端对端分片 `sync-peers/`。
+   - `~/.cache/antigravity-gemini-usage/`：解析缓存、额度缓存、额度历史台账 `quota-history.jsonl`、同步状态 `drive-sync-state.json`、35 天同步流量日志 `drive-traffic.jsonl` 及远端对端分片 `sync-peers/`。
 
 ---
 
@@ -128,6 +128,6 @@ npm run sync:local
 ```
 
 每次提交前建议运行 `npm run check`，统一验证：
-- 所有 `.mjs` 脚本语法正确；
+- 所有 `.mjs` 与 `.js` 源码脚本语法正确；
 - `npm run build` 生成的预构建产物与源码保持一致；
 - 全部单元测试与 MCP / Magpie 集成测试通过。
