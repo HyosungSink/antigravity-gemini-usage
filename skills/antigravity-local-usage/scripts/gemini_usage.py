@@ -14,6 +14,7 @@ from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -401,16 +402,22 @@ def _run_subprocess_managed(
             _ACTIVE_CHILDREN.discard(proc)
 
 
-def is_antigravity_builtin_model(model: Any) -> bool:
-    """Include official Antigravity built-in models (Gemini, Claude, GPT-OSS) while excluding BYOM (`provider/model`)."""
-    low = str(model or "").strip().lower()
+@lru_cache(maxsize=2048)
+def _is_antigravity_builtin_str(low: str) -> bool:
     if not low or "/" in low:
         return False
     return low.startswith(ANTIGRAVITY_BUILTIN_PREFIXES)
 
 
-def extract_effort(raw: Any) -> str:
-    text = str(raw or "").strip().lower()
+def is_antigravity_builtin_model(model: Any) -> bool:
+    """Include official Antigravity built-in models (Gemini, Claude, GPT-OSS) while excluding BYOM (`provider/model`)."""
+    if type(model) is str:
+        return _is_antigravity_builtin_str(model.strip().lower())
+    return _is_antigravity_builtin_str(str(model or "").strip().lower())
+
+
+@lru_cache(maxsize=4096)
+def _extract_effort_str(text: str) -> str:
     if not text:
         return ""
     match = EFFORT_SUFFIX.search(text)
@@ -420,8 +427,14 @@ def extract_effort(raw: Any) -> str:
     return re.sub(r"\s+", "-", match.group(1)) if match else ""
 
 
-def normalize_model(raw: Any) -> str:
-    text = str(raw or "").strip().lower()
+def extract_effort(raw: Any) -> str:
+    if type(raw) is str:
+        return _extract_effort_str(raw.strip().lower())
+    return _extract_effort_str(str(raw or "").strip().lower())
+
+
+@lru_cache(maxsize=4096)
+def _normalize_model_str(text: str) -> str:
     if not text:
         return "unknown"
     text = EFFORT_SUFFIX.sub("", text).strip()
@@ -459,6 +472,18 @@ def normalize_model(raw: Any) -> str:
         if model == prev_model:
             break
     return DISPLAY_MODEL_ALIASES.get(model, model)
+
+
+def normalize_model(raw: Any) -> str:
+    if type(raw) is str:
+        return _normalize_model_str(raw.strip().lower())
+    return _normalize_model_str(str(raw or "").strip().lower())
+
+
+@lru_cache(maxsize=4096)
+def _parse_time_ts_cached(raw: str) -> float | None:
+    dt = parse_time(raw)
+    return dt.timestamp() if dt is not None else None
 
 
 def parse_time(raw: Any) -> datetime | None:
@@ -1015,58 +1040,78 @@ def record_cost(model: str, inp: int, out: int, cache_read: int, cache_write: in
     ) / 1_000_000
 
 
-def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) -> tuple[list[dict[str, Any]], bool]:
-    candidates: list[tuple[dict[str, Any], datetime, Any, bool]] = []
-    needed_steps: set[int] = set()
+def _extract_compact_candidate(raw_line: bytes) -> tuple[Any, ...] | None:
+    if b'"output_tokens"' not in raw_line:
+        return None
     try:
-        with file.open("rb") as handle:
-            for raw_line in handle:
-                if b'"output_tokens"' not in raw_line:
-                    continue
-                try:
-                    item = json.loads(raw_line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                src = item.get("source")
-                is_checkpoint = src == "SYSTEM" and item.get("type") == "CHECKPOINT"
-                if src != "MODEL" and not is_checkpoint:
-                    continue
-                at = parse_time(item.get("created_at"))
-                if at is None:
-                    continue
-                step = item.get("step_index")
-                if isinstance(step, int):
-                    needed_steps.add(step)
-                candidates.append((item, at, step, is_checkpoint))
-    except OSError:
-        return [], False
+        item = json.loads(raw_line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(item, dict):
+        return None
+    src = item.get("source")
+    is_checkpoint = src == "SYSTEM" and item.get("type") == "CHECKPOINT"
+    if src != "MODEL" and not is_checkpoint:
+        return None
+    at = parse_time(item.get("created_at"))
+    if at is None:
+        return None
+    raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
+    step = item.get("step_index")
+    inp = number(item.get("input_tokens"))
+    out = number(item.get("output_tokens"))
+    cr = number(item.get("cache_read_tokens", item.get("cache_read", 0)))
+    cw = number(item.get("cache_write_tokens", item.get("cache_write", 0)))
+    return (
+        raw_model,
+        inp,
+        out,
+        cr,
+        cw,
+        bool(item.get("thinking")),
+        bool(item.get("tool_calls")),
+        bool(item.get("content")),
+        at,
+        step,
+        is_checkpoint,
+    )
 
+
+def _build_records_from_candidates(
+    candidates: list[tuple[Any, ...]],
+    database: dict[int, dict[str, Any]],
+    conversation: str,
+    agent: str,
+    kind: str,
+) -> list[dict[str, Any]]:
     if not candidates:
-        return [], True
-
-    if needed_steps:
-        database, db_ok = _database_info_checked(file, conversation, needed_steps, kind=kind)
-    else:
-        database, db_ok = {}, True
-
+        return []
     latest: dict[str, dict[str, Any]] = {}
     step_slots: dict[int, list[str]] = {}
     raw_to_served_counts: dict[str, dict[str, int]] = {}
     conv_has_byom = any(
-        isinstance(it.get("model"), str) and "/" in it.get("model", "")
-        for it, _at, _st, is_cp in candidates
-        if not is_cp
+        "/" in c[0]
+        for c in candidates
+        if not c[10] and c[0]
     )
-    for item, at, step, is_checkpoint in candidates:
-        raw_model = item.get("model") if isinstance(item.get("model"), str) else ""
+    for (
+        raw_model_in,
+        inp,
+        out,
+        cache_read,
+        cache_write,
+        has_thinking_summary,
+        has_tool_calls,
+        has_content,
+        at,
+        step,
+        is_checkpoint,
+    ) in candidates:
+        raw_model = raw_model_in
         if not raw_model and is_checkpoint:
             raw_model = "checkpoint"
         model = normalize_model(raw_model) if raw_model and raw_model != "checkpoint" else "unknown"
         effort = extract_effort(raw_model)
-        inp = number(item.get("input_tokens"))
-        out = number(item.get("output_tokens"))
-        cache_read = number(item.get("cache_read_tokens", item.get("cache_read", 0)))
-        cache_write = number(item.get("cache_write_tokens", item.get("cache_write", 0)))
         if inp + out + cache_read + cache_write == 0:
             continue
         candidate_db = database.get(step) if isinstance(step, int) else None
@@ -1111,24 +1156,10 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
         thinking_tokens = raw_think if has_token_split else 0
         answer_tokens = raw_ans if has_token_split else 0
 
-        # Classify decode vs end-to-end speed cleanly:
-        # 1. Tool-only turns (no visible content, with tool_calls) buffer function-call JSON
-        #    arguments server-side until completion (including turns with only a tiny thinking
-        #    summary flushed at the end). Clear distorted TTFT, measure end-to-end throughput,
-        #    and exclude from steady-state speed aggregates.
-        # 2. Regular replies with silent thinking (no streamed thinking summary) finish all
-        #    thinking_tokens before first_token_at (TTFT), so only answer_tokens stream during
-        #    decode_ms — use answer_tokens as the decode-speed numerator (billing/output totals
-        #    still count full output).
-        # 3. Short-tail decode windows (<1s decode, >90% TTFT ratio, or <1.5s post-summary
-        #    decode when thinking summary buffers the first ~170-200 tokens) are dominated by
-        #    first-chunk / summary buffering. Keep their real TTFT intact, show honest
-        #    end-to-end throughput in Requests, and exclude them from steady-state speed stats.
-        has_thinking_summary = bool(item.get("thinking"))
         has_tool_no_content = (
             not is_checkpoint
-            and bool(item.get("tool_calls"))
-            and not item.get("content")
+            and has_tool_calls
+            and not has_content
         )
         is_pure_tool = has_tool_no_content and not has_thinking_summary
         is_e2e_tool = is_pure_tool
@@ -1210,6 +1241,7 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             "response": response,
             "_db_model_set": db_model_applied,
         }
+
         def _streaming_models_match(prev_rec: dict[str, Any], cur_rec: dict[str, Any]) -> bool:
             prev_rm = prev_rec.get("raw_model") or ""
             cur_rm = cur_rec.get("raw_model") or ""
@@ -1225,7 +1257,6 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
 
         if response:
             if isinstance(step, int) and step in step_slots:
-                # Drop any superseded streaming progress line for the same step within <=5s
                 remaining_slots = []
                 for existing_key in step_slots[step]:
                     prev = latest.get(existing_key)
@@ -1242,8 +1273,6 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
             key = f"{conversation}:response:{response}"
             latest[key] = record
         elif isinstance(step, int):
-            # Merge streaming progress updates for the same step (<= 5s apart, compatible model, monotonic output),
-            # while keeping distinct rolled-back/retried calls that reuse the same step_index later.
             matched_key = None
             for existing_key in step_slots.get(step, ()):
                 prev = latest.get(existing_key)
@@ -1308,18 +1337,181 @@ def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) ->
                     neighbor = before if (r["ts"] - before["ts"]) <= (after["ts"] - r["ts"]) else after
                 r["model"] = neighbor["model"]
                 r["cost"] = record_cost(r["model"], r["input"], r["output"], r["cache_read"], r["cache_write"])
+    return parsed_list
 
-    # If a conversation with a matching DB has a RECENT step (<10m old) without DB timings yet
-    # (Antigravity writes transcript_full.jsonl slightly before flushing conversations/<id>.db),
-    # mark it non-cacheable so subsequent refreshes automatically pick up flushed timings —
-    # without letting old permanently-rolled-back steps prevent caching.
+
+def _compute_cacheable(file: Path, conversation: str, kind: str, parsed_list: list[dict[str, Any]], db_ok: bool) -> bool:
     cacheable = db_ok
     now_ts = time.time()
     if cacheable and any(r["duration_ms"] == 0 and (now_ts - r["ts"]) < RECENT_VOLATILE_SEC for r in parsed_list):
         db_path = _conversation_db_path(file, conversation)
         if db_path is not None and (db_path.is_file() or kind == "app"):
             cacheable = False
-    return parsed_list, cacheable
+    return cacheable
+
+
+def _parse_file_incremental(
+    file: Path,
+    conversation: str,
+    agent: str,
+    kind: str,
+    prev_tail: tuple[Any, ...] | None,
+    db_sig: tuple[int, ...] | None,
+) -> tuple[list[dict[str, Any]], bool, bool, tuple[Any, ...] | None]:
+    """Read-only incremental byte-offset tail + delta SQLite parser for active transcript_full.jsonl.
+
+    Verifies (st_ino, st_size >= prev_off, 64B tail fingerprint) before resuming; any rotation,
+    truncation, or mismatch transparently falls back to a full byte-0 parse.
+    Returns (records, cacheable, unchanged_vs_prev_tail, new_tail_state).
+    """
+    try:
+        with file.open("rb") as fh:
+            st_fd = os.fstat(fh.fileno())
+            file_size = st_fd.st_size
+            resumed = False
+            start_off = 0
+            cands: list[tuple[Any, ...]] = []
+            db_map: dict[int, dict[str, Any]] = {}
+            prev_db_sig: tuple[int, ...] | None = None
+            unmatched_steps: set[int] = set()
+            prev_parsed: list[dict[str, Any]] = []
+            tail64 = b""
+
+            if prev_tail is not None:
+                p_ino, p_off, p_tail64, p_cands, p_db, p_db_sig, p_unmatched, p_parsed = prev_tail
+                if st_fd.st_ino == p_ino and file_size >= p_off:
+                    if p_off == 0:
+                        resumed = True
+                    elif p_tail64:
+                        fh.seek(max(0, p_off - len(p_tail64)))
+                        if fh.read(len(p_tail64)) == p_tail64:
+                            resumed = True
+                if resumed:
+                    start_off = p_off
+                    cands = p_cands
+                    db_map = p_db
+                    prev_db_sig = p_db_sig
+                    unmatched_steps = p_unmatched
+                    prev_parsed = p_parsed
+                    tail64 = p_tail64
+
+            new_cands_count = 0
+            new_steps: set[int] = set()
+            consumed_off = start_off
+
+            if file_size > start_off:
+                fh.seek(start_off)
+                if resumed:
+                    delta = fh.read(file_size - start_off)
+                    last_nl = delta.rfind(b"\n")
+                    if last_nl >= 0:
+                        complete = delta[: last_nl + 1]
+                        consumed_off = start_off + len(complete)
+                        tail64 = complete[-64:] if len(complete) >= 64 else (tail64 + complete)[-64:]
+                        for raw_line in complete.splitlines():
+                            cand = _extract_compact_candidate(raw_line)
+                            if cand is not None:
+                                cands.append(cand)
+                                new_cands_count += 1
+                                st_idx = cand[9]
+                                if isinstance(st_idx, int):
+                                    new_steps.add(st_idx)
+                else:
+                    raw_all_len = 0
+                    last_tail = bytearray()
+                    for raw_line in fh:
+                        raw_all_len += len(raw_line)
+                        if len(raw_line) >= 64:
+                            last_tail[:] = raw_line[-64:]
+                        else:
+                            last_tail.extend(raw_line)
+                            if len(last_tail) > 64:
+                                del last_tail[:-64]
+                        cand = _extract_compact_candidate(raw_line)
+                        if cand is not None:
+                            cands.append(cand)
+                            new_cands_count += 1
+                            st_idx = cand[9]
+                            if isinstance(st_idx, int):
+                                new_steps.add(st_idx)
+                    if raw_all_len > 0 and last_tail and last_tail[-1] == 10:
+                        consumed_off = raw_all_len
+                        tail64 = bytes(last_tail)
+                    else:
+                        consumed_off = 0
+                        tail64 = b""
+    except OSError:
+        return [], False, False, None
+
+    if not cands:
+        new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, []) if consumed_off > 0 else None
+        return [], True, (resumed and not prev_parsed), new_tail
+
+    steps_to_query: set[int] = set(new_steps)
+    if not resumed:
+        for c in cands:
+            if isinstance(c[9], int):
+                steps_to_query.add(c[9])
+    elif db_sig != prev_db_sig or unmatched_steps:
+        steps_to_query.update(unmatched_steps)
+        if db_sig != prev_db_sig:
+            recent_tail_steps: list[int] = []
+            for c in reversed(cands):
+                st_idx = c[9]
+                if isinstance(st_idx, int) and st_idx not in recent_tail_steps:
+                    recent_tail_steps.append(st_idx)
+                    if len(recent_tail_steps) >= 5:
+                        break
+            steps_to_query.update(recent_tail_steps)
+
+    db_changed = False
+    if steps_to_query:
+        delta_db, db_ok = _database_info_checked(file, conversation, steps_to_query, kind=kind)
+        if db_ok:
+            for st_idx in steps_to_query:
+                fresh_info = delta_db.get(st_idx)
+                if fresh_info is not None:
+                    if db_map.get(st_idx) != fresh_info:
+                        db_map[st_idx] = fresh_info
+                        db_changed = True
+                    if fresh_info.get("end") is not None:
+                        unmatched_steps.discard(st_idx)
+                    else:
+                        unmatched_steps.add(st_idx)
+                else:
+                    if st_idx in db_map:
+                        db_map.pop(st_idx, None)
+                        db_changed = True
+                    unmatched_steps.add(st_idx)
+        else:
+            unmatched_steps.update(steps_to_query)
+            parsed_fallback = _build_records_from_candidates(cands, db_map, conversation, agent, kind)
+            unchanged_fb = resumed and parsed_fallback == prev_parsed
+            eff_recs = prev_parsed if unchanged_fb else parsed_fallback
+            new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, prev_db_sig, unmatched_steps, eff_recs) if consumed_off > 0 else None
+            return eff_recs, False, unchanged_fb, new_tail
+    else:
+        db_ok = True
+
+    if resumed and new_cands_count == 0 and not db_changed:
+        cacheable = _compute_cacheable(file, conversation, kind, prev_parsed, db_ok)
+        new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, prev_parsed) if consumed_off > 0 else None
+        return prev_parsed, cacheable, True, new_tail
+
+    parsed_list = _build_records_from_candidates(cands, db_map, conversation, agent, kind)
+    cacheable = _compute_cacheable(file, conversation, kind, parsed_list, db_ok)
+    unchanged = resumed and parsed_list == prev_parsed
+    eff_recs = prev_parsed if unchanged else parsed_list
+    new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, eff_recs) if consumed_off > 0 else None
+    return eff_recs, cacheable, unchanged, new_tail
+
+
+def _parse_file_checked(file: Path, conversation: str, agent: str, kind: str) -> tuple[list[dict[str, Any]], bool]:
+    recs, cacheable, _, _ = _parse_file_incremental(file, conversation, agent, kind, prev_tail=None, db_sig=None)
+    return recs, cacheable
+
+
+_DEFAULT_PARSE_FILE_CHECKED = _parse_file_checked
 
 
 def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dict[str, Any]]:
@@ -3525,6 +3717,7 @@ def _record_to_sync_row(r: dict[str, Any], device_id: str, device_name: str) -> 
     }
 
 
+@lru_cache(maxsize=4096)
 def _resolve_synced_model(raw_m: str, raw_model: str) -> str:
     m_clean = raw_m.strip()
     rm_clean = raw_model.strip()
@@ -4739,6 +4932,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
     return peer_records, peer_quota, manifests
 
 
+@lru_cache(maxsize=2048)
 def _model_matches_quota_group(model: str, group_key: str) -> bool:
     low = (model or "").strip().lower()
     if not low or "/" in low:
@@ -4767,6 +4961,23 @@ def _summarize_interval_records(
     drop_pct: float,
     device_names: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    if not recs:
+        return {
+            "requests": 0,
+            "tokens": 0,
+            "input": 0,
+            "output": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "cost": 0.0,
+            "cost_known": 0,
+            "cost_per_pct": None,
+            "tokens_per_pct": None,
+            "output_per_pct": None,
+            "devices": [],
+            "models": [],
+            "status": "unaccounted",
+        }
     total_tokens = 0
     total_input = 0
     total_output = 0
@@ -4776,33 +4987,36 @@ def _summarize_interval_records(
     cost_known = 0
     by_dev: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
+    dev_names = device_names or {}
 
     for r in recs:
-        inp = int(r.get("input") or 0)
-        out = int(r.get("output") or 0)
-        cr = int(r.get("cache_read") or 0)
-        cw = int(r.get("cache_write") or 0)
+        inp = r["input"] or 0
+        out = r["output"] or 0
+        cr = r["cache_read"] or 0
+        cw = r["cache_write"] or 0
         tok = inp + out + cr + cw
+        m = r["model"] or "unknown"
         c = r.get("cost")
         if c is None:
-            c = record_cost(str(r.get("model") or ""), inp, out, cr, cw)
-        c_val = float(c) if c is not None else 0.0
+            c = record_cost(m, inp, out, cr, cw)
         if c is not None:
+            c_val = float(c)
             cost_known += 1
+            total_cost += c_val
+        else:
+            c_val = 0.0
         total_input += inp
         total_output += out
         total_cache_read += cr
         total_cache_write += cw
         total_tokens += tok
-        total_cost += c_val
 
-        did = str(r.get("device_id") or local_device_id)
-        dname = str((device_names or {}).get(did) or r.get("device_name") or did)
+        did = r.get("device_id") or local_device_id
         de = by_dev.get(did)
         if de is None:
             de = {
                 "device_id": did,
-                "device_name": dname,
+                "device_name": str(dev_names.get(did) or r.get("device_name") or did),
                 "is_local": did == local_device_id,
                 "requests": 0,
                 "tokens": 0,
@@ -4815,7 +5029,6 @@ def _summarize_interval_records(
         de["output"] += out
         de["cost"] += c_val
 
-        m = str(r.get("model") or "unknown")
         me = by_model.get(m)
         if me is None:
             me = {"model": m, "requests": 0, "tokens": 0, "output": 0, "cost": 0.0}
@@ -5083,80 +5296,78 @@ def build_reconciliation(
         #    behind a verified newer window.
         # 3. Coalesce simultaneous / <=1.5s multi-device snapshots within the same window (excluding
         #    `rt_passed` / `rt_jumped` / rebound resets) while preserving non-empty `rt`.
-        raw_rts = [parse_time(p["rt"]) if p["rt"] else None for p in raw_pts]
+        raw_rts = [_parse_time_ts_cached(p["rt"]) if p["rt"] else None for p in raw_pts]
+        raw_ts_list = [p["ts"] for p in raw_pts]
         has_multi_dev = len({p["device_id"] for p in raw_pts}) >= 2
         pts: list[dict[str, Any]] = []
-        max_rt_dt: datetime | None = None
+        max_rt_ts: float | None = None
         for r_idx, cand in enumerate(raw_pts):
-            cand_rt_dt = raw_rts[r_idx]
-            if cand_rt_dt is not None and has_multi_dev:
-                # 1. Slow-clock cross-device outlier guard:
-                #    Applies when multiple devices exist. Drops `cand` if:
-                #    (a) it jumps >1h ahead of a later snapshot from another device and no other
-                #        device confirms `cand_rt_dt` within the window, OR
-                #    (b) `cand` is self-inconsistent (`rt - ts > win_dur + 30m`) while another
-                #        well-clocked device (`rt - ts <= win_dur + 30m`) is still in the older
-                #        window >2 minutes later, OR
-                #    (c) `cand` is self-inconsistent (`rt - ts > win_dur + 30m`) and unconfirmed by
-                #        any other device while another well-clocked device has an older window
-                #        (>1h behind) within `win_dur_sec` before or after `cand` (catches tail &
-                #        consecutive self-only slow-clock snapshots).
-                cand_over_win = win_dur_sec > 0 and (cand_rt_dt.timestamp() - cand["ts"]) > win_dur_sec + 1800
+            cand_rt_ts = raw_rts[r_idx]
+            cand_ts = raw_ts_list[r_idx]
+            if cand_rt_ts is not None and has_multi_dev:
+                cand_over_win = win_dur_sec > 0 and (cand_rt_ts - cand_ts) > win_dur_sec + 1800
                 later_older = False
                 later_older_sustained_valid = False
                 other_confirms = False
                 other_valid_older_nearby = False
                 look_half = win_dur_sec if win_dur_sec > 0 else 18000
-                for k_other, oth in enumerate(raw_pts):
-                    if k_other == r_idx or oth["device_id"] == cand["device_id"]:
+                cand_dev = cand["device_id"]
+                lo_k = bisect_left(raw_ts_list, cand_ts - look_half)
+                hi_k = bisect_right(raw_ts_list, cand_ts + look_half)
+                for k_other in range(lo_k, hi_k):
+                    if k_other == r_idx:
                         continue
-                    oth_rt = raw_rts[k_other]
-                    if oth_rt is None:
+                    oth = raw_pts[k_other]
+                    if oth["device_id"] == cand_dev:
                         continue
-                    dt_o = oth["ts"] - cand["ts"]
-                    if abs(dt_o) > look_half:
+                    oth_rt_ts = raw_rts[k_other]
+                    if oth_rt_ts is None:
                         continue
-                    if (oth_rt - cand_rt_dt).total_seconds() >= -300:
+                    dt_o = raw_ts_list[k_other] - cand_ts
+                    if (oth_rt_ts - cand_rt_ts) >= -300.0:
                         other_confirms = True
-                    elif (cand_rt_dt - oth_rt).total_seconds() > 3600:
-                        oth_valid = win_dur_sec > 0 and (oth_rt.timestamp() - oth["ts"]) <= win_dur_sec + 1800
+                        if not cand_over_win:
+                            break
+                    elif (cand_rt_ts - oth_rt_ts) > 3600.0:
+                        oth_valid = win_dur_sec > 0 and (oth_rt_ts - raw_ts_list[k_other]) <= win_dur_sec + 1800
                         if oth_valid:
                             other_valid_older_nearby = True
                         if dt_o > 0:
                             later_older = True
                             if cand_over_win and dt_o > 120.0 and oth_valid:
                                 later_older_sustained_valid = True
+                                break
                 if (
                     (later_older and not other_confirms)
                     or later_older_sustained_valid
                     or (cand_over_win and other_valid_older_nearby and not other_confirms)
                 ):
                     continue
-            if cand_rt_dt is not None and max_rt_dt is not None:
-                if (max_rt_dt - cand_rt_dt).total_seconds() > 3600:
+            if cand_rt_ts is not None and max_rt_ts is not None:
+                if (max_rt_ts - cand_rt_ts) > 3600.0:
                     continue
             if pts:
                 prev_p = pts[-1]
-                dt_near = cand["ts"] - prev_p["ts"]
+                dt_near = cand_ts - prev_p["ts"]
                 if dt_near <= 1.5:
-                    prev_rt_p = parse_time(prev_p["rt"]) if prev_p["rt"] else None
+                    prev_rt_ts = _parse_time_ts_cached(prev_p["rt"]) if prev_p["rt"] else None
                     near_same_rt_window = bool(
-                        prev_rt_p is not None
-                        and cand_rt_dt is not None
-                        and abs((cand_rt_dt - prev_rt_p).total_seconds()) <= 300
+                        prev_rt_ts is not None
+                        and cand_rt_ts is not None
+                        and abs(cand_rt_ts - prev_rt_ts) <= 300.0
                     )
                     near_rt_jumped = bool(
-                        prev_rt_p is not None
-                        and cand_rt_dt is not None
-                        and (cand_rt_dt - prev_rt_p).total_seconds() > 3600
+                        prev_rt_ts is not None
+                        and cand_rt_ts is not None
+                        and (cand_rt_ts - prev_rt_ts) > 3600.0
                     )
                     near_rt_passed = bool(
-                        prev_rt_p is not None
-                        and prev_rt_p.timestamp() < cand["ts"]
+                        prev_rt_ts is not None
+                        and prev_rt_ts < cand_ts
                         and (
                             cand["r"] >= 0.9995
-                            or cand_rt_dt is None
-                            or (cand_rt_dt - prev_rt_p).total_seconds() > 3600
+                            or cand_rt_ts is None
+                            or (cand_rt_ts - prev_rt_ts) > 3600.0
                         )
                     )
                     near_diff = cand["r"] - prev_p["r"]
@@ -5170,17 +5381,48 @@ def build_reconciliation(
                         # and preserve non-empty `rt` to avoid losing reset metadata.
                         eff_rt = cand["rt"] or prev_p["rt"]
                         if cand["r"] < prev_p["r"] - 1e-9:
-                            pts[-1] = {**cand, "ts": max(prev_p["ts"], cand["ts"]), "rt": eff_rt}
+                            pts[-1] = {**cand, "ts": max(prev_p["ts"], cand_ts), "rt": eff_rt}
                         elif not prev_p["rt"] and cand["rt"]:
                             pts[-1] = {**prev_p, "rt": cand["rt"]}
-                        if cand_rt_dt is not None and (max_rt_dt is None or cand_rt_dt > max_rt_dt):
-                            max_rt_dt = cand_rt_dt
+                        if cand_rt_ts is not None and (max_rt_ts is None or cand_rt_ts > max_rt_ts):
+                            max_rt_ts = cand_rt_ts
                         continue
             pts.append(cand)
-            if cand_rt_dt is not None and (max_rt_dt is None or cand_rt_dt > max_rt_dt):
-                max_rt_dt = cand_rt_dt
+            if cand_rt_ts is not None and (max_rt_ts is None or cand_rt_ts > max_rt_ts):
+                max_rt_ts = cand_rt_ts
         if not pts:
             continue
+
+        # Hoist family record index ONCE per series instead of looking it up 14k+ times in inner loops
+        s_recs, s_ts_arr, s_suffix_min = _get_family_index(g_key)
+        s_has_any = bool(s_recs)
+        s_len = len(s_recs)
+
+        def _s_slice(start_ts_excl: float, end_ts_incl: float) -> list[dict[str, Any]]:
+            if not s_has_any or end_ts_incl <= start_ts_excl:
+                return []
+            lo = bisect_left(s_ts_arr, start_ts_excl + 1e-6)
+            hi = bisect_left(s_ts_arr, end_ts_incl + 1e-6)
+            return s_recs[lo:hi]
+
+        def _s_has(start_ts_excl: float, end_ts_incl: float) -> bool:
+            if not s_has_any or end_ts_incl <= start_ts_excl:
+                return False
+            lo = bisect_left(s_ts_arr, start_ts_excl + 1e-6)
+            hi = bisect_left(s_ts_arr, end_ts_incl + 1e-6)
+            return hi > lo
+
+        def _s_quiet(ts: float) -> tuple[bool, bool, float | None, float | None]:
+            if not s_has_any:
+                return True, False, None, None
+            next_idx = bisect_right(s_ts_arr, ts)
+            prev_idx = next_idx - 1
+            idle_before = max(0.0, ts - s_ts_arr[prev_idx]) if prev_idx >= 0 else None
+            next_start = s_suffix_min[next_idx] if next_idx < s_len else None
+            in_flight = bool(next_start is not None and next_start <= ts)
+            idle_after = (0.0 if in_flight else (next_start - ts)) if next_start is not None else None
+            is_quiet = (not in_flight) and (idle_before is None or idle_before >= eff_settle_sec)
+            return is_quiet, in_flight, idle_before, idle_after
 
         # Partition timeline into reset-delimited windows first so zero-call in-place idle jitter
         # can be denoised consistently across BOTH Pass 1 (intervals) and Pass 2 (episodes & chart).
@@ -5191,25 +5433,25 @@ def build_reconciliation(
             prev = pts[idx - 1]
             curr = pts[idx]
             diff = curr["r"] - prev["r"]
-            prev_rt_dt = parse_time(prev["rt"]) if prev["rt"] else None
-            curr_rt_dt = parse_time(curr["rt"]) if curr["rt"] else None
+            prev_rt_ts = _parse_time_ts_cached(prev["rt"]) if prev["rt"] else None
+            curr_rt_ts = _parse_time_ts_cached(curr["rt"]) if curr["rt"] else None
             same_rt_window = bool(
-                prev_rt_dt is not None
-                and curr_rt_dt is not None
-                and abs((curr_rt_dt - prev_rt_dt).total_seconds()) <= 300
+                prev_rt_ts is not None
+                and curr_rt_ts is not None
+                and abs(curr_rt_ts - prev_rt_ts) <= 300.0
             )
             rt_jumped = bool(
-                prev_rt_dt is not None
-                and curr_rt_dt is not None
-                and (curr_rt_dt - prev_rt_dt).total_seconds() > 3600
+                prev_rt_ts is not None
+                and curr_rt_ts is not None
+                and (curr_rt_ts - prev_rt_ts) > 3600.0
             )
             rt_passed = bool(
-                prev_rt_dt is not None
-                and prev_rt_dt.timestamp() < curr["ts"]
+                prev_rt_ts is not None
+                and prev_rt_ts < curr["ts"]
                 and (
                     curr["r"] >= 0.9995
-                    or curr_rt_dt is None
-                    or (curr_rt_dt - prev_rt_dt).total_seconds() > 3600
+                    or curr_rt_ts is None
+                    or (curr_rt_ts - prev_rt_ts) > 3600.0
                 )
             )
             rebound_is_reset = (
@@ -5220,31 +5462,28 @@ def build_reconciliation(
             is_reset = rt_jumped or rt_passed or rebound_is_reset
             if is_reset:
                 has_mid_rt = bool(
-                    prev_rt_dt is not None
-                    and prev["ts"] < prev_rt_dt.timestamp() < curr["ts"]
+                    prev_rt_ts is not None
+                    and prev["ts"] < prev_rt_ts < curr["ts"]
                 )
                 mid_rt_ts: float | None = None
                 mid_rt_iso = ""
-                if has_mid_rt and prev_rt_dt is not None:
-                    mid_rt_ts = prev_rt_dt.timestamp()
-                    # Across multi-window sleep gaps (> win_dur + 5m), clamp reset origin to
-                    # `curr_rt_dt - win_dur_sec` with a small <=120s rounding/skew tolerance for
-                    # post-sleep calls, without ever pulling in expired-window calls.
+                if has_mid_rt and prev_rt_ts is not None:
+                    mid_rt_ts = prev_rt_ts
                     if (
                         win_dur_sec > 0
-                        and curr_rt_dt is not None
-                        and (curr_rt_dt - prev_rt_dt).total_seconds() > win_dur_sec + 300
+                        and curr_rt_ts is not None
+                        and (curr_rt_ts - prev_rt_ts) > win_dur_sec + 300.0
                     ):
-                        clamped_start = curr_rt_dt.timestamp() - win_dur_sec
+                        clamped_start = curr_rt_ts - win_dur_sec
                         if prev["ts"] < clamped_start < curr["ts"]:
                             mid_rt_ts = clamped_start
-                            near_before = _slice_records(g_key, max(prev["ts"], clamped_start - 120.0), clamped_start)
+                            near_before = _s_slice(max(prev["ts"], clamped_start - 120.0), clamped_start)
                             if near_before:
                                 earliest_near = min(float(r.get("ts") or clamped_start) for r in near_before)
                                 if earliest_near > prev["ts"] + 1.0:
                                     mid_rt_ts = max(prev["ts"] + 0.5, earliest_near - 1.0)
                         elif clamped_start >= curr["ts"] and (clamped_start - curr["ts"]) <= 180.0:
-                            near_before = _slice_records(g_key, max(prev["ts"], curr["ts"] - 180.0), curr["ts"])
+                            near_before = _s_slice(max(prev["ts"], curr["ts"] - 180.0), curr["ts"])
                             if near_before:
                                 earliest_near = min(float(r.get("ts") or curr["ts"]) for r in near_before)
                                 if prev["ts"] < earliest_near < curr["ts"]:
@@ -5255,9 +5494,9 @@ def build_reconciliation(
                                 mid_rt_ts = None
                         else:
                             mid_rt_ts = None
-                elif not has_mid_rt and win_dur_sec > 0 and curr_rt_dt is not None:
-                    # Fallback when `prev["rt"]` was absent (e.g. 100% bucket): derive reset origin from `curr_rt_dt`
-                    clamped_start = curr_rt_dt.timestamp() - win_dur_sec
+                elif not has_mid_rt and win_dur_sec > 0 and curr_rt_ts is not None:
+                    # Fallback when `prev["rt"]` was absent (e.g. 100% bucket): derive reset origin from `curr_rt_ts`
+                    clamped_start = curr_rt_ts - win_dur_sec
                     if prev["ts"] < clamped_start < curr["ts"]:
                         mid_rt_ts = clamped_start
                 if mid_rt_ts is not None:
@@ -5295,7 +5534,7 @@ def build_reconciliation(
                     }
                     windows.append({"pts": [reset_origin, curr], "reset_after": None, "reset_ts_after": None, "post_reset_drop": None})
                 else:
-                    use_mid_origin = bool(mid_rt_ts is not None and _has_records(g_key, mid_rt_ts, curr["ts"]))
+                    use_mid_origin = bool(mid_rt_ts is not None and _s_has(mid_rt_ts, curr["ts"]))
                     ev_end_ts = mid_rt_ts if use_mid_origin and mid_rt_ts is not None else curr["ts"]
                     ev_end_iso = mid_rt_iso if use_mid_origin and mid_rt_ts is not None else curr["iso"]
                     reset_ev = {
@@ -5347,7 +5586,7 @@ def build_reconciliation(
             w_pts = win["pts"]
             if len(w_pts) >= 3:
                 w_in_flight = [
-                    False if wp.get("is_reset_origin") else _inspect_quiet_at(g_key, wp["ts"])[1]
+                    False if wp.get("is_reset_origin") else _s_quiet(wp["ts"])[1]
                     for wp in w_pts
                 ]
                 seg_lo = 0
@@ -5360,7 +5599,7 @@ def build_reconciliation(
                         seg_hi + 1 < len(w_pts)
                         and not w_pts[seg_hi + 1].get("is_reset_origin")
                         and not w_in_flight[seg_hi + 1]
-                        and not _has_records(g_key, w_pts[seg_hi]["ts"], w_pts[seg_hi + 1]["ts"])
+                        and not _s_has(w_pts[seg_hi]["ts"], w_pts[seg_hi + 1]["ts"])
                     ):
                         seg_hi += 1
                     if seg_hi - seg_lo >= 2:
@@ -5397,7 +5636,7 @@ def build_reconciliation(
                     drop_frac = plateau_anchor["r"] - curr["r"]
                     if drop_frac >= QUOTA_DELTA_MIN and curr["ts"] > plateau_anchor["ts"]:
                         drop_pct = round(drop_frac * 100, 2)
-                        matched_recs = _slice_records(g_key, plateau_anchor["ts"], curr["ts"])
+                        matched_recs = _s_slice(plateau_anchor["ts"], curr["ts"])
                         disp_start = plateau_anchor
                         if matched_recs and len(plateau_points) > 1:
                             first_call_ts = min(float(r.get("ts") or 0) for r in matched_recs)
@@ -5462,7 +5701,7 @@ def build_reconciliation(
                         "idle_after": None,
                     }
                 else:
-                    is_q, in_fl, idle_b, idle_a = _inspect_quiet_at(g_key, wp["ts"])
+                    is_q, in_fl, idle_b, idle_a = _s_quiet(wp["ts"])
                     if i_pt == 0 and w_idx > 0 and wp["r"] >= 0.9995 and not in_fl:
                         anchor_kind = "reset"
                         is_clean = True
@@ -5476,7 +5715,7 @@ def build_reconciliation(
                                 continue
                             if abs(prev_p["r"] - wp["r"]) >= QUOTA_DELTA_MIN:
                                 break
-                            if prev_a["in_flight"] or _has_records(g_key, prev_p["ts"], wp["ts"]):
+                            if prev_a["in_flight"] or _s_has(prev_p["ts"], wp["ts"]):
                                 break
                             if (wp["ts"] - prev_p["ts"]) >= QUOTA_SETTLE_CONFIRM_SEC:
                                 confirmed = True
@@ -5501,11 +5740,10 @@ def build_reconciliation(
             seg_start_ts = w_pts[0]["ts"]
             seg_end_ts = win["reset_ts_after"] if (has_following_reset and win["reset_ts_after"] is not None) else w_pts[-1]["ts"]
             if not has_following_reset and w_idx == len(windows) - 1:
-                _, f_eff_all, _ = _get_family_index(g_key)
-                if f_eff_all and f_eff_all[-1] > seg_end_ts:
-                    seg_end_ts = f_eff_all[-1]
+                if s_ts_arr and s_ts_arr[-1] > seg_end_ts:
+                    seg_end_ts = s_ts_arr[-1]
             seg_end_ts = max(seg_end_ts, w_pts[-1]["ts"])
-            seg_recs = _slice_records(g_key, seg_start_ts, seg_end_ts)
+            seg_recs = _s_slice(seg_start_ts, seg_end_ts)
             seg_cum = 0.0
             seg_last_t = seg_start_ts
             cost_curve_raw.append([round(seg_start_ts * 1000), 0.0, w_idx])
@@ -5548,7 +5786,7 @@ def build_reconciliation(
                 if drop_frac_ep < QUOTA_DELTA_MIN or ep["ts"] <= sp["ts"]:
                     return False
                 drop_pct_ep = round(drop_frac_ep * 100, 2)
-                ep_recs = _slice_records(g_key, sp["ts"], ep["ts"])
+                ep_recs = _s_slice(sp["ts"], ep["ts"])
                 ep_summary = _summarize_interval_records(ep_recs, local_device_id, drop_pct_ep, device_names=dev_name_map)
                 # Walk every raw snapshot transition inside this episode (including transient server rebounds)
                 subs: list[dict[str, Any]] = []
@@ -5556,7 +5794,7 @@ def build_reconciliation(
                 sub_plateau = [sp]
 
                 def _append_sub(sub_cur: dict[str, Any], delta_r: float) -> None:
-                    sub_recs = _slice_records(g_key, sub_anchor["ts"], sub_cur["ts"])
+                    sub_recs = _s_slice(sub_anchor["ts"], sub_cur["ts"])
                     sub_disp_start = sub_anchor
                     if sub_recs and len(sub_plateau) > 1:
                         first_call_ts = min(float(r.get("ts") or 0) for r in sub_recs)
@@ -5630,7 +5868,7 @@ def build_reconciliation(
                 # so the expanded sub_intervals always sum cleanly to the parent episode row.
                 if sub_anchor["ts"] < ep["ts"]:
                     rem_delta = ep["r"] - sub_anchor["r"]
-                    has_tail_recs = _has_records(g_key, sub_anchor["ts"], ep["ts"])
+                    has_tail_recs = _s_has(sub_anchor["ts"], ep["ts"])
                     if rem_delta < 0 and abs(rem_delta) < QUOTA_DELTA_MIN and not has_tail_recs:
                         # Only fold into the IMMEDIATELY preceding drop row (never cross an intervening rebound!)
                         last_drop_sub = subs[-1] if (subs and subs[-1].get("kind") == "drop") else None
@@ -5715,7 +5953,7 @@ def build_reconciliation(
                     # `ep_start_idx` was pinned at a transient zero-call dip while a later clean
                     # snapshot rebounded strictly higher.
                     if cur_a["is_clean"]:
-                        if not _has_records(g_key, start_a["pt"]["ts"], cur_a["pt"]["ts"]):
+                        if not _s_has(start_a["pt"]["ts"], cur_a["pt"]["ts"]):
                             ep_start_idx = i_cur
                         elif (
                             (cur_a["pt"]["r"] - start_a["pt"]["r"]) >= QUOTA_DELTA_MIN
@@ -5737,7 +5975,7 @@ def build_reconciliation(
                     j_peek = i_cur + 1
                     while j_peek < len(ann):
                         pk = ann[j_peek]
-                        if pk["in_flight"] or not pk["is_clean"] or _has_records(g_key, cur_a["pt"]["ts"], pk["pt"]["ts"]):
+                        if pk["in_flight"] or not pk["is_clean"] or _s_has(cur_a["pt"]["ts"], pk["pt"]["ts"]):
                             break
                         run_end = j_peek
                         j_peek += 1
@@ -5789,7 +6027,7 @@ def build_reconciliation(
                     # If a lease refund pushed `target_r >= start_a.r` so no net drop was emitted,
                     # preserve `ep_start_idx` whenever real calls occurred in `(start_a, plateau_last]`
                     # so those calls carry forward into the next drop instead of being silently erased.
-                    if emitted or not _has_records(g_key, start_a["pt"]["ts"], ann[plateau_last]["pt"]["ts"]):
+                    if emitted or not _s_has(start_a["pt"]["ts"], ann[plateau_last]["pt"]["ts"]):
                         ep_start_idx = plateau_last
                     i_cur = plateau_last + 1
                 else:
@@ -5816,7 +6054,7 @@ def build_reconciliation(
         t_min_s = pts[0]["ts"]
         t_max_s = pts[-1]["ts"]
         if t_max_s > t_min_s:
-            f_recs, f_eff, _ = _get_family_index(g_key)
+            f_recs, f_eff = s_recs, s_ts_arr
             # Find busy intervals overlapping [t_min_s - eff_settle_sec, t_max_s]
             busy: list[tuple[float, float]] = []
             lo_q = bisect_left(f_eff, t_min_s - eff_settle_sec)
@@ -5879,7 +6117,7 @@ def build_reconciliation(
 
         # Open tail since last quota change (uses last_change_pt so transient rebounds never freeze the tail)
         last_pt = pts[-1]
-        tail_recs = _slice_records(g_key, last_change_pt["ts"], time.time() + 60.0)
+        tail_recs = _s_slice(last_change_pt["ts"], time.time() + 60.0)
         tail_summary = _summarize_interval_records(tail_recs, local_device_id, 0.0, device_names=dev_name_map) if tail_recs else {
             "requests": 0,
             "tokens": 0,
@@ -6231,6 +6469,7 @@ class UsageStore:
         self._tz_sig = _current_tz_sig()
         self._entries: dict[str, tuple[list[int], list[dict[str, Any]]]] = {}
         self._serialized: dict[str, dict[str, Any]] = {}
+        self._tail_state: dict[str, tuple[Any, ...]] = {}
         self._links_sig: tuple[tuple[str, int, int], ...] | None = None
         self._links_cache: dict[str, set[str]] = {}
         self._dedup_cache: tuple[list[dict[str, Any]], int, int, int] | None = None
@@ -6250,6 +6489,10 @@ class UsageStore:
         self._data_bounds_by_source: dict[str, dict[str, str]] = {}
         self._data_bounds_by_key: dict[tuple[str, str], dict[str, str]] = {}
         self._heatmap_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._agg_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._recon_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._last_async_save_mono: float = 0.0
+        self._disk_dirty: bool = False
 
     def _cleanup_old_caches(self, cache_path: Path) -> None:
         cutoff = time.time() - 600.0
@@ -6325,14 +6568,21 @@ class UsageStore:
             except OSError:
                 pass
 
-    def _save_disk_cache(self) -> None:
+    def _save_disk_cache(self, *, force: bool = False) -> None:
         cache_path = _cache_file_path()
         if cache_path is None:
             return
+        if self._async_save and not force:
+            now_m = time.monotonic()
+            if self._last_async_save_mono > 0.0 and (now_m - self._last_async_save_mono) < 10.0:
+                self._disk_dirty = True
+                return
+            self._last_async_save_mono = now_m
+        self._disk_dirty = False
         self._save_gen += 1
         gen = self._save_gen
         snapshot = {"version": CACHE_VERSION, "files": dict(self._serialized)}
-        if self._async_save:
+        if self._async_save and not force:
             def _bg_write() -> None:
                 if gen < self._save_gen:
                     return
@@ -6349,6 +6599,10 @@ class UsageStore:
             except (TypeError, ValueError):
                 return
             self._write_cache_bytes(cache_path, data, gen=gen)
+
+    def flush_disk_cache(self) -> None:
+        if self._disk_dirty:
+            self._save_disk_cache(force=True)
 
     def get_side_question_links(self) -> dict[str, set[str]]:
         sig_items: list[tuple[str, int, int]] = []
@@ -6400,10 +6654,13 @@ class UsageStore:
                 at = fromtimestamp(r["ts"]).astimezone()
                 r["time"] = at
                 r["day"] = at.date().isoformat()
+        self._tail_state.clear()
         self._dedup_cache = None
         self._peer_sig = None
         self._merged_sig = None
         self._heatmap_cache.clear()
+        self._agg_cache.clear()
+        self._recon_cache.clear()
         return True
 
     def load(self) -> tuple[list[dict[str, Any]], int, int, int]:
@@ -6426,59 +6683,105 @@ class UsageStore:
                 dirty.append((key, sig, file, conversation, agent, kind))
 
         cache_changed = False
+        records_changed = False
         stale_keys = [key for key in self._entries if key not in seen_keys]
         for key in stale_keys:
             self._entries.pop(key, None)
             self._serialized.pop(key, None)
+            self._tail_state.pop(key, None)
             cache_changed = True
+            records_changed = True
 
         if dirty:
+            use_incremental = _parse_file_checked is _DEFAULT_PARSE_FILE_CHECKED
             if len(dirty) >= 6:
                 workers = min(8, len(dirty), (os.cpu_count() or 4))
 
                 def _parse_job(item: tuple[str, list[int], Path, str, str, str]):
                     key, sig, fpath, conv, ag, kd = item
                     try:
-                        parsed_recs, cacheable = _parse_file_checked(fpath, conv, ag, kd)
-                        return key, sig, conv, ag, kd, parsed_recs, cacheable, False
+                        if use_incremental:
+                            parsed_recs, cacheable, unchanged, new_tail = _parse_file_incremental(
+                                fpath, conv, ag, kd, self._tail_state.get(key), tuple(sig[2:])
+                            )
+                        else:
+                            parsed_recs, cacheable = _parse_file_checked(fpath, conv, ag, kd)
+                            unchanged = False
+                            new_tail = None
+                        return key, sig, conv, ag, kd, parsed_recs, cacheable, unchanged, new_tail, False
                     except Exception:
-                        return key, sig, conv, ag, kd, [], False, True
+                        return key, sig, conv, ag, kd, [], False, False, None, True
 
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for key, sig, conv, ag, kd, parsed, cacheable, failed in pool.map(_parse_job, dirty):
+                    for key, sig, conv, ag, kd, parsed, cacheable, unchanged, new_tail, failed in pool.map(_parse_job, dirty):
                         if failed:
                             errors += 1
+                            records_changed = True
                             continue
+                        if new_tail is not None:
+                            self._tail_state[key] = new_tail
+                        else:
+                            self._tail_state.pop(key, None)
                         records.extend(parsed)
+                        prev_entry = self._entries.get(key)
+                        if not unchanged and (prev_entry is None or parsed != prev_entry[1]):
+                            records_changed = True
                         if cacheable:
-                            self._entries[key] = (sig, parsed)
-                            self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
+                            if unchanged and prev_entry is not None and key in self._serialized:
+                                self._entries[key] = (sig, prev_entry[1])
+                                self._serialized[key]["sig"] = sig
+                            else:
+                                self._entries[key] = (sig, parsed)
+                                self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
                             cache_changed = True
             else:
                 for key, sig, fpath, conv, ag, kd in dirty:
                     try:
-                        parsed, cacheable = _parse_file_checked(fpath, conv, ag, kd)
+                        if use_incremental:
+                            parsed, cacheable, unchanged, new_tail = _parse_file_incremental(
+                                fpath, conv, ag, kd, self._tail_state.get(key), tuple(sig[2:])
+                            )
+                        else:
+                            parsed, cacheable = _parse_file_checked(fpath, conv, ag, kd)
+                            unchanged = False
+                            new_tail = None
                     except Exception:
                         errors += 1
+                        records_changed = True
                         continue
+                    if new_tail is not None:
+                        self._tail_state[key] = new_tail
+                    else:
+                        self._tail_state.pop(key, None)
                     records.extend(parsed)
+                    prev_entry = self._entries.get(key)
+                    if not unchanged and (prev_entry is None or parsed != prev_entry[1]):
+                        records_changed = True
                     if cacheable:
-                        self._entries[key] = (sig, parsed)
-                        self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
+                        if unchanged and prev_entry is not None and key in self._serialized:
+                            self._entries[key] = (sig, prev_entry[1])
+                            self._serialized[key]["sig"] = sig
+                        else:
+                            self._entries[key] = (sig, parsed)
+                            self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
                         cache_changed = True
 
         links = self.get_side_question_links()
         if (
-            not dirty
+            not records_changed
             and not stale_keys
             and not tz_changed
             and self._dedup_cache is not None
             and self._dedup_links_sig == self._links_sig
             and self._dedup_cache[1] == len(files)
         ):
+            if cache_changed:
+                self._save_disk_cache()
             return self._dedup_cache
 
         if cache_changed:
+            self._save_disk_cache()
+        elif self._disk_dirty and self._async_save and (time.monotonic() - self._last_async_save_mono) >= 10.0:
             self._save_disk_cache()
 
         records, side_duplicates = deduplicate_side_questions(records, links)
@@ -6617,6 +6920,8 @@ class UsageStore:
         }
         self._data_bounds = bounds_by_key.get(("all", "all"))
         self._heatmap_cache.clear()
+        self._agg_cache.clear()
+        self._recon_cache.clear()
         self._merged_sig = merged_sig
 
     def query_report(
@@ -6660,22 +6965,38 @@ class UsageStore:
                 device_id=target_dev_id,
             )
             self._heatmap_cache[hm_key] = heatmap
-        data = aggregate_indexed(
-            self._gemini_sorted,
-            self._gemini_ts,
-            self._data_bounds_by_key.get((source, req_dev)),
-            heatmap,
-            now,
+        agg_key = (
+            self._merged_sig,
+            today_iso,
             period,
             source,
-            start_date=start_date,
-            end_date=end_date,
-            device_id=target_dev_id,
+            req_dev,
+            start_date or "",
+            end_date or "",
         )
+        cached_agg = None if period == "1h" else self._agg_cache.get(agg_key)
+        if cached_agg is not None:
+            data = {**cached_agg, "generated_at": now.isoformat(timespec="seconds")}
+        else:
+            data = aggregate_indexed(
+                self._gemini_sorted,
+                self._gemini_ts,
+                self._data_bounds_by_key.get((source, req_dev)),
+                heatmap,
+                now,
+                period,
+                source,
+                start_date=start_date,
+                end_date=end_date,
+                device_id=target_dev_id,
+            )
+            if period != "1h":
+                if len(self._agg_cache) >= 12:
+                    self._agg_cache.clear()
+                self._agg_cache[agg_key] = data
         cached_quota = read_cached_quota() if ui_settings.get("show_server_quota", True) else None
         dev_name_map = {d["device_id"]: d["device_name"] for d in self._devices_summary}
         if include_reconcile:
-            local_q_hist = _read_local_quota_history()
             peer_wm: dict[str, float] = {
                 d["device_id"]: float(d.get("last_ts") or 0.0)
                 for d in self._devices_summary
@@ -6688,10 +7009,9 @@ class UsageStore:
                 for rfname, rmeta in (raw_sync_state.get("remote_files") or {}).items():
                     if not isinstance(rmeta, dict):
                         continue
-                    mod_dt = parse_time(rmeta.get("modifiedTime") or "")
-                    if mod_dt is None:
+                    mod_ts = _parse_time_ts_cached(str(rmeta.get("modifiedTime") or ""))
+                    if mod_ts is None:
                         continue
-                    mod_ts = mod_dt.timestamp()
                     for rx in (PEER_DEVICE_FILE_RE, PEER_USAGE_FILE_RE, PEER_QUOTA_FILE_RE):
                         m = rx.match(str(rfname))
                         if m:
@@ -6699,18 +7019,46 @@ class UsageStore:
                             if pid != local_dev_id and mod_ts > peer_wm.get(pid, 0.0):
                                 peer_wm[pid] = mod_ts
                             break
-            reconciliation: dict[str, Any] = build_reconciliation(
-                self._all_merged_sorted,
-                local_q_hist,
-                self._peer_quota,
-                cached_quota,
-                local_dev_id,
-                local_dev_name,
-                device_names=dev_name_map,
-                settle_sec=int(ui_settings.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC),
-                peer_watermarks=peer_wm,
-                include_intervals=include_intervals,
+            qpath = _quota_history_file_path()
+            local_q_sig = (str(qpath), _stat_pair(qpath)) if qpath is not None else ("", (0, 0))
+            if isinstance(cached_quota, dict):
+                cq_buckets = _extract_quota_buckets(cached_quota) if cached_quota.get("status") == "ok" else {}
+                cached_q_sig: Any = (
+                    cached_quota.get("status"),
+                    cached_quota.get("fetched_at"),
+                    tuple((k, v.get("r"), v.get("rt")) for k, v in sorted(cq_buckets.items())),
+                )
+            else:
+                cached_q_sig = None
+            eff_settle_sec = int(ui_settings.get("reconcile_settle_sec") or RECONCILE_SETTLE_DEFAULT_SEC)
+            recon_key = (
+                self._merged_sig,
+                local_q_sig,
+                cached_q_sig,
+                tuple(sorted(peer_wm.items())),
+                eff_settle_sec,
+                bool(include_intervals),
             )
+            cached_recon = self._recon_cache.get(recon_key)
+            if cached_recon is not None:
+                reconciliation = cached_recon
+            else:
+                local_q_hist = _read_local_quota_history()
+                reconciliation = build_reconciliation(
+                    self._all_merged_sorted,
+                    local_q_hist,
+                    self._peer_quota,
+                    cached_quota,
+                    local_dev_id,
+                    local_dev_name,
+                    device_names=dev_name_map,
+                    settle_sec=eff_settle_sec,
+                    peer_watermarks=peer_wm,
+                    include_intervals=include_intervals,
+                )
+                if len(self._recon_cache) >= 4:
+                    self._recon_cache.clear()
+                self._recon_cache[recon_key] = reconciliation
         else:
             reconciliation = {"omitted": True, "series": []}
         display_quota = (
@@ -6775,11 +7123,27 @@ def deduplicate_side_questions(
             if not main:
                 continue
             by_response = {record.get("response") for record in main if record.get("response")}
+            # O(1) hash index for same_call(): avoids O(len(child) * len(main)) scans
+            main_by_tokens: dict[tuple[Any, Any, Any, Any, Any], list[float]] = {}
+            for orig in main:
+                tk = (orig.get("model"), orig.get("input"), orig.get("output"), orig.get("cache_read"), orig.get("cache_write"))
+                ots = orig.get("ts")
+                if ots is None:
+                    ots = orig["time"].timestamp()
+                main_by_tokens.setdefault(tk, []).append(float(ots))
             for child in children:
                 for record in by_conversation.get(child, []):
-                    duplicate = bool(record.get("response") and record["response"] in by_response)
+                    resp_val = record.get("response")
+                    duplicate = bool(resp_val and resp_val in by_response)
                     if not duplicate:
-                        duplicate = any(same_call(record, original) for original in main)
+                        tk = (record.get("model"), record.get("input"), record.get("output"), record.get("cache_read"), record.get("cache_write"))
+                        cand_ts_list = main_by_tokens.get(tk)
+                        if cand_ts_list:
+                            rts = record.get("ts")
+                            if rts is None:
+                                rts = record["time"].timestamp()
+                            rts_f = float(rts)
+                            duplicate = any(abs(rts_f - ots) <= 2.0 for ots in cand_ts_list)
                     if duplicate:
                         removed.add(id(record))
 
@@ -7246,18 +7610,110 @@ def _finalize_aggregate(
     data_bounds: dict[str, str],
     heatmap: dict[str, Any],
 ) -> dict[str, Any]:
-    total = empty_totals()
     models: dict[str, dict[str, Any]] = {}
     days: dict[str, dict[str, Any]] = {}
     conversations: set[str] = set()
+    prices = PRICES
 
+    # Single-pass accumulation per (model, day); roll up `total` from the ~8 model buckets (3x fewer updates!)
     for record in selected_asc:
-        add(total, record)
         conversations.add(record["conversation"])
-        model = models.setdefault(record["model"], {"model": record["model"], **empty_totals()})
-        add(model, record)
-        day = days.setdefault(record["day"], {"day": record["day"], **empty_totals()})
-        add(day, record)
+        m_name = record["model"]
+        model = models.get(m_name)
+        if model is None:
+            model = {"model": m_name, **empty_totals()}
+            models[m_name] = model
+        d_name = record["day"]
+        day = days.get(d_name)
+        if day is None:
+            day = {"day": d_name, **empty_totals()}
+            days[d_name] = day
+
+        inp = record["input"]
+        out = record["output"]
+        cr = record["cache_read"]
+        cw = record["cache_write"]
+        tok = inp + out + cr + cw
+        cost = record.get("cost")
+        if cost is None:
+            p = prices.get(m_name) or prices.get(normalize_model(m_name))
+            if p:
+                cost = (inp * p["input"] + out * p["output"] + cr * p["cache_read"] + cw * p["cache_write"]) / 1_000_000
+
+        model["requests"] += 1
+        model["input"] += inp
+        model["output"] += out
+        model["cache_read"] += cr
+        model["cache_write"] += cw
+        model["tokens"] += tok
+
+        day["requests"] += 1
+        day["input"] += inp
+        day["output"] += out
+        day["cache_read"] += cr
+        day["cache_write"] += cw
+        day["tokens"] += tok
+
+        if cost is not None:
+            model["cost"] += cost
+            model["cost_known"] += 1
+            day["cost"] += cost
+            day["cost_known"] += 1
+
+        speed = record.get("speed", 0)
+        dur = record.get("duration_ms", 0)
+        ttft = record.get("ttft_ms", 0)
+        if speed and speed > 0:
+            if record.get("speed_e2e"):
+                model["_speed_e2e_excluded"] += 1
+                day["_speed_e2e_excluded"] += 1
+                if record.get("speed_kind") in ("short_e2e", "no_ttft_e2e"):
+                    model["_speed_short_excluded"] += 1
+                    day["_speed_short_excluded"] += 1
+                else:
+                    model["_speed_tool_excluded"] += 1
+                    day["_speed_tool_excluded"] += 1
+            else:
+                decode_ms = dur - ttft
+                speed_out = record.get("speed_output") or out
+                if decode_ms >= 100 and speed_out > 0:
+                    model["_decode_out"] += speed_out
+                    model["_decode_ms"] += decode_ms
+                    model["_speed_count"] += 1
+                    day["_decode_out"] += speed_out
+                    day["_decode_ms"] += decode_ms
+                    day["_speed_count"] += 1
+        if ttft and ttft > 0:
+            model["_ttft_sum"] += ttft
+            model["_ttft_count"] += 1
+            day["_ttft_sum"] += ttft
+            day["_ttft_count"] += 1
+        if dur and dur > 0:
+            model["_duration_sum"] += dur
+            model["_duration_count"] += 1
+            day["_duration_sum"] += dur
+            day["_duration_count"] += 1
+
+    total = empty_totals()
+    for mb in models.values():
+        total["requests"] += mb["requests"]
+        total["input"] += mb["input"]
+        total["output"] += mb["output"]
+        total["cache_read"] += mb["cache_read"]
+        total["cache_write"] += mb["cache_write"]
+        total["tokens"] += mb["tokens"]
+        total["cost"] += mb["cost"]
+        total["cost_known"] += mb["cost_known"]
+        total["_decode_out"] += mb["_decode_out"]
+        total["_decode_ms"] += mb["_decode_ms"]
+        total["_speed_count"] += mb["_speed_count"]
+        total["_speed_e2e_excluded"] += mb["_speed_e2e_excluded"]
+        total["_speed_tool_excluded"] += mb["_speed_tool_excluded"]
+        total["_speed_short_excluded"] += mb["_speed_short_excluded"]
+        total["_ttft_sum"] += mb["_ttft_sum"]
+        total["_ttft_count"] += mb["_ttft_count"]
+        total["_duration_sum"] += mb["_duration_sum"]
+        total["_duration_count"] += mb["_duration_count"]
 
     if effective_period == "all":
         day_names = sorted(days)
@@ -7682,80 +8138,83 @@ def run_worker() -> int:
     store._load_disk_cache()
     allowed_periods = {"1h", "today", "7d", "30d", "all", "custom"}
     allowed_sources = {"all", "app", "cli"}
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req_id = None
-        try:
-            req = json.loads(line)
-            req_id = req.get("id")
-            cmd = req.get("cmd", "query")
-            if cmd == "warm":
-                store.load()
-                resp: dict[str, Any] = {"id": req_id, "ok": True}
-            elif cmd == "get_settings":
-                resp = {"id": req_id, "ok": True, "data": load_ui_settings()}
-            elif cmd == "save_settings":
-                updated = save_ui_settings(req.get("settings"), reset=bool(req.get("reset")))
-                resp = {"id": req_id, "ok": True, "data": updated}
-            else:
-                period = req.get("period", "7d")
-                if period == "default" or not period:
-                    period = load_ui_settings().get("default_period", "7d")
-                if period not in allowed_periods:
-                    period = "7d"
-                source = req.get("source", "all")
-                if source not in allowed_sources:
-                    source = "all"
-                start_date = req.get("start") or None
-                end_date = req.get("end") or None
-                req_model = req.get("model") or None
-                req_query = req.get("q") or None
-                req_device = str(req.get("device") or "all").strip() or "all"
-                limit = number(req.get("limit", 0))
-                if req.get("ensure_page_fit") and limit > 0:
-                    limit = max(limit, int(load_ui_settings().get("rows_per_page", 15)))
-                offset = number(req.get("offset", 0))
-                include_reconcile = bool(req.get("include_reconcile", True))
-                include_intervals = bool(req.get("include_intervals", False))
-                include_traffic = bool(req.get("include_traffic", True))
-                payload = store.query_report(
-                    period,
-                    source,
-                    start_date=start_date,
-                    end_date=end_date,
-                    limit=limit,
-                    offset=offset,
-                    req_model=req_model,
-                    req_query=req_query,
-                    device=req_device,
-                    include_reconcile=include_reconcile,
-                    include_intervals=include_intervals,
-                    include_traffic=include_traffic,
-                )
-                resp = {"id": req_id, "ok": True, "data": payload}
-        except Exception as exc:
-            resp = {"id": req_id, "ok": False, "error": str(exc)}
-        try:
-            out_line = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        except ValueError:
-            # Defensive fallback if any unexpected non-finite float entered payload
-            def _clean_nan(obj: Any) -> Any:
-                if isinstance(obj, float):
-                    return obj if math.isfinite(obj) else 0.0
-                if isinstance(obj, dict):
-                    return {k: _clean_nan(v) for k, v in obj.items()}
-                if isinstance(obj, list):
-                    return [_clean_nan(v) for v in obj]
-                return obj
-            out_line = json.dumps(_clean_nan(resp), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        out_line = out_line.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-        try:
-            sys.stdout.write(out_line + "\n")
-            sys.stdout.flush()
-        except BrokenPipeError:
-            return 0
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req_id = None
+            try:
+                req = json.loads(line)
+                req_id = req.get("id")
+                cmd = req.get("cmd", "query")
+                if cmd == "warm":
+                    store.load()
+                    resp: dict[str, Any] = {"id": req_id, "ok": True}
+                elif cmd == "get_settings":
+                    resp = {"id": req_id, "ok": True, "data": load_ui_settings()}
+                elif cmd == "save_settings":
+                    updated = save_ui_settings(req.get("settings"), reset=bool(req.get("reset")))
+                    resp = {"id": req_id, "ok": True, "data": updated}
+                else:
+                    period = req.get("period", "7d")
+                    if period == "default" or not period:
+                        period = load_ui_settings().get("default_period", "7d")
+                    if period not in allowed_periods:
+                        period = "7d"
+                    source = req.get("source", "all")
+                    if source not in allowed_sources:
+                        source = "all"
+                    start_date = req.get("start") or None
+                    end_date = req.get("end") or None
+                    req_model = req.get("model") or None
+                    req_query = req.get("q") or None
+                    req_device = str(req.get("device") or "all").strip() or "all"
+                    limit = number(req.get("limit", 0))
+                    if req.get("ensure_page_fit") and limit > 0:
+                        limit = max(limit, int(load_ui_settings().get("rows_per_page", 15)))
+                    offset = number(req.get("offset", 0))
+                    include_reconcile = bool(req.get("include_reconcile", True))
+                    include_intervals = bool(req.get("include_intervals", False))
+                    include_traffic = bool(req.get("include_traffic", True))
+                    payload = store.query_report(
+                        period,
+                        source,
+                        start_date=start_date,
+                        end_date=end_date,
+                        limit=limit,
+                        offset=offset,
+                        req_model=req_model,
+                        req_query=req_query,
+                        device=req_device,
+                        include_reconcile=include_reconcile,
+                        include_intervals=include_intervals,
+                        include_traffic=include_traffic,
+                    )
+                    resp = {"id": req_id, "ok": True, "data": payload}
+            except Exception as exc:
+                resp = {"id": req_id, "ok": False, "error": str(exc)}
+            try:
+                out_line = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            except ValueError:
+                # Defensive fallback if any unexpected non-finite float entered payload
+                def _clean_nan(obj: Any) -> Any:
+                    if isinstance(obj, float):
+                        return obj if math.isfinite(obj) else 0.0
+                    if isinstance(obj, dict):
+                        return {k: _clean_nan(v) for k, v in obj.items()}
+                    if isinstance(obj, list):
+                        return [_clean_nan(v) for v in obj]
+                    return obj
+                out_line = json.dumps(_clean_nan(resp), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            out_line = out_line.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+            try:
+                sys.stdout.write(out_line + "\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                return 0
+    finally:
+        store.flush_disk_cache()
     return 0
 
 

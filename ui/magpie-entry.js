@@ -30,7 +30,7 @@ const dashboard = createUsageDashboard(mount, {
   initialSearch: qParam,
   defaultLimit: 400,
   showThemeToggle: true,
-  fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false, includeTraffic = false, bypassCache = false }) => {
+  fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false, includeTraffic = false, bypassCache = false, signal = undefined }) => {
     const qs = new URLSearchParams({
       period: period || "default",
       limit: String(limit || 400),
@@ -47,13 +47,16 @@ const dashboard = createUsageDashboard(mount, {
     if (bypassCache) qs.set("fresh", "1");
     const reqUrl = `api/data?${qs.toString()}`;
     const reqInit = { cache: "no-store", headers: authHeaders() };
+    if (signal) reqInit.signal = signal;
     let res;
     try {
       res = await fetch(reqUrl, reqInit);
     } catch (netErr) {
+      if (signal?.aborted || netErr?.name === "AbortError") throw netErr;
       const msg = String(netErr && netErr.message ? netErr.message : netErr);
       if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
         await new Promise((r) => setTimeout(r, 600));
+        if (signal?.aborted) throw netErr;
         res = await fetch(reqUrl, reqInit);
       } else {
         throw netErr;

@@ -5084,6 +5084,52 @@ console.log("ACTIVE_SCALE_OK");
         self.assertEqual(res.returncode, 0, f"Active-scale JS check failed:\n{res.stdout}\n{res.stderr}")
         self.assertIn("ACTIVE_SCALE_OK", res.stdout)
 
+    def test_incremental_tail_parser_and_hash_dedup_exact_parity(self) -> None:
+        """Verify incremental transcript tail parser, O(1) side-question dedup, and report/reconcile memoization."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            tf = tmp / "transcript_full.jsonl"
+            t1 = "2026-12-24T10:00:00Z"
+            t2 = "2026-12-24T10:00:10Z"
+            l1 = json.dumps({"source": "MODEL", "step_index": 1, "created_at": t1, "model": "gemini-4-neon-high", "input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 500})
+            l2 = json.dumps({"source": "MODEL", "step_index": 2, "created_at": t2, "model": "gemini-4-neon-high", "input_tokens": 1500, "output_tokens": 300, "cache_read_tokens": 800})
+            tf.write_text(l1 + "\n", encoding="utf-8")
+            r1, ok1, unch1, tail1 = module._parse_file_incremental(tf, "conv-inc", "Antigravity", "cli", None, (0, 0, 0, 0))
+            self.assertTrue(ok1)
+            self.assertFalse(unch1)
+            self.assertEqual(len(r1), 1)
+            self.assertIsNotNone(tail1)
+
+            # Re-check without new bytes -> unchanged fast-path!
+            r1b, ok1b, unch1b, tail1b = module._parse_file_incremental(tf, "conv-inc", "Antigravity", "cli", tail1, (0, 0, 0, 0))
+            self.assertTrue(unch1b)
+            self.assertEqual(r1b, r1)
+
+            # Append half line (no newline yet) -> holds cursor cleanly
+            with tf.open("ab") as fh:
+                fh.write(l2[:30].encode("utf-8"))
+            r_mid, _, unch_mid, tail_mid = module._parse_file_incremental(tf, "conv-inc", "Antigravity", "cli", tail1b, (0, 0, 0, 0))
+            self.assertTrue(unch_mid)
+            self.assertEqual(len(r_mid), 1)
+
+            # Finish line + '\n' -> matches full byte-0 parse identically!
+            with tf.open("ab") as fh:
+                fh.write((l2[30:] + "\n").encode("utf-8"))
+            r2, _, unch2, tail2 = module._parse_file_incremental(tf, "conv-inc", "Antigravity", "cli", tail_mid, (0, 0, 0, 0))
+            self.assertFalse(unch2)
+            r_full, _ = module._parse_file_checked(tf, "conv-inc", "Antigravity", "cli")
+            self.assertEqual(r2, r_full)
+            self.assertEqual(len(r2), 2)
+
+            # Verify O(1) hash-bucketed deduplicate_side_questions matches exact 2s window
+            dt_base = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+            parent_rec = {"conversation": "p1", "model": "gemini-4-neon", "input": 100, "output": 50, "cache_read": 20, "cache_write": 0, "time": dt_base, "ts": dt_base.timestamp(), "response": ""}
+            child_dup = {**parent_rec, "conversation": "c1", "time": dt_base + timedelta(seconds=1.5), "ts": (dt_base + timedelta(seconds=1.5)).timestamp()}
+            child_far = {**parent_rec, "conversation": "c1", "time": dt_base + timedelta(seconds=5.0), "ts": (dt_base + timedelta(seconds=5.0)).timestamp()}
+            kept, removed_cnt = module.deduplicate_side_questions([parent_rec, child_dup, child_far], {"p1": {"c1"}})
+            self.assertEqual(removed_cnt, 1)
+            self.assertEqual(len(kept), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

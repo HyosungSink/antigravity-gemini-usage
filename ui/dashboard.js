@@ -1625,6 +1625,7 @@ export function createUsageDashboard(mount, adapter) {
   let pageFetchTimer = null;
   let autoRefreshTimer = null;
   let multiDeviceTimer = null;
+  let activeFetchController = null;
   let silentRefreshInFlight = false;
   let pendingForceReload = false;
   let lastDataFingerprint = "";
@@ -2670,6 +2671,12 @@ export function createUsageDashboard(mount, adapter) {
     }
     clearTimeout(autoRefreshTimer);
     autoRefreshTimer = null;
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch {}
+      activeFetchController = null;
+    }
+    const fetchCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeFetchController = fetchCtrl;
     const seq = ++fetchSeq;
     const start = performance.now();
     const wantFilter = getDesiredRequestFilter();
@@ -2690,7 +2697,8 @@ export function createUsageDashboard(mount, adapter) {
         q: wantFilter.q,
         includeReconcile: wantReconcile,
         includeTraffic: wantTraffic,
-        bypassCache: Boolean(forceReload || !silent),
+        bypassCache: Boolean(forceReload),
+        signal: fetchCtrl ? fetchCtrl.signal : undefined,
       });
       if (destroyed || seq !== fetchSeq) return;
       if (data.reconciliation && !data.reconciliation.omitted) {
@@ -2779,7 +2787,7 @@ export function createUsageDashboard(mount, adapter) {
       scheduleAutoRefresh();
       scheduleMultiDeviceTimer();
     } catch (err) {
-      if (destroyed || seq !== fetchSeq) return;
+      if (destroyed || seq !== fetchSeq || err?.name === "AbortError") return;
       if (silent) {
         silentRefreshInFlight = false;
         scheduleAutoRefresh();
@@ -2790,6 +2798,9 @@ export function createUsageDashboard(mount, adapter) {
       render();
       scheduleAutoRefresh();
     } finally {
+      if (activeFetchController === fetchCtrl) {
+        activeFetchController = null;
+      }
       if (seq === fetchSeq) {
         inFlightIncludesReconcile = false;
         inFlightIncludesTraffic = false;
@@ -2804,6 +2815,10 @@ export function createUsageDashboard(mount, adapter) {
 
   function setData(data, latencyMs = null) {
     if (destroyed || !data) return;
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch {}
+      activeFetchController = null;
+    }
     fetchSeq++;
     silentRefreshInFlight = false;
     inFlightIncludesReconcile = false;
@@ -8639,6 +8654,10 @@ export function createUsageDashboard(mount, adapter) {
   }
 
   function cancelObsoleteInflightFetch() {
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch {}
+      activeFetchController = null;
+    }
     if (state.loading || silentRefreshInFlight) {
       fetchSeq++;
       state.loading = false;
@@ -8832,6 +8851,12 @@ export function createUsageDashboard(mount, adapter) {
           state.fetchOffset = 0;
           state.fetchLimit = defaultFetchLimit;
           state.expandedKey = null;
+          // Immediate 0ms visual feedback on period pills before network response returns
+          mount.querySelectorAll("[data-period]").forEach((el) => {
+            el.classList.toggle("active", el.getAttribute("data-period") === p);
+          });
+          const customBtn = mount.querySelector("[data-action='toggle-custom']");
+          if (customBtn) customBtn.classList.remove("active");
           if (changed) refresh();
           else render();
         }
@@ -9241,7 +9266,7 @@ export function createUsageDashboard(mount, adapter) {
 
     mount.querySelectorAll("[data-action='refresh']").forEach((btn) => {
       btn.addEventListener("click", () => {
-        void refresh();
+        void refresh({ forceReload: true });
         if (state.activeTab === "reconcile" && state.settings.drive_sync_enabled && adapter.syncDrive) {
           const ds = state.driveSync || state.data?.drive_sync;
           if (ds && (ds.status === "auth_required" || ds.status === "permission_required" || ds.status === "error")) {
@@ -9359,6 +9384,10 @@ export function createUsageDashboard(mount, adapter) {
 
   function destroy() {
     destroyed = true;
+    if (activeFetchController) {
+      try { activeFetchController.abort(); } catch {}
+      activeFetchController = null;
+    }
     fetchSeq++;
     navSeq++;
     quotaFetchSeq++;

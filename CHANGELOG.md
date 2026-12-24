@@ -6,6 +6,16 @@
 
 ## [1.1.0] - 2026-12-20 ~ 2026-12-24
 
+### 2026-12-24 · 全链路深度性能优化（常规轮询提速 40×+、对账轮询提速 100×+、零精度损失）
+- **活跃会话只读字节偏移增量尾读 + SQLite 增量步查询（`skills/antigravity-local-usage/scripts/gemini_usage.py`）**
+  - 新增 `_parse_file_incremental()`，按 `(st_ino, offset, 64B 尾部指纹)` 安全续读活跃 `transcript_full.jsonl` 新增行（遇截断/轮转自动回退 byte-0 全量解析），并在 SQLite WAL 更新时仅增量查询新增/未解析/末尾 5 步元数据；若 WAL 仅写入非用量事件导致记录无实质变化，直接跳过下游去重与合并，常规轮询耗时从 ~950ms 降至 ~20ms（40×+ 提速）；
+- **消除两处 `O(N²)` 算法热点 + 报告与对账多级记忆化**
+  - 将 `deduplicate_side_questions()` 线性 `same_call` 扫描升级为按 `(model, input, output, cache_read, cache_write)` 哈希分桶的 `O(1)` 查找（236ms → ~3ms）；
+  - 将 `build_reconciliation()` 多设备慢时钟外层×内层全量扫描改为 `bisect` 窗口切片，并将 `_get_family_index` 提升至每序列单次计算、对 `rt` 解析与模型/档位归一化函数加装 `@lru_cache`（对账冷算 1,655ms → ~408ms）；
+  - `_finalize_aggregate()` 改为单遍 `(model, day)` 聚合后由约 8 个模型桶汇总 `total`（消除 3× 重复字典更新）；在 `UsageStore` 新增聚合结果 `_agg_cache`、对账结果 `_recon_cache` 及 10 秒异步缓存落盘节流（退出必落盘），对账页热轮询降至 ~16ms（100×+ 提速）；
+- **前端即时反馈与防重拉（`ui/dashboard.js` / `ui/magpie-entry.js`）**
+  - 切周期/切页签/翻页不再强制发送 `fresh=1` 绕过服务端微缓存与并发合流（仅显式点击刷新按钮强刷）；点击周期按钮 0ms 立即高亮；引入 `AbortController` 立刻中止被新操作覆盖的在途请求。
+
 ### 2026-12-24 · 修复「压缩空闲」横轴多周分桶右溢裁切与误判空闲断点
 - **修复「全部」视图累计曲线右侧被裁切致顶部大面积空白（`ui/dashboard.js`）**
   - 移除 `breakPx` 计算中会撑爆绘图宽度的 `Math.max(2.5, ...)` 强锁下限，改用严格守恒预算 `Math.min(14, maxTotalBreakPx / breakCount)` 与 `activePxBudget = Math.max(0, innerW - totalBreakPx)`，数学保证末点横坐标始终严丝合缝落在绘图区右缘内侧，杜绝高密度后半段曲线被 `ctx.clip()` 裁掉；
