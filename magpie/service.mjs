@@ -186,7 +186,7 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 15000) {
+function sendWorkerRequest(payload, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
@@ -842,7 +842,7 @@ export async function startServer({ port = 3498 } = {}) {
       if (method === "POST") {
         // Strict CSRF defense: reject any cross-origin / cross-site browser POST
         const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
+        if ((req.headers.origin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -876,7 +876,7 @@ export async function startServer({ port = 3498 } = {}) {
     if (url.pathname === "/api/sync") {
       if (method === "POST") {
         const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
+        if ((req.headers.origin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -910,7 +910,7 @@ export async function startServer({ port = 3498 } = {}) {
     if (url.pathname === "/api/quota") {
       if (method === "POST") {
         const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
+        if ((req.headers.origin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -990,6 +990,10 @@ export async function startServer({ port = 3498 } = {}) {
     }
     sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
+
+  server.requestTimeout = 120000;
+  server.headersTimeout = 60000;
+  server.keepAliveTimeout = 65000;
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

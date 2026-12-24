@@ -39,7 +39,19 @@ const dashboard = createUsageDashboard(mount, {
     if (includeReconcile) qs.set("reconcile", "1");
     if (includeTraffic) qs.set("traffic", "1");
     if (bypassCache) qs.set("fresh", "1");
-    const res = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });
+    const reqUrl = `/api/data?${qs.toString()}`;
+    let res;
+    try {
+      res = await fetch(reqUrl, { cache: "no-store" });
+    } catch (netErr) {
+      const msg = String(netErr && netErr.message ? netErr.message : netErr);
+      if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 600));
+        res = await fetch(reqUrl, { cache: "no-store" });
+      } else {
+        throw netErr;
+      }
+    }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
