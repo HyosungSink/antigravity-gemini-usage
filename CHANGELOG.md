@@ -4,7 +4,16 @@
 
 ---
 
-## [1.1.0] - 2026-12-20 ~ 2026-12-23
+## [1.1.0] - 2026-12-20 ~ 2026-12-24
+
+### 2026-12-24 · 放开 Antigravity 官方内置 Claude / GPT-OSS 统计与公开 API 计价
+- **放开官方内置模型统计（保留 BYOM 隔离）**
+  - 新增 `is_antigravity_builtin_model()`，将概览、请求明细、热力图与 CLI 统计范围从仅 `gemini*` 扩展为 Antigravity 全部官方内置模型（`gemini*`、`claude*`、`gpt-oss*`），同时继续严格排除带 `/` 的第三方 BYOM 模型（如 `sevenai/*`、`anthropic/*`）；同步在 `_model_matches_quota_group()` 显式排除含 `/` 的模型防止第三方调用混入官方额度对账；
+  - 增强 `normalize_model()` 与 `extract_effort()`，自动归一化 Claude 的版本号点号、`thinking` / 日期后缀与档位（如 `claude-opus-5-5-high`、`claude-opus-5.5-thinking-high`、`claude-sonnet-4-5-20250929`）；
+- **补全 Anthropic 官方公开 API 与 GPT-OSS 公开计价（`CACHE_VERSION = 15`）**
+  - 补全 `claude-opus-5-6 / 5-5`（`$4 / $20 / $0.20 / $5`）、`claude-sonnet-5-6 / 5-5`（`$2 / $10 / $0.10 / $2.5`）、`claude-haiku-5-5`（`$0.10 / $0.50 / $0.01 / $0.125`）、`claude-opus-4-6 / 4-5`（`$5 / $25 / $0.50 / $6.25`）、`claude-sonnet-4-6 / 4-5`（`$3 / $15 / $0.30 / $3.75`）、`claude-haiku-4-5`、`claude-opus-4` / `3-7` / `3-5` 系列以及 `gpt-oss-120b`（`$0.15 / $0.60 / $0.075`）与 `gpt-oss-20b` 单价；升级 `CACHE_VERSION = 15` 自动回填历史本地缓存费用，并打通「额度对账 → Claude/GPT 窗口」的等价费用与 `每 1% 参考折算`；
+- **前端 Claude / GPT-OSS 视觉徽章与专属配色**
+  - 在共享前端面板（Antigravity MCP App + Magpie）为 Claude Opus（暖陶土 `Op`）、Sonnet（琥珀金 `So`）、Haiku（青碧 `Ha`）及 GPT-OSS（翡翠绿 `GP`）增加明暗双主题徽章卡片、独立曲线固定色与紧凑短标签，与 Gemini 元素周期表卡片视觉和谐且零撞色。
 
 ### 2026-12-23 · 第 8 轮全栈深度审计修复（49 项）、`series`/对账容量收敛与按日分片跨版本保护
 - **跨栈容量收敛（防击穿 MCP 750 KiB / 1 MiB 轨迹上限）**

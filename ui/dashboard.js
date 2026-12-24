@@ -173,13 +173,71 @@ function parseModelElement(modelName) {
     if (info) {
       return {
         ...info,
+        isPeriodic: true,
         isTrial: Boolean(variantTag),
         variantTag,
         model: modelName,
       };
     }
   }
+  if (!raw.includes("/") && raw.startsWith("claude")) {
+    const m = raw.match(/^claude-(opus|sonnet|haiku)(?:-(\d+(?:-\d+)?))?/);
+    if (m) {
+      const tier = m[1];
+      const ver = m[2] ? m[2].replace(/-/g, ".") : "";
+      const tierMeta = {
+        opus: { sym: "Op", label: "Opus", theme: "el-cl-opus" },
+        sonnet: { sym: "So", label: "Sonnet", theme: "el-cl-sonnet" },
+        haiku: { sym: "Ha", label: "Haiku", theme: "el-cl-haiku" },
+      }[tier];
+      return {
+        key: `claude-${tier}`,
+        num: ver || "Cl",
+        sym: tierMeta.sym,
+        name: ver ? `Claude ${tierMeta.label} ${ver}` : `Claude ${tierMeta.label}`,
+        shortLabel: ver ? `${tierMeta.label} ${ver}` : tierMeta.label,
+        theme: tierMeta.theme,
+        isPeriodic: false,
+        isTrial: Boolean(variantTag),
+        variantTag,
+        model: modelName,
+      };
+    }
+    return {
+      key: "claude",
+      num: "Cl",
+      sym: "Cl",
+      name: "Claude",
+      shortLabel: "Claude",
+      theme: "el-cl-opus",
+      isPeriodic: false,
+      isTrial: Boolean(variantTag),
+      variantTag,
+      model: modelName,
+    };
+  }
+  if (!raw.includes("/") && raw.startsWith("gpt-oss")) {
+    const gm = raw.match(/^gpt-oss(?:-(\d+)b)?/);
+    const params = gm && gm[1] ? gm[1] : "";
+    return {
+      key: "gpt-oss",
+      num: params || "OS",
+      sym: "GP",
+      name: params ? `GPT-OSS ${params}B` : "GPT-OSS",
+      shortLabel: params ? `GPT-OSS ${params}B` : "GPT-OSS",
+      theme: "el-gpt",
+      isPeriodic: false,
+      isTrial: Boolean(variantTag),
+      variantTag,
+      model: modelName,
+    };
+  }
   return null;
+}
+
+function formatElementMeta(el) {
+  if (!el) return "";
+  return el.isPeriodic === false ? el.name : `#${el.num} ${el.name}`;
 }
 
 function shortModelLabel(modelName) {
@@ -187,14 +245,15 @@ function shortModelLabel(modelName) {
   if (!raw) return "—";
   const el = parseModelElement(raw);
   if (el) {
+    if (el.shortLabel) return el.variantTag ? `${el.shortLabel} ${el.variantTag}` : el.shortLabel;
     return el.variantTag ? `${el.name} ${el.variantTag}` : el.name;
   }
   return raw.replace(/^gemini-(?:4-)?/i, "");
 }
 
 function renderElementTile(el, { size = "tile", title = "" } = {}) {
-  const tip = title || el.model || `${el.num} ${el.name}`;
-  const numHtml = `<span class="elem-num">${el.num}</span>`;
+  const tip = title || el.model || formatElementMeta(el);
+  const numHtml = `<span class="elem-num">${esc(String(el.num ?? ""))}</span>`;
   const trialDot = el.isTrial ? `<span class="elem-trial-dot" aria-hidden="true"></span>` : "";
   return `<span class="elem-tile elem-tile-${size} ${el.theme}${el.isTrial ? " is-trial" : ""}" title="${esc(tip)}" aria-label="${esc(tip)}">${numHtml}<span class="elem-sym">${esc(el.sym)}</span>${trialDot}</span>`;
 }
@@ -206,6 +265,18 @@ const FIXED_COLORS = {
   "gemini-4-carbon": "#2563eb",
   "gemini-4-argon": "#ea580c",
   "gemini-4-titanium": "#475569",
+  "claude-opus-5-6": "#c2410c",
+  "claude-opus-5-5": "#c2410c",
+  "claude-opus-4-6": "#c2410c",
+  "claude-opus-4-5": "#c2410c",
+  "claude-sonnet-5-6": "#d97706",
+  "claude-sonnet-5-5": "#d97706",
+  "claude-sonnet-4-6": "#d97706",
+  "claude-sonnet-4-5": "#d97706",
+  "claude-haiku-5-5": "#0f766e",
+  "claude-haiku-4-5": "#0f766e",
+  "gpt-oss-120b": "#059669",
+  "gpt-oss-20b": "#10b981",
 };
 
 const PALETTE = [
@@ -1084,6 +1155,12 @@ function esc(v) {
 
 function hashColor(name) {
   if (FIXED_COLORS[name]) return FIXED_COLORS[name];
+  const low = String(name || "").toLowerCase();
+  if (low.startsWith("claude-opus")) return "#c2410c";
+  if (low.startsWith("claude-sonnet")) return "#d97706";
+  if (low.startsWith("claude-haiku")) return "#0f766e";
+  if (low.startsWith("claude")) return "#c2410c";
+  if (low.startsWith("gpt-oss")) return "#059669";
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
   return PALETTE[h % PALETTE.length];
@@ -4916,11 +4993,11 @@ export function createUsageDashboard(mount, adapter) {
     const effortBadge = r.effort ? `<span class="effort-pill${getEffortClass(r.effort)}">${esc(r.effort)}</span>` : "";
     if (mode === "element" && el) {
       const variantBadge = el.variantTag ? `<span class="trial-pill">${esc(el.variantTag)}</span>` : "";
-      const tip = `${modelName} · #${el.num} ${el.name}`;
+      const tip = `${modelName} · ${formatElementMeta(el)}`;
       return `<span class="model-cell model-cell-tile" title="${esc(tip)}">${renderElementTile(el, { size: "tile", title: tip })}${variantBadge}${effortBadge}</span>`;
     }
     if (mode === "element_name" && el) {
-      const tip = `#${el.num} ${el.name}`;
+      const tip = formatElementMeta(el);
       return `<span class="model-cell model-cell-both" title="${esc(modelName)}">${renderElementTile(el, { size: "sm", title: tip })}<span>${esc(modelName)}</span>${effortBadge}</span>`;
     }
     return `<span class="model-cell"><span class="model-dot" style="background:${color}"></span><span>${esc(modelName)}</span>${effortBadge}</span>`;
@@ -5083,7 +5160,7 @@ export function createUsageDashboard(mount, adapter) {
            ${models.map((m) => {
              const el = usePillTiles ? parseModelElement(m.model) : null;
              const prefix = el
-               ? renderElementTile(el, { size: "xs", title: `#${el.num} ${el.name}` })
+               ? renderElementTile(el, { size: "xs", title: formatElementMeta(el) })
                : `<span class="model-dot" style="background:${hashColor(m.model)}"></span>`;
              return `<button class="model-pill-btn${el ? " has-tile" : ""}${state.selectedSeries === m.model ? " active" : ""}" data-req-model="${esc(m.model)}">${prefix}<span>${esc(m.model)} (${m.requests})</span></button>`;
            }).join("")}

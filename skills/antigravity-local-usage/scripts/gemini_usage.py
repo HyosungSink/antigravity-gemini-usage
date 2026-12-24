@@ -75,6 +75,116 @@ PRICES: dict[str, dict[str, float]] = {
         "cache_read": 0.2,
         "cache_write": 4.0,
     },
+    # Official Anthropic public API rates (USD / 1M tokens; 5-min cache write = 1.25x input)
+    "claude-opus-5-6": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.2,
+        "cache_write": 5.0,
+    },
+    "claude-opus-5-5": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.2,
+        "cache_write": 5.0,
+    },
+    "claude-sonnet-5-6": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+    },
+    "claude-sonnet-5-5": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+    },
+    "claude-haiku-5-5": {
+        "input": 0.1,
+        "output": 0.5,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+    },
+    "claude-opus-4-6": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
+    },
+    "claude-opus-4-5": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
+    },
+    "claude-sonnet-4-6": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75,
+    },
+    "claude-sonnet-4-5": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75,
+    },
+    "claude-haiku-4-5": {
+        "input": 1.0,
+        "output": 5.0,
+        "cache_read": 0.1,
+        "cache_write": 1.25,
+    },
+    "claude-opus-4-1": {
+        "input": 15.0,
+        "output": 75.0,
+        "cache_read": 1.5,
+        "cache_write": 18.75,
+    },
+    "claude-opus-4": {
+        "input": 15.0,
+        "output": 75.0,
+        "cache_read": 1.5,
+        "cache_write": 18.75,
+    },
+    "claude-sonnet-4": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75,
+    },
+    "claude-3-7-sonnet": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75,
+    },
+    "claude-3-5-sonnet": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75,
+    },
+    "claude-3-5-haiku": {
+        "input": 0.8,
+        "output": 4.0,
+        "cache_read": 0.08,
+        "cache_write": 1.0,
+    },
+    # Open-weight GPT-OSS public serverless API rates (Together / Fireworks / Groq)
+    "gpt-oss-120b": {
+        "input": 0.15,
+        "output": 0.6,
+        "cache_read": 0.075,
+        "cache_write": 0.15,
+    },
+    "gpt-oss-20b": {
+        "input": 0.05,
+        "output": 0.2,
+        "cache_read": 0.025,
+        "cache_write": 0.05,
+    },
 }
 # Underlying model pricing aliases (preserve served model names while pricing by base model)
 PRICES["gemini-flash-worker-agy"] = dict(PRICES["gemini-4-hydrogen"])
@@ -97,6 +207,10 @@ WORKER_ELEMENT_RE = re.compile(
     r"^gemini-flash-worker-(agy|neon|carbon|argon|hydrogen|helium|titanium)(?:(?:-[a-z]|-trial)*)$",
     re.I,
 )
+CLAUDE_VARIANT_SUFFIX = re.compile(r"-(?:thinking|202\d{5}|latest)$", re.I)
+CLAUDE_DOT_VER_RE = re.compile(r"(?<=\d)\.(?=\d)")
+CLAUDE_VER_FIRST_RE = re.compile(r"^claude-(\d+-\d+)-(opus|sonnet|haiku)$", re.I)
+ANTIGRAVITY_BUILTIN_PREFIXES: tuple[str, ...] = ("gemini", "claude", "gpt-oss")
 _ISO_FRAC_RE = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
 DISPLAY_MODEL_ALIASES: dict[str, str] = {
     "gemini-neon": "gemini-4-neon",
@@ -124,7 +238,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync|drive-traffic)-.+\.tmp$")
-CACHE_VERSION = 14
+CACHE_VERSION = 15
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -287,11 +401,22 @@ def _run_subprocess_managed(
             _ACTIVE_CHILDREN.discard(proc)
 
 
+def is_antigravity_builtin_model(model: Any) -> bool:
+    """Include official Antigravity built-in models (Gemini, Claude, GPT-OSS) while excluding BYOM (`provider/model`)."""
+    low = str(model or "").strip().lower()
+    if not low or "/" in low:
+        return False
+    return low.startswith(ANTIGRAVITY_BUILTIN_PREFIXES)
+
+
 def extract_effort(raw: Any) -> str:
     text = str(raw or "").strip().lower()
     if not text:
         return ""
     match = EFFORT_SUFFIX.search(text)
+    if not match and text.startswith("claude") and "-thinking" in text:
+        stripped = CLAUDE_VARIANT_SUFFIX.sub("", text).strip()
+        match = EFFORT_SUFFIX.search(stripped)
     return re.sub(r"\s+", "-", match.group(1)) if match else ""
 
 
@@ -301,6 +426,17 @@ def normalize_model(raw: Any) -> str:
         return "unknown"
     text = EFFORT_SUFFIX.sub("", text).strip()
     model = re.sub(r"\s+", "-", text)
+    if model.startswith("claude-") and "/" not in model:
+        model = CLAUDE_DOT_VER_RE.sub("-", model)
+        while True:
+            prev_c = model
+            model = CLAUDE_VARIANT_SUFFIX.sub("", model)
+            model = EFFORT_SUFFIX.sub("", model).strip("-")
+            if model == prev_c:
+                break
+        ver_first = CLAUDE_VER_FIRST_RE.match(model)
+        if ver_first:
+            model = f"claude-{ver_first.group(2).lower()}-{ver_first.group(1)}"
     if model in DISPLAY_MODEL_ALIASES:
         return DISPLAY_MODEL_ALIASES[model]
     orch_match = ORCHESTRATOR_ELEMENT_RE.match(model)
@@ -4605,6 +4741,8 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
 
 def _model_matches_quota_group(model: str, group_key: str) -> bool:
     low = (model or "").strip().lower()
+    if not low or "/" in low:
+        return False
     if group_key == "gemini":
         return low.startswith("gemini")
     if group_key == "claude_gpt":
@@ -4646,8 +4784,8 @@ def _summarize_interval_records(
         cw = int(r.get("cache_write") or 0)
         tok = inp + out + cr + cw
         c = r.get("cost")
-        if c is None and r.get("model") in PRICES:
-            c = record_cost(r["model"], inp, out, cr, cw)
+        if c is None:
+            c = record_cost(str(r.get("model") or ""), inp, out, cr, cw)
         c_val = float(c) if c is not None else 0.0
         if c is not None:
             cost_known += 1
@@ -6396,10 +6534,10 @@ class UsageStore:
             merged_all.append(pr)
 
         merged_all.sort(key=lambda r: r["ts"])
-        gemini_recs = [r for r in merged_all if r["model"].startswith("gemini")]
+        builtin_recs = [r for r in merged_all if is_antigravity_builtin_model(r["model"])]
         self._all_merged_sorted = merged_all
-        self._gemini_sorted = gemini_recs
-        self._gemini_ts = [r["ts"] for r in gemini_recs]
+        self._gemini_sorted = builtin_recs
+        self._gemini_ts = [r["ts"] for r in builtin_recs]
 
         # Build device summary (local device always first, then peers by last activity desc)
         dev_stats: dict[str, dict[str, Any]] = {
@@ -6428,7 +6566,7 @@ class UsageStore:
                 "updated_at": str(manifest.get("updated_at") or ""),
             }
 
-        for r in gemini_recs:
+        for r in builtin_recs:
             did = str(r.get("device_id") or local_dev_id)
             entry = dev_stats.get(did)
             if entry is None:
@@ -6457,7 +6595,7 @@ class UsageStore:
 
         # Build data bounds per (source, device)
         bounds_by_key: dict[tuple[str, str], dict[str, str]] = {}
-        for r in gemini_recs:
+        for r in builtin_recs:
             day = r["day"]
             r_kind = r["kind"]
             r_dev = str(r.get("device_id") or local_dev_id)
@@ -6755,7 +6893,7 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
     totals["cache_write"] += cache_write
     totals["tokens"] += inp + out + cache_read + cache_write
     cost = record.get("cost")
-    if cost is None and record["model"] in PRICES:
+    if cost is None:
         cost = record_cost(record["model"], inp, out, cache_read, cache_write)
     if cost is not None:
         totals["cost"] += cost
@@ -6889,7 +7027,7 @@ def _build_series(
             cw = rec["cache_write"]
             slot["tok"] += inp + out + cr + cw
             c = rec.get("cost")
-            if c is None and rec["model"] in PRICES:
+            if c is None:
                 c = record_cost(rec["model"], inp, out, cr, cw)
             if c is not None:
                 slot["cost"] += float(c)
@@ -6993,7 +7131,7 @@ def _build_series(
         cw = rec["cache_write"]
         append_tok(inp + out + cr + cw)
         c = rec.get("cost")
-        if c is None and rec["model"] in PRICES:
+        if c is None:
             c = record_cost(rec["model"], inp, out, cr, cw)
         append_cost(round(c * 100_000) if c is not None else -1)
         sp = 0 if rec.get("speed_e2e") else rec.get("speed", 0)
@@ -7049,7 +7187,7 @@ def _build_heatmap_indexed(
         entry[0] += 1
         entry[1] += rec["input"] + rec["output"] + rec["cache_read"] + rec["cache_write"]
         c = rec.get("cost")
-        if c is None and rec["model"] in PRICES:
+        if c is None:
             c = record_cost(rec["model"], rec["input"], rec["output"], rec["cache_read"], rec["cache_write"])
         if c is not None:
             entry[2] += c
@@ -7070,7 +7208,7 @@ def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, we
     start = _local_midnight(start_date.year, start_date.month, start_date.day)
     buckets: dict[str, list[Any]] = {}
     for rec in records:
-        if not rec["model"].startswith("gemini"):
+        if not is_antigravity_builtin_model(rec["model"]):
             continue
         if source != "all" and rec["kind"] != source:
             continue
@@ -7084,7 +7222,7 @@ def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, we
         entry[0] += 1
         entry[1] += rec["input"] + rec["output"] + rec["cache_read"] + rec["cache_write"]
         c = rec.get("cost")
-        if c is None and rec["model"] in PRICES:
+        if c is None:
             c = record_cost(rec["model"], rec["input"], rec["output"], rec["cache_read"], rec["cache_write"])
         if c is not None:
             entry[2] += c
@@ -7266,7 +7404,7 @@ def aggregate(
     all_gemini_days: list[str] = []
     selected: list[dict[str, Any]] = []
     for record in records:
-        if not record["model"].startswith("gemini"):
+        if not is_antigravity_builtin_model(record["model"]):
             continue
         if source != "all" and record["kind"] != source:
             continue

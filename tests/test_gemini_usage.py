@@ -4250,7 +4250,7 @@ console.log("MAGPIE_R6_OK");
                 calls_cg = [{
                     "conversation": "cg1", "step": 1, "ts": base_t + 400, "duration_ms": 1000,
                     "time": datetime.fromtimestamp(base_t + 400, tz=timezone.utc),
-                    "day": "2026-12-23", "model": "claude-sonnet-4-5", "raw_model": "claude-sonnet-4-5",
+                    "day": "2026-12-23", "model": "claude-experimental-unpriced", "raw_model": "claude-experimental-unpriced",
                     "input": 10000, "output": 2000, "cache_read": 0, "cache_write": 0, "cost": None,
                     "device_id": "mac-r7", "device_name": "Mac-R7",
                 }]
@@ -4871,6 +4871,156 @@ console.log("BOOT_R8_OK");
             )
             self.assertNotEqual(res_sym.returncode, 0)
             self.assertIn("Refusing to sync repository onto itself", res_sym.stderr)
+
+    def test_builtin_claude_and_gpt_oss_inclusion_pricing_and_byom_exclusion(self) -> None:
+        # 1. Built-in inclusion & BYOM exclusion predicate
+        for allowed in (
+            "gemini-4-neon",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-4-5",
+            "gpt-oss-120b",
+        ):
+            self.assertTrue(module.is_antigravity_builtin_model(allowed), allowed)
+        for blocked in (
+            "",
+            "unknown",
+            "checkpoint",
+            "sevenai/gemini-4-neon",
+            "anthropic/claude-opus-5-5",
+            "openrouter/claude-sonnet-5-5",
+            "openai/gpt-5",
+        ):
+            self.assertFalse(module.is_antigravity_builtin_model(blocked), blocked)
+
+        # 2. Claude normalization & effort extraction
+        self.assertEqual(module.normalize_model("claude-opus-5-5-high"), "claude-opus-5-5")
+        self.assertEqual(module.extract_effort("claude-opus-5-5-high"), "high")
+        self.assertEqual(module.normalize_model("claude-opus-5.5-thinking-high"), "claude-opus-5-5")
+        self.assertEqual(module.extract_effort("claude-opus-5.5-thinking-high"), "high")
+        self.assertEqual(module.normalize_model("claude-opus-5-5-high-thinking"), "claude-opus-5-5")
+        self.assertEqual(module.extract_effort("claude-opus-5-5-high-thinking"), "high")
+        self.assertEqual(module.normalize_model("claude-sonnet-4-5-20250929"), "claude-sonnet-4-5")
+        self.assertEqual(module.normalize_model("claude-5-5-opus"), "claude-opus-5-5")
+        self.assertEqual(module.normalize_model("gpt-oss-120b-medium"), "gpt-oss-120b")
+        self.assertEqual(module.extract_effort("gpt-oss-120b-medium"), "medium")
+
+        # 3. Public Anthropic & GPT-OSS API pricing verification
+        self.assertAlmostEqual(module.record_cost("claude-opus-5-5", 1_000_000, 100_000, 500_000, 0), 4.0 + 2.0 + 0.1, places=6)
+        self.assertAlmostEqual(module.record_cost("claude-sonnet-5-5", 1_000_000, 100_000, 500_000, 0), 2.0 + 1.0 + 0.05, places=6)
+        self.assertAlmostEqual(module.record_cost("claude-opus-4-6", 1_000_000, 100_000, 500_000, 0), 5.0 + 2.5 + 0.25, places=6)
+        self.assertAlmostEqual(module.record_cost("claude-sonnet-4-5", 1_000_000, 100_000, 500_000, 0), 3.0 + 1.5 + 0.15, places=6)
+        self.assertAlmostEqual(module.record_cost("gpt-oss-120b", 1_000_000, 1_000_000, 0, 0), 0.75, places=6)
+
+        # 4. End-to-end UsageStore + aggregate include Claude/GPT-OSS & exclude BYOM
+        now = datetime.now().astimezone().replace(microsecond=0)
+        t1 = (now - timedelta(minutes=12)).isoformat()
+        t2 = (now - timedelta(minutes=10)).isoformat()
+        t3 = (now - timedelta(minutes=8)).isoformat()
+        t4 = (now - timedelta(minutes=6)).isoformat()
+        t5 = (now - timedelta(minutes=4)).isoformat()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            c_dir = brain / "conv-mixed" / ".system_generated" / "logs"
+            c_dir.mkdir(parents=True)
+            lines = [
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": t1,
+                 "model": "gemini-4-neon-xhigh", "input_tokens": 100_000, "output_tokens": 10_000, "cache_read_tokens": 0},
+                {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": t2,
+                 "model": "claude-opus-5-5-high", "input_tokens": 100_000, "output_tokens": 10_000, "cache_read_tokens": 500_000},
+                {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": t3,
+                 "model": "gpt-oss-120b-medium", "input_tokens": 100_000, "output_tokens": 10_000, "cache_read_tokens": 0},
+                {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": t4,
+                 "model": "sevenai/gemini-4-neon-high", "input_tokens": 500_000, "output_tokens": 50_000, "cache_read_tokens": 0},
+                {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": t5,
+                 "model": "anthropic/claude-opus-5-5-high", "input_tokens": 500_000, "output_tokens": 50_000, "cache_read_tokens": 0},
+            ]
+            (c_dir / "transcript_full.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in ("ANTIGRAVITY_BRAIN_ROOT", "ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_USAGE_SETTINGS_PATH")}
+            try:
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(brain)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                store = module.UsageStore()
+                rep = store.query_report("7d", "all", include_reconcile=False, include_traffic=False)
+                model_names = {m["model"] for m in rep["models"]}
+                self.assertEqual(model_names, {"gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b"})
+                self.assertEqual(rep["totals"]["requests"], 3)
+                self.assertEqual(rep["totals"]["cost_unknown"], 0)
+                claude_row = next(r for r in rep["requests"] if r["model"] == "claude-opus-5-5")
+                self.assertEqual(claude_row["effort"], "high")
+                self.assertAlmostEqual(claude_row["cost"], 0.4 + 0.2 + 0.1, places=6)
+
+                # Also verify legacy aggregate() matches
+                raw_recs, _, _, _ = store.load()
+                agg = module.aggregate(raw_recs, "7d", "all")
+                self.assertEqual({m["model"] for m in agg["models"]}, {"gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b"})
+                self.assertEqual(agg["totals"]["requests"], 3)
+
+                # 5. Reconciliation isolates Claude/GPT to claude_gpt:* with real cost & excludes BYOM
+                base_t = 1798090000.0
+                rt_str = datetime.fromtimestamp(base_t + 18000, tz=timezone.utc).isoformat(timespec="seconds")
+                snaps = [
+                    {
+                        "v": 1, "ts": base_t, "iso": datetime.fromtimestamp(base_t, tz=timezone.utc).isoformat(timespec="seconds"),
+                        "device_id": "dev-a", "device_name": "Dev-A",
+                        "buckets": {
+                            "gemini:5h": {"g": "Gemini", "w": "5h", "r": 1.0, "rt": rt_str},
+                            "claude_gpt:5h": {"g": "Claude / GPT", "w": "5h", "r": 1.0, "rt": rt_str},
+                        },
+                    },
+                    {
+                        "v": 1, "ts": base_t + 1200, "iso": datetime.fromtimestamp(base_t + 1200, tz=timezone.utc).isoformat(timespec="seconds"),
+                        "device_id": "dev-a", "device_name": "Dev-A",
+                        "buckets": {
+                            "gemini:5h": {"g": "Gemini", "w": "5h", "r": 1.0, "rt": rt_str},
+                            "claude_gpt:5h": {"g": "Claude / GPT", "w": "5h", "r": 0.90, "rt": rt_str},
+                        },
+                    },
+                    {
+                        "v": 1, "ts": base_t + 1800, "iso": datetime.fromtimestamp(base_t + 1800, tz=timezone.utc).isoformat(timespec="seconds"),
+                        "device_id": "dev-a", "device_name": "Dev-A",
+                        "buckets": {
+                            "gemini:5h": {"g": "Gemini", "w": "5h", "r": 1.0, "rt": rt_str},
+                            "claude_gpt:5h": {"g": "Claude / GPT", "w": "5h", "r": 0.90, "rt": rt_str},
+                        },
+                    },
+                ]
+                calls = [
+                    {
+                        "conversation": "c1", "step": 1, "ts": base_t + 300, "duration_ms": 2000,
+                        "time": datetime.fromtimestamp(base_t + 300, tz=timezone.utc), "day": "2026-12-24",
+                        "model": "claude-opus-5-5", "raw_model": "claude-opus-5-5-high",
+                        "input": 250_000, "output": 50_000, "cache_read": 0, "cache_write": 0, "cost": None,
+                        "device_id": "dev-a", "device_name": "Dev-A",
+                    },
+                    {
+                        "conversation": "c2", "step": 1, "ts": base_t + 350, "duration_ms": 2000,
+                        "time": datetime.fromtimestamp(base_t + 350, tz=timezone.utc), "day": "2026-12-24",
+                        "model": "anthropic/claude-opus-5-5", "raw_model": "anthropic/claude-opus-5-5-high",
+                        "input": 900_000, "output": 100_000, "cache_read": 0, "cache_write": 0, "cost": 99.0,
+                        "device_id": "dev-a", "device_name": "Dev-A",
+                    },
+                ]
+                recon = module.build_reconciliation(calls, snaps, [], None, "dev-a", "Dev-A", settle_sec=300)
+                cg_series = next(s for s in recon["series"] if s["key"] == "claude_gpt:5h")
+                cg_drops = [ep for ep in cg_series["episodes"] if ep["kind"] == "drop"]
+                self.assertEqual(len(cg_drops), 1)
+                self.assertEqual(cg_drops[0]["requests"], 1)
+                # 0.25M * $4 + 0.05M * $20 = $1.0 + $1.0 = $2.0; 10% drop -> $0.20 / 1%
+                self.assertAlmostEqual(cg_drops[0]["cost"], 2.0, places=4)
+                self.assertAlmostEqual(cg_drops[0]["cost_per_pct"], 0.2, places=4)
+            finally:
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                for k, old in old_env.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
 
 
 if __name__ == "__main__":

@@ -80,6 +80,22 @@
   --el-ti-bg2: #cdd6e3;
   --el-ti-border: #b1bdcf;
   --el-ti-fg: #1e293b;
+  --el-cl-opus-bg1: #d97757;
+  --el-cl-opus-bg2: #c05d3d;
+  --el-cl-opus-border: #a84c2e;
+  --el-cl-opus-fg: #ffffff;
+  --el-cl-sonnet-bg1: #fef0c7;
+  --el-cl-sonnet-bg2: #fde09a;
+  --el-cl-sonnet-border: #e8be5a;
+  --el-cl-sonnet-fg: #78350f;
+  --el-cl-haiku-bg1: #ccfbf1;
+  --el-cl-haiku-bg2: #99f6e4;
+  --el-cl-haiku-border: #5eead4;
+  --el-cl-haiku-fg: #115e59;
+  --el-gpt-bg1: #d1fae5;
+  --el-gpt-bg2: #a7f3d0;
+  --el-gpt-border: #6ee7b7;
+  --el-gpt-fg: #065f46;
   --el-gen-bg1: #eef1f7;
   --el-gen-bg2: #e2e7f0;
   --el-gen-border: #cbd2e1;
@@ -180,6 +196,22 @@
     --el-ti-bg2: rgba(71, 85, 105, 0.28);
     --el-ti-border: rgba(203, 213, 225, 0.44);
     --el-ti-fg: #f1f5f9;
+    --el-cl-opus-bg1: rgba(217, 119, 87, 0.76);
+    --el-cl-opus-bg2: rgba(186, 89, 58, 0.68);
+    --el-cl-opus-border: rgba(244, 161, 132, 0.56);
+    --el-cl-opus-fg: #fff6f2;
+    --el-cl-sonnet-bg1: rgba(245, 158, 11, 0.28);
+    --el-cl-sonnet-bg2: rgba(217, 119, 6, 0.20);
+    --el-cl-sonnet-border: rgba(252, 211, 77, 0.44);
+    --el-cl-sonnet-fg: #fef3c7;
+    --el-cl-haiku-bg1: rgba(20, 184, 166, 0.28);
+    --el-cl-haiku-bg2: rgba(13, 148, 136, 0.20);
+    --el-cl-haiku-border: rgba(94, 234, 212, 0.44);
+    --el-cl-haiku-fg: #ccfbf1;
+    --el-gpt-bg1: rgba(16, 185, 129, 0.28);
+    --el-gpt-bg2: rgba(5, 150, 105, 0.20);
+    --el-gpt-border: rgba(110, 231, 183, 0.44);
+    --el-gpt-fg: #d1fae5;
     --el-gen-bg1: rgba(148, 163, 184, 0.22);
     --el-gen-bg2: rgba(100, 116, 139, 0.16);
     --el-gen-border: rgba(148, 163, 184, 0.34);
@@ -278,6 +310,22 @@
   --el-ti-bg2: rgba(71, 85, 105, 0.28);
   --el-ti-border: rgba(203, 213, 225, 0.44);
   --el-ti-fg: #f1f5f9;
+  --el-cl-opus-bg1: rgba(217, 119, 87, 0.76);
+  --el-cl-opus-bg2: rgba(186, 89, 58, 0.68);
+  --el-cl-opus-border: rgba(244, 161, 132, 0.56);
+  --el-cl-opus-fg: #fff6f2;
+  --el-cl-sonnet-bg1: rgba(245, 158, 11, 0.28);
+  --el-cl-sonnet-bg2: rgba(217, 119, 6, 0.20);
+  --el-cl-sonnet-border: rgba(252, 211, 77, 0.44);
+  --el-cl-sonnet-fg: #fef3c7;
+  --el-cl-haiku-bg1: rgba(20, 184, 166, 0.28);
+  --el-cl-haiku-bg2: rgba(13, 148, 136, 0.20);
+  --el-cl-haiku-border: rgba(94, 234, 212, 0.44);
+  --el-cl-haiku-fg: #ccfbf1;
+  --el-gpt-bg1: rgba(16, 185, 129, 0.28);
+  --el-gpt-bg2: rgba(5, 150, 105, 0.20);
+  --el-gpt-border: rgba(110, 231, 183, 0.44);
+  --el-gpt-fg: #d1fae5;
   --el-gen-bg1: rgba(148, 163, 184, 0.22);
   --el-gen-bg2: rgba(100, 116, 139, 0.16);
   --el-gen-border: rgba(148, 163, 184, 0.34);
@@ -1970,6 +2018,30 @@ table.req-table tbody tr:last-child td {
   background: linear-gradient(180deg, var(--el-ti-bg1), var(--el-ti-bg2));
   border-color: var(--el-ti-border);
   color: var(--el-ti-fg);
+}
+
+.elem-tile.el-cl-opus {
+  background: linear-gradient(180deg, var(--el-cl-opus-bg1), var(--el-cl-opus-bg2));
+  border-color: var(--el-cl-opus-border);
+  color: var(--el-cl-opus-fg);
+}
+
+.elem-tile.el-cl-sonnet {
+  background: linear-gradient(180deg, var(--el-cl-sonnet-bg1), var(--el-cl-sonnet-bg2));
+  border-color: var(--el-cl-sonnet-border);
+  color: var(--el-cl-sonnet-fg);
+}
+
+.elem-tile.el-cl-haiku {
+  background: linear-gradient(180deg, var(--el-cl-haiku-bg1), var(--el-cl-haiku-bg2));
+  border-color: var(--el-cl-haiku-border);
+  color: var(--el-cl-haiku-fg);
+}
+
+.elem-tile.el-gpt {
+  background: linear-gradient(180deg, var(--el-gpt-bg1), var(--el-gpt-bg2));
+  border-color: var(--el-gpt-border);
+  color: var(--el-gpt-fg);
 }
 
 .elem-num {
