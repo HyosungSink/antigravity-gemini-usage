@@ -1,5 +1,11 @@
 import { createUsageDashboard } from "./dashboard.js";
 
+const pageToken = typeof window.__PAGE_TOKEN__ === "string" ? window.__PAGE_TOKEN__ : "";
+if ("__PAGE_TOKEN__" in window) {
+  try { delete window.__PAGE_TOKEN__; } catch {}
+}
+const authHeaders = (extra = {}) => (pageToken ? { ...extra, "X-Page-Token": pageToken } : extra);
+
 const params = new URLSearchParams(location.search);
 const lang = params.get("lang") || navigator.language || "zh";
 const themeParam = params.get("theme");
@@ -39,15 +45,16 @@ const dashboard = createUsageDashboard(mount, {
     if (includeReconcile) qs.set("reconcile", "1");
     if (includeTraffic) qs.set("traffic", "1");
     if (bypassCache) qs.set("fresh", "1");
-    const reqUrl = `/api/data?${qs.toString()}`;
+    const reqUrl = `api/data?${qs.toString()}`;
+    const reqInit = { cache: "no-store", headers: authHeaders() };
     let res;
     try {
-      res = await fetch(reqUrl, { cache: "no-store" });
+      res = await fetch(reqUrl, reqInit);
     } catch (netErr) {
       const msg = String(netErr && netErr.message ? netErr.message : netErr);
       if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
         await new Promise((r) => setTimeout(r, 600));
-        res = await fetch(reqUrl, { cache: "no-store" });
+        res = await fetch(reqUrl, reqInit);
       } else {
         throw netErr;
       }
@@ -63,9 +70,9 @@ const dashboard = createUsageDashboard(mount, {
     return res.json();
   },
   saveSettings: async (patch) => {
-    const res = await fetch("/api/settings", {
+    const res = await fetch("api/settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(patch),
     });
     if (!res.ok) {
@@ -79,9 +86,9 @@ const dashboard = createUsageDashboard(mount, {
     return res.json();
   },
   fetchQuota: async ({ force = false, activitySig = "" } = {}) => {
-    const res = await fetch("/api/quota", {
+    const res = await fetch("api/quota", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ force: Boolean(force), activity_sig: activitySig || "" }),
     });
     if (!res.ok) {
@@ -95,9 +102,9 @@ const dashboard = createUsageDashboard(mount, {
     return res.json();
   },
   syncDrive: async ({ force = false } = {}) => {
-    const res = await fetch("/api/sync", {
+    const res = await fetch("api/sync", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ force: Boolean(force) }),
     });
     if (!res.ok) {
