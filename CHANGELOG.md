@@ -6,6 +6,11 @@
 
 ## [1.1.0] - 2026-12-20 ~ 2026-12-24
 
+### 2026-12-24 · 修复「压缩空闲」横轴多周分桶右溢裁切与误判空闲断点
+- **修复「全部」视图累计曲线右侧被裁切致顶部大面积空白（`ui/dashboard.js`）**
+  - 移除 `breakPx` 计算中会撑爆绘图宽度的 `Math.max(2.5, ...)` 强锁下限，改用严格守恒预算 `Math.min(14, maxTotalBreakPx / breakCount)` 与 `activePxBudget = Math.max(0, innerW - totalBreakPx)`，数学保证末点横坐标始终严丝合缝落在绘图区右缘内侧，杜绝高密度后半段曲线被 `ctx.clip()` 裁掉；
+  - 将 `idleThresholdMs` 升级为分桶粒度感知：当后端按 `1200` 时间槽分桶（`decoded.bucketed`）时，自动按 `Math.max(baseIdleMs, (rawSpanMs / 1200) * 2.5)` 动态抬高空闲判定阈值，避免多周跨度下连续相邻的时间桶被误判为数百个空闲断点。
+
 ### 2026-12-24 · 放开 Antigravity 官方内置 Claude / GPT-OSS 统计与公开 API 计价
 - **放开官方内置模型统计（保留 BYOM 隔离）**
   - 新增 `is_antigravity_builtin_model()`，将概览、请求明细、热力图与 CLI 统计范围从仅 `gemini*` 扩展为 Antigravity 全部官方内置模型（`gemini*`、`claude*`、`gpt-oss*`），同时继续严格排除带 `/` 的第三方 BYOM 模型（如 `sevenai/*`、`anthropic/*`）；同步在 `_model_matches_quota_group()` 显式排除含 `/` 的模型防止第三方调用混入官方额度对账；

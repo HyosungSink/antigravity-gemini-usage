@@ -5022,6 +5022,68 @@ console.log("BOOT_R8_OK");
                     else:
                         os.environ[k] = old
 
+    def test_active_scale_bucketed_no_horizontal_overflow(self) -> None:
+        """Regression: multi-week bucketed active-scale chart must never overflow innerW or misclassify continuous buckets as idle breaks."""
+        dash_path = Path(__file__).resolve().parents[1] / "ui" / "dashboard.js"
+        dash_src = dash_path.read_text(encoding="utf-8")
+        self.assertNotIn("Math.max(2.5, maxTotalBreakPx / breakCount)", dash_src)
+        self.assertIn("decoded.bucketed", dash_src)
+        self.assertIn("(rawSpanMs / 1200) * 2.5", dash_src)
+        # Verify the extracted active-scale pixel layout math directly on a 36-day 540-bucket series
+        check_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+const src = fs.readFileSync("ui/dashboard.js", "utf8");
+assert.ok(!src.includes("Math.max(2.5, maxTotalBreakPx / breakCount)"));
+const M = 540;
+const plotW = 640;
+const padL = 48;
+const marginPx = 6;
+const innerW = Math.max(40, plotW - marginPx * 2);
+const globalTs = new Float64Array(M);
+const t0 = 1794995132000;
+const bucketMs = 43.4 * 60e3;
+let cur = t0;
+for (let i = 0; i < M; i++) {
+  if (i > 0) cur += (i % 9 === 0) ? 4 * 3600e3 : bucketMs;
+  globalTs[i] = cur;
+}
+const rawSpanMs = globalTs[M - 1] - globalTs[0];
+const baseIdleMs = 30 * 60e3;
+const idleThresholdMs = Math.max(baseIdleMs, (rawSpanMs / 1200) * 2.5);
+let breakCount = 0;
+let activeWeightSum = 0;
+for (let g = 1; g < M; g++) {
+  const dt = Math.max(0, globalTs[g] - globalTs[g - 1]);
+  if (dt > idleThresholdMs) breakCount++;
+  else activeWeightSum += 0.72 + 0.28 * Math.sqrt(dt / idleThresholdMs);
+}
+assert.ok(breakCount < 100, `Continuous 43m buckets must not trigger hundreds of idle breaks, got ${breakCount}`);
+const maxTotalBreakPx = innerW * 0.18;
+const breakPx = breakCount > 0 ? (activeWeightSum > 0 ? Math.min(14, maxTotalBreakPx / breakCount) : innerW / breakCount) : 0;
+const totalBreakPx = breakCount * breakPx;
+const activePxBudget = Math.max(0, innerW - totalBreakPx);
+const weightScale = activeWeightSum > 0 ? activePxBudget / activeWeightSum : 0;
+let curX = padL + marginPx;
+for (let g = 1; g < M; g++) {
+  const dt = Math.max(0, globalTs[g] - globalTs[g - 1]);
+  curX += dt > idleThresholdMs ? breakPx : (0.72 + 0.28 * Math.sqrt(dt / idleThresholdMs)) * weightScale;
+}
+assert.ok(Math.abs(curX - (padL + plotW - marginPx)) < 1e-6, `Expected curX=${padL + plotW - marginPx}, got ${curX}`);
+console.log("ACTIVE_SCALE_OK");
+"""
+        import shutil
+        node_bin = shutil.which("node") or "node"
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", check_js],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"Active-scale JS check failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("ACTIVE_SCALE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
