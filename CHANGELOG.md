@@ -6,6 +6,17 @@
 
 ## [1.1.0] - 2026-12-20 ~ 2026-12-24
 
+### 2026-12-24 · 第二轮全链路深度性能优化（对账提速 5×、稳态轮询 2.7ms、单模型筛选 3.2ms、零精度损失）
+- **对账引擎前缀和与零重复计算（`skills/antigravity-local-usage/scripts/gemini_usage.py`）**
+  - `build_reconciliation()` 在 `_get_family_index()` 内单遍预计算完成/起始时间戳与 `pref_tok / pref_out / pref_cost / pref_ck` 前缀和数组，新增 `O(log N)` `_s_fast_totals()`；默认 `include_intervals=False` 的 Pass 1 与 Pass 2 全量 `_append_sub()` 直接走前缀和汇总，窗口内每点累计费用 `pt_win_cost_by_id` 改用 `O(log N)` 前缀和查询，且 `cost_curve` 仅对降采样后留存的 `≤260` 点执行 `round()`，配合紧凑列表版 `_summarize_interval_records()` 将 858 快照多设备冷对账从 **677.5 ms 降至 132.0 ms（5.1× 提速）** 且与 `include_intervals=True` 逐比特一致；
+- **冷启动、多设备合并与零 `pathlib` 轮询减负**
+  - 新增 15 分钟 UTC 槽位本地时区与日期缓存（`_ensure_local_tz_slot_cache` / `_resolve_local_tz_slot`，跨 DST 与全部 IANA 时区精确），结合 `_decode_usage_shard_v2()` 整型快路径与模型/单价预解析，消除 29,600+ 次 `.astimezone()` 与 179,000+ 次 `_safe_int()` 调用；
+  - `_refresh_merged_view()` 将 `last_iso` 格式化从 14,770 次/启动降至每台设备 1 次（3 次），内联跨设备去重指纹、使用 C 级 `operator.itemgetter("ts")` 排序并将 `bounds_by_key` 压缩为单键 `(kind, dev)` 后置汇总；
+  - 修复 `UsageStore.load()` 增量无变化时误写 `self._serialized[key]["sig"]`（应为 `"s"`）导致冷启动缓存失效的隐蔽问题，并对仅 WAL 签名变动且记录无变化的缓存落盘增加 10 秒节流；`transcript_files()` 与 `_file_signature()` 全面改用纯字符串路径直检与 `os.stat`，`read_drive_traffic_summary()` 按 `(日志 stat, 当日日期, 本地时区)` 缓存 30 日事件聚合——冷启动从 **1,559.8 ms 降至 455.4 ms（3.4× 提速）**，稳态热轮询从 **45.0 ms 降至 2.7 ms（16.7× 提速）**；
+- **`__slots__` 融合聚合分桶与 `O(1)` 明细筛选**
+  - `_finalize_aggregate()` 引入轻量 `__slots__` 累加器 `_AggAcc` 替代 19 键字典哈希并在记录数 `> 4,000` 时与 14 元素紧凑列表分桶序列单遍融合（同步缓存末日/末模型/末会话），切 `today / 7d / 30d / 单设备` 首帧从 **86.8–210.5 ms 降至 2.8–53.9 ms（3.8×–31× 提速）**；
+  - `serialize_report()` 在单模型筛选时直接从 `data["models"]` `O(1)` 读取汇总并填满当前页即刻 `break`（**83.7 ms → 3.2 ms，26× 提速**），关键词搜索升级为单遍低基数元信息 + 会话缓存（**105.3 ms → 20.7 ms，5.1× 提速**）。
+
 ### 2026-12-24 · 全链路深度性能优化（常规轮询提速 40×+、对账轮询提速 100×+、零精度损失）
 - **活跃会话只读字节偏移增量尾读 + SQLite 增量步查询（`skills/antigravity-local-usage/scripts/gemini_usage.py`）**
   - 新增 `_parse_file_incremental()`，按 `(st_ino, offset, 64B 尾部指纹)` 安全续读活跃 `transcript_full.jsonl` 新增行（遇截断/轮转自动回退 byte-0 全量解析），并在 SQLite WAL 更新时仅增量查询新增/未解析/末尾 5 步元数据；若 WAL 仅写入非用量事件导致记录无实质变化，直接跳过下游去重与合并，常规轮询耗时从 ~950ms 降至 ~20ms（40×+ 提速）；

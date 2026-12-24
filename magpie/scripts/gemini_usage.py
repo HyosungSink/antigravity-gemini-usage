@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import json
 import math
+from operator import itemgetter
 import os
 from pathlib import Path
 import platform
@@ -304,8 +305,13 @@ _QUOTA_HISTORY_LOCK = threading.Lock()
 _QUOTA_HISTORY_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
 _DRIVE_SYNC_STATE_CACHE: tuple[tuple[str, int, int] | None, dict[str, Any] | None] = (None, None)
 _DRIVE_TRAFFIC_MEM_CACHE: tuple[tuple[str, int, int] | None, list[dict[str, Any]]] = (None, [])
+_DRIVE_TRAFFIC_AGG_CACHE: tuple[tuple[Any, ...] | None, dict[str, Any] | None] = (None, None)
 _PEER_DISK_STORAGE_CACHE: tuple[tuple[str, tuple[tuple[str, int, int], ...], str] | None, tuple[int, int, list[dict[str, Any]]]] = (None, (0, 0, []))
 _GDRIVE_BIN_CACHE: tuple[tuple[str | None, str, str] | None, float, tuple[str | None, str]] = (None, 0.0, (None, "missing"))
+_ITEMGET_TS = itemgetter("ts")
+_ITEMGET_0 = itemgetter(0)
+_LOCAL_TZ_SLOT_CACHE_SIG: tuple[Any, ...] | None = None
+_LOCAL_TZ_SLOT_CACHE: dict[int, tuple[Any, str]] = {}
 _ACTIVE_CHILDREN_LOCK = threading.RLock()
 _ACTIVE_CHILDREN: set[subprocess.Popen[str]] = set()
 _SIGNAL_HANDLERS_INSTALLED = False
@@ -1014,15 +1020,17 @@ def transcript_files() -> list[tuple[Path, str, str, str]]:
         scan_targets = [(Path(brain_override), "Antigravity", "app")]
     else:
         scan_targets = [(root / "brain", agent, kind) for root, agent, kind in _antigravity_roots()]
+    path_join = os.path.join
+    is_file = os.path.isfile
     for brain, agent, kind in scan_targets:
         try:
             with os.scandir(brain) as entries:
                 for entry in entries:
                     if not entry.is_dir():
                         continue
-                    file = Path(entry.path) / ".system_generated" / "logs" / "transcript_full.jsonl"
-                    if file.is_file():
-                        files.append((file, entry.name, agent, kind))
+                    fp = path_join(entry.path, ".system_generated", "logs", "transcript_full.jsonl")
+                    if is_file(fp):
+                        files.append((Path(fp), entry.name, agent, kind))
         except OSError:
             continue
     return files
@@ -1519,7 +1527,7 @@ def parse_file(file: Path, conversation: str, agent: str, kind: str) -> list[dic
     return records
 
 
-def _stat_pair(path: Path | None) -> tuple[int, int]:
+def _stat_pair(path: Path | str | None) -> tuple[int, int]:
     if path is None:
         return (0, 0)
     try:
@@ -1530,11 +1538,17 @@ def _stat_pair(path: Path | None) -> tuple[int, int]:
 
 
 def _file_signature(file: Path, conversation: str, kind: str) -> list[int]:
-    j_mtime, j_size = _stat_pair(file)
-    db = _conversation_db_path(file, conversation)
-    d_mtime, d_size = _stat_pair(db)
-    wal = Path(f"{db}-wal") if db is not None else None
-    w_mtime, w_size = _stat_pair(wal)
+    f_str = str(file)
+    j_mtime, j_size = _stat_pair(f_str)
+    # Fast string-based db path avoids 4x pathlib parse_parts / _make_child calls per file on every poll
+    parts = f_str.rsplit(os.sep, 5)
+    if len(parts) == 6 and parts[0]:
+        db_str: str | None = f"{parts[0]}{os.sep}conversations{os.sep}{conversation}.db"
+    else:
+        db_p = _conversation_db_path(file, conversation)
+        db_str = str(db_p) if db_p is not None else None
+    d_mtime, d_size = _stat_pair(db_str)
+    w_mtime, w_size = _stat_pair(f"{db_str}-wal") if db_str is not None else (0, 0)
     return [j_mtime, j_size, d_mtime, d_size, w_mtime, w_size]
 
 
@@ -3122,6 +3136,8 @@ def _append_drive_traffic_event(event: dict[str, Any]) -> None:
         pass
     finally:
         _DRIVE_TRAFFIC_MEM_CACHE = (None, [])
+        global _DRIVE_TRAFFIC_AGG_CACHE
+        _DRIVE_TRAFFIC_AGG_CACHE = (None, None)
 
 
 def _scan_peer_disk_storage(local_device_id: str = "") -> tuple[int, int, list[dict[str, Any]]]:
@@ -3270,15 +3286,36 @@ def _read_drive_traffic_brief(raw_state: dict[str, Any] | None = None) -> dict[s
     }
 
 
+def _ensure_local_tz_slot_cache() -> dict[int, tuple[Any, str]]:
+    """Return 15-minute UTC slot -> (local tzinfo, YYYY-MM-DD) cache, auto-cleared on local TZ change."""
+    global _LOCAL_TZ_SLOT_CACHE_SIG
+    tz_sig = _current_tz_sig()
+    if tz_sig != _LOCAL_TZ_SLOT_CACHE_SIG:
+        _LOCAL_TZ_SLOT_CACHE.clear()
+        _LOCAL_TZ_SLOT_CACHE_SIG = tz_sig
+    return _LOCAL_TZ_SLOT_CACHE
+
+
+def _resolve_local_tz_slot(slot: int, slot_cache: dict[int, tuple[Any, str]]) -> tuple[Any, str]:
+    base_dt = datetime.fromtimestamp(slot * 900, tz=timezone.utc).astimezone()
+    ent = (base_dt.tzinfo, base_dt.date().isoformat())
+    if len(slot_cache) >= 32768:
+        slot_cache.clear()
+    slot_cache[slot] = ent
+    return ent
+
+
 def read_drive_traffic_summary(
     raw_state: dict[str, Any] | None = None,
     now_ts: float | None = None,
     local_device_id: str = "",
 ) -> dict[str, Any]:
     """Build compact upload/download traffic analytics from local sync state & drive-traffic.jsonl."""
+    global _DRIVE_TRAFFIC_AGG_CACHE
     ts_now = time.time() if now_ts is None else now_ts
     state = raw_state if isinstance(raw_state, dict) else (_read_raw_drive_sync_state() or {})
     events = _read_drive_traffic_events()
+    traffic_cache_key = _DRIVE_TRAFFIC_MEM_CACHE[0]
     raw_totals = state.get("traffic_totals") if isinstance(state.get("traffic_totals"), dict) else {}
     last_stats = state.get("last_stats") if isinstance(state.get("last_stats"), dict) else {}
     last_sync_at = _safe_float(state.get("last_sync_at"), 0.0)
@@ -3322,67 +3359,149 @@ def read_drive_traffic_summary(
     d7_start = (today_day - timedelta(days=6)).isoformat()
     d30_start = (today_day - timedelta(days=29)).isoformat()
 
-    def _empty_win() -> dict[str, int]:
-        return {"up_b": 0, "up_raw_b": 0, "up_skip_b": 0, "dn_b": 0, "runs": 0, "ok_runs": 0, "up_n": 0, "up_skip_n": 0, "dn_n": 0, "api_calls": 0}
+    agg_key = (traffic_cache_key, today_str, _current_tz_sig()) if (not seeded and traffic_cache_key is not None) else None
+    cached_agg_key, cached_agg_val = _DRIVE_TRAFFIC_AGG_CACHE
+    if agg_key is not None and cached_agg_key == agg_key and cached_agg_val is not None:
+        win_today = dict(cached_agg_val["win_today"])
+        win_d7 = dict(cached_agg_val["win_d7"])
+        win_d30 = dict(cached_agg_val["win_d30"])
+        daily_list = [dict(d) for d in cached_agg_val["daily_list"]]
+        oldest_ev_ts = cached_agg_val["oldest_ev_ts"]
+        recent_out = [dict(r) for r in cached_agg_val["recent_out"]]
+    else:
+        def _empty_win() -> dict[str, int]:
+            return {"up_b": 0, "up_raw_b": 0, "up_skip_b": 0, "dn_b": 0, "runs": 0, "ok_runs": 0, "up_n": 0, "up_skip_n": 0, "dn_n": 0, "api_calls": 0}
 
-    win_today = _empty_win()
-    win_d7 = _empty_win()
-    win_d30 = _empty_win()
-    daily_map: dict[str, dict[str, Any]] = {}
-    oldest_ev_ts = 0.0
+        win_today = _empty_win()
+        win_d7 = _empty_win()
+        win_d30 = _empty_win()
+        daily_map: dict[str, dict[str, Any]] = {}
+        oldest_ev_ts = 0.0
+        slot_cache = _ensure_local_tz_slot_cache()
+        slot_get = slot_cache.get
 
-    for ev in events:
-        ev_ts = _safe_float(ev.get("ts"), 0.0)
-        if ev_ts > 0:
-            if oldest_ev_ts <= 0 or ev_ts < oldest_ev_ts:
-                oldest_ev_ts = ev_ts
-            try:
-                day_s = datetime.fromtimestamp(ev_ts).astimezone().date().isoformat()
-            except (OverflowError, OSError, ValueError):
+        for ev in events:
+            ev_ts = _safe_float(ev.get("ts"), 0.0)
+            if ev_ts > 0:
+                if oldest_ev_ts <= 0 or ev_ts < oldest_ev_ts:
+                    oldest_ev_ts = ev_ts
+                if 0.0 <= ev_ts < 4_102_444_800.0:
+                    slot = int(ev_ts) // 900
+                    ent = slot_get(slot)
+                    if ent is None:
+                        ent = _resolve_local_tz_slot(slot, slot_cache)
+                    day_s = ent[1]
+                else:
+                    try:
+                        day_s = datetime.fromtimestamp(ev_ts).astimezone().date().isoformat()
+                    except (OverflowError, OSError, ValueError):
+                        day_s = str(ev.get("day") or "")
+            else:
                 day_s = str(ev.get("day") or "")
-        else:
-            day_s = str(ev.get("day") or "")
-        if not day_s or day_s > today_str:
-            continue
-        up_b = max(0, _safe_int(ev.get("up_b")))
-        up_raw_b = max(0, _safe_int(ev.get("up_raw_b")))
-        up_skip_b = max(0, _safe_int(ev.get("up_skip_b")))
-        dn_b = max(0, _safe_int(ev.get("dn_b")))
-        up_n = max(0, _safe_int(ev.get("up_n")))
-        up_skip_n = max(0, _safe_int(ev.get("up_skip_n")))
-        dn_n = max(0, _safe_int(ev.get("dn_n")))
-        api_c = max(0, _safe_int(ev.get("api_calls")))
-        is_ok = 1 if str(ev.get("status") or "") == "ok" else 0
+            if not day_s or day_s > today_str:
+                continue
+            up_b = max(0, _safe_int(ev.get("up_b")))
+            up_raw_b = max(0, _safe_int(ev.get("up_raw_b")))
+            up_skip_b = max(0, _safe_int(ev.get("up_skip_b")))
+            dn_b = max(0, _safe_int(ev.get("dn_b")))
+            up_n = max(0, _safe_int(ev.get("up_n")))
+            up_skip_n = max(0, _safe_int(ev.get("up_skip_n")))
+            dn_n = max(0, _safe_int(ev.get("dn_n")))
+            api_c = max(0, _safe_int(ev.get("api_calls")))
+            is_ok = 1 if str(ev.get("status") or "") == "ok" else 0
 
-        def _acc(target: dict[str, Any]) -> None:
-            target["up_b"] += up_b
-            target["up_raw_b"] += up_raw_b
-            target["up_skip_b"] += up_skip_b
-            target["dn_b"] += dn_b
-            target["runs"] += 1
-            target["ok_runs"] += is_ok
-            target["up_n"] += up_n
-            target["up_skip_n"] += up_skip_n
-            target["dn_n"] += dn_n
-            target["api_calls"] += api_c
+            if day_s == today_str:
+                win_today["up_b"] += up_b
+                win_today["up_raw_b"] += up_raw_b
+                win_today["up_skip_b"] += up_skip_b
+                win_today["dn_b"] += dn_b
+                win_today["runs"] += 1
+                win_today["ok_runs"] += is_ok
+                win_today["up_n"] += up_n
+                win_today["up_skip_n"] += up_skip_n
+                win_today["dn_n"] += dn_n
+                win_today["api_calls"] += api_c
+            if d7_start <= day_s <= today_str:
+                win_d7["up_b"] += up_b
+                win_d7["up_raw_b"] += up_raw_b
+                win_d7["up_skip_b"] += up_skip_b
+                win_d7["dn_b"] += dn_b
+                win_d7["runs"] += 1
+                win_d7["ok_runs"] += is_ok
+                win_d7["up_n"] += up_n
+                win_d7["up_skip_n"] += up_skip_n
+                win_d7["dn_n"] += dn_n
+                win_d7["api_calls"] += api_c
+            if d30_start <= day_s <= today_str:
+                win_d30["up_b"] += up_b
+                win_d30["up_raw_b"] += up_raw_b
+                win_d30["up_skip_b"] += up_skip_b
+                win_d30["dn_b"] += dn_b
+                win_d30["runs"] += 1
+                win_d30["ok_runs"] += is_ok
+                win_d30["up_n"] += up_n
+                win_d30["up_skip_n"] += up_skip_n
+                win_d30["dn_n"] += dn_n
+                win_d30["api_calls"] += api_c
+                slot_d = daily_map.get(day_s)
+                if slot_d is None:
+                    slot_d = {"day": day_s, **_empty_win()}
+                    daily_map[day_s] = slot_d
+                slot_d["up_b"] += up_b
+                slot_d["up_raw_b"] += up_raw_b
+                slot_d["up_skip_b"] += up_skip_b
+                slot_d["dn_b"] += dn_b
+                slot_d["runs"] += 1
+                slot_d["ok_runs"] += is_ok
+                slot_d["up_n"] += up_n
+                slot_d["up_skip_n"] += up_skip_n
+                slot_d["dn_n"] += dn_n
+                slot_d["api_calls"] += api_c
 
-        if day_s == today_str:
-            _acc(win_today)
-        if d7_start <= day_s <= today_str:
-            _acc(win_d7)
-        if d30_start <= day_s <= today_str:
-            _acc(win_d30)
-            slot = daily_map.get(day_s)
-            if slot is None:
-                slot = {"day": day_s, **_empty_win()}
-                daily_map[day_s] = slot
-            _acc(slot)
+        # Dense 30-day calendar series (oldest -> newest) so frontend charts render continuous days cleanly
+        daily_list = []
+        for offset in range(29, -1, -1):
+            d_str = (today_day - timedelta(days=offset)).isoformat()
+            daily_list.append(daily_map.get(d_str) or {"day": d_str, **_empty_win()})
 
-    # Dense 30-day calendar series (oldest -> newest) so frontend charts render continuous days cleanly
-    daily_list: list[dict[str, Any]] = []
-    for offset in range(29, -1, -1):
-        d_str = (today_day - timedelta(days=offset)).isoformat()
-        daily_list.append(daily_map.get(d_str) or {"day": d_str, **_empty_win()})
+        recent_out = []
+        for ev in reversed(events[-30:]):
+            ev_files = ev.get("files") if isinstance(ev.get("files"), list) else []
+            up_n_val = max(0, _safe_int(ev.get("up_n")))
+            omitted_files = max(0, _safe_int(ev.get("files_omitted"), max(0, up_n_val - len(ev_files)))) if ev_files else 0
+            recent_out.append(
+                {
+                    "ts": round(_safe_float(ev.get("ts"), 0.0), 3),
+                    "iso": str(ev.get("iso") or ""),
+                    "day": str(ev.get("day") or ""),
+                    "status": str(ev.get("status") or ""),
+                    "reason": str(ev.get("reason") or ""),
+                    "trigger": str(ev.get("trigger") or "auto"),
+                    "dur_ms": max(0, _safe_int(ev.get("dur_ms"))),
+                    "api_calls": max(0, _safe_int(ev.get("api_calls"))),
+                    "up_n": up_n_val,
+                    "up_skip_n": max(0, _safe_int(ev.get("up_skip_n"))),
+                    "up_b": max(0, _safe_int(ev.get("up_b"))),
+                    "up_raw_b": max(0, _safe_int(ev.get("up_raw_b"))),
+                    "up_skip_b": max(0, _safe_int(ev.get("up_skip_b"))),
+                    "dn_n": max(0, _safe_int(ev.get("dn_n"))),
+                    "dn_b": max(0, _safe_int(ev.get("dn_b"))),
+                    "files": ev_files,
+                    "files_omitted": omitted_files,
+                }
+            )
+        if agg_key is not None:
+            _DRIVE_TRAFFIC_AGG_CACHE = (
+                agg_key,
+                {
+                    "win_today": dict(win_today),
+                    "win_d7": dict(win_d7),
+                    "win_d30": dict(win_d30),
+                    "daily_list": [dict(d) for d in daily_list],
+                    "oldest_ev_ts": oldest_ev_ts,
+                    "recent_out": [dict(r) for r in recent_out],
+                },
+            )
 
     # Local shard breakdown (current snapshot merged with cumulative per-shard upload stats)
     local_shards: list[dict[str, Any]] = []
@@ -3513,33 +3632,6 @@ def read_drive_traffic_summary(
         span_days_cal = 0.0
         avg_daily_up_b = 0
         est_monthly_up_b = 0
-
-    recent_out = []
-    for ev in reversed(events[-30:]):
-        ev_files = ev.get("files") if isinstance(ev.get("files"), list) else []
-        up_n_val = max(0, _safe_int(ev.get("up_n")))
-        omitted_files = max(0, _safe_int(ev.get("files_omitted"), max(0, up_n_val - len(ev_files)))) if ev_files else 0
-        recent_out.append(
-            {
-                "ts": round(_safe_float(ev.get("ts"), 0.0), 3),
-                "iso": str(ev.get("iso") or ""),
-                "day": str(ev.get("day") or ""),
-                "status": str(ev.get("status") or ""),
-                "reason": str(ev.get("reason") or ""),
-                "trigger": str(ev.get("trigger") or "auto"),
-                "dur_ms": max(0, _safe_int(ev.get("dur_ms"))),
-                "api_calls": max(0, _safe_int(ev.get("api_calls"))),
-                "up_n": up_n_val,
-                "up_skip_n": max(0, _safe_int(ev.get("up_skip_n"))),
-                "up_b": max(0, _safe_int(ev.get("up_b"))),
-                "up_raw_b": max(0, _safe_int(ev.get("up_raw_b"))),
-                "up_skip_b": max(0, _safe_int(ev.get("up_skip_b"))),
-                "dn_n": max(0, _safe_int(ev.get("dn_n"))),
-                "dn_b": max(0, _safe_int(ev.get("dn_b"))),
-                "files": ev_files,
-                "files_omitted": omitted_files,
-            }
-        )
 
     return {
         "omitted": False,
@@ -3932,74 +4024,150 @@ def _decode_usage_shard_v2(
     records: list[dict[str, Any]] = []
     append = records.append
     fromtimestamp = datetime.fromtimestamp
+    slot_cache = _ensure_local_tz_slot_cache()
+    slot_get = slot_cache.get
+    last_slot = -1
+    last_tz: Any = None
+    last_day = ""
+
+    ms_len = len(ms)
+    rms_len = len(rms)
+    spks_len = len(spks)
+    ags_len = len(ags)
+    ks_len = len(ks)
+    ms_strs = [str(x) for x in ms]
+    rms_strs = [str(x) for x in rms]
+    spks_strs = [str(x) for x in spks]
+    eff_strs = [extract_effort(rm) for rm in rms_strs]
+    resolved_model_cache: dict[tuple[int, int], tuple[str, tuple[float, float, float, float] | None]] = {}
+    prices = PRICES
+    safe_int = _safe_int
+    reconstruct_speed = _reconstruct_speed_fields
+
     pos = 0
     for grp in groups:
         if not isinstance(grp, list) or len(grp) < 5:
             continue
         cid = str(grp[0] or "")[:64]
-        ag_i = _safe_int(grp[1], 0)
-        k_i = _safe_int(grp[2], 0)
-        count = _safe_int(grp[3], 0)
-        t0 = _safe_int(grp[4], 0)
-        agent = str(ags[ag_i]) if 0 <= ag_i < len(ags) else "Antigravity"
-        kind = "cli" if (0 <= k_i < len(ks) and ks[k_i] == "cli") else "app"
+        g1, g2, g3, g4 = grp[1], grp[2], grp[3], grp[4]
+        ag_i = g1 if type(g1) is int else safe_int(g1, 0)
+        k_i = g2 if type(g2) is int else safe_int(g2, 0)
+        count = g3 if type(g3) is int else safe_int(g3, 0)
+        t0 = g4 if type(g4) is int else safe_int(g4, 0)
+        agent = str(ags[ag_i]) if 0 <= ag_i < ags_len else "Antigravity"
+        kind = "cli" if (0 <= k_i < ks_len and ks[k_i] == "cli") else "app"
         cur_t = t0
         cur_st = 0
         cur_cr = 0
-        for _ in range(max(0, count)):
+        for _ in range(count if count > 0 else 0):
             if pos >= total_n:
                 break
-            cur_t += max(0, _safe_int(dt_col[pos], 0))
-            cur_st += _safe_int(st_col[pos], 0)
-            cur_cr += _safe_int(cr_col[pos], 0)
+            v_dt = dt_col[pos]
+            dv = v_dt if type(v_dt) is int else safe_int(v_dt, 0)
+            if dv > 0:
+                cur_t += dv
+            v_st = st_col[pos]
+            cur_st += v_st if type(v_st) is int else safe_int(v_st, 0)
+            v_cr = cr_col[pos]
+            cur_cr += v_cr if type(v_cr) is int else safe_int(v_cr, 0)
             ts = cur_t / ts_div
             if ts <= 0:
                 pos += 1
                 continue
-            try:
-                at = fromtimestamp(ts).astimezone()
-            except (OverflowError, OSError, ValueError):
-                pos += 1
-                continue
-            mi = _safe_int(m_col[pos], 0)
-            rmi = _safe_int(rm_col[pos], 0)
-            spki = _safe_int(spk_col[pos], 0)
-            raw_model = str(rms[rmi]) if 0 <= rmi < len(rms) else ""
-            model = _resolve_synced_model(str(ms[mi]) if 0 <= mi < len(ms) else "", raw_model)
-            inp = max(0, _safe_int(in_col[pos], 0))
-            out = max(0, _safe_int(out_col[pos], 0))
-            th_enc = _safe_int(th_col[pos], -1)
+            if ts < 4_102_444_800.0:
+                slot = int(ts) // 900
+                if slot == last_slot:
+                    at = fromtimestamp(ts, last_tz)
+                    day_s = last_day
+                else:
+                    ent = slot_get(slot)
+                    if ent is None:
+                        ent = _resolve_local_tz_slot(slot, slot_cache)
+                    last_slot = slot
+                    last_tz, last_day = ent
+                    at = fromtimestamp(ts, last_tz)
+                    day_s = last_day
+            else:
+                try:
+                    at = fromtimestamp(ts).astimezone()
+                    day_s = at.date().isoformat()
+                except (OverflowError, OSError, ValueError):
+                    pos += 1
+                    continue
+
+            v_mi = m_col[pos]
+            mi = v_mi if type(v_mi) is int else safe_int(v_mi, 0)
+            v_rmi = rm_col[pos]
+            rmi = v_rmi if type(v_rmi) is int else safe_int(v_rmi, 0)
+            v_spki = spk_col[pos]
+            spki = v_spki if type(v_spki) is int else safe_int(v_spki, 0)
+
+            raw_model = rms_strs[rmi] if 0 <= rmi < rms_len else ""
+            effort = eff_strs[rmi] if 0 <= rmi < rms_len else ""
+            mk = (mi, rmi)
+            mc = resolved_model_cache.get(mk)
+            if mc is None:
+                m_res = _resolve_synced_model(ms_strs[mi] if 0 <= mi < ms_len else "", raw_model)
+                p = prices.get(m_res) or prices.get(normalize_model(m_res))
+                pt = (p["input"], p["output"], p["cache_read"], p["cache_write"]) if p else None
+                mc = (m_res, pt)
+                resolved_model_cache[mk] = mc
+            model, pt = mc
+
+            v_in = in_col[pos]
+            inp = v_in if type(v_in) is int else safe_int(v_in, 0)
+            if inp < 0:
+                inp = 0
+            v_out = out_col[pos]
+            out = v_out if type(v_out) is int else safe_int(v_out, 0)
+            if out < 0:
+                out = 0
+            v_th = th_col[pos]
+            th_enc = v_th if type(v_th) is int else safe_int(v_th, -1)
             if th_enc < 0:
                 th = 0
                 an = 0
             else:
-                th = min(out, th_enc)
-                an = max(0, out - th)
-            cr = max(0, cur_cr)
-            cw = max(0, _safe_int(cw_col[pos], 0))
-            ttft = max(0, _safe_int(ttft_col[pos], 0))
-            dur = max(0, _safe_int(dur_col[pos], 0))
-            spk = str(spks[spki]) if 0 <= spki < len(spks) else ""
-            sp, spo, is_e2e = _reconstruct_speed_fields(out, ttft, dur, th, an, spk)
+                th = out if th_enc > out else th_enc
+                an = out - th if out > th else 0
+            cr = cur_cr if cur_cr > 0 else 0
+            v_cw = cw_col[pos]
+            cw = v_cw if type(v_cw) is int else safe_int(v_cw, 0)
+            if cw < 0:
+                cw = 0
+            v_ttft = ttft_col[pos]
+            ttft = v_ttft if type(v_ttft) is int else safe_int(v_ttft, 0)
+            if ttft < 0:
+                ttft = 0
+            v_dur = dur_col[pos]
+            dur = v_dur if type(v_dur) is int else safe_int(v_dur, 0)
+            if dur < 0:
+                dur = 0
+            spk = spks_strs[spki] if 0 <= spki < spks_len else ""
+            if (out > 0 and dur > 0) or spk:
+                sp, spo, is_e2e = reconstruct_speed(out, ttft, dur, th, an, spk)
+            else:
+                sp, spo, is_e2e = 0.0, 0, False
+            cost = (inp * pt[0] + out * pt[1] + cr * pt[2] + cw * pt[3]) * 1e-6 if pt is not None else None
             append(
                 {
                     "time": at,
                     "ts": ts,
-                    "day": at.date().isoformat(),
+                    "day": day_s,
                     "agent": agent,
                     "kind": kind,
                     "conversation": cid,
                     "step": cur_st if cur_st >= 0 else None,
                     "model": model,
                     "raw_model": raw_model,
-                    "effort": extract_effort(raw_model),
+                    "effort": effort,
                     "input": inp,
                     "output": out,
                     "thinking_tokens": th,
                     "answer_tokens": an,
                     "cache_read": cr,
                     "cache_write": cw,
-                    "cost": record_cost(model, inp, out, cr, cw),
+                    "cost": cost,
                     "ttft_ms": ttft,
                     "duration_ms": dur,
                     "speed": sp,
@@ -4985,9 +5153,17 @@ def _summarize_interval_records(
     total_cache_write = 0
     total_cost = 0.0
     cost_known = 0
-    by_dev: dict[str, dict[str, Any]] = {}
-    by_model: dict[str, dict[str, Any]] = {}
+    # Compact lists: dev -> [did, name, is_local, req, tok, out, cost]; model -> [m, req, tok, out, cost]
+    by_dev: dict[str, list[Any]] = {}
+    by_model: dict[str, list[Any]] = {}
+    by_dev_get = by_dev.get
+    by_model_get = by_model.get
     dev_names = device_names or {}
+    dev_names_get = dev_names.get
+    last_did = ""
+    last_de: list[Any] | None = None
+    last_m = ""
+    last_me: list[Any] | None = None
 
     for r in recs:
         inp = r["input"] or 0
@@ -5012,36 +5188,44 @@ def _summarize_interval_records(
         total_tokens += tok
 
         did = r.get("device_id") or local_device_id
-        de = by_dev.get(did)
-        if de is None:
-            de = {
-                "device_id": did,
-                "device_name": str(dev_names.get(did) or r.get("device_name") or did),
-                "is_local": did == local_device_id,
-                "requests": 0,
-                "tokens": 0,
-                "output": 0,
-                "cost": 0.0,
-            }
-            by_dev[did] = de
-        de["requests"] += 1
-        de["tokens"] += tok
-        de["output"] += out
-        de["cost"] += c_val
+        if did != last_did:
+            de = by_dev_get(did)
+            if de is None:
+                de = [did, str(dev_names_get(did) or r.get("device_name") or did), did == local_device_id, 0, 0, 0, 0.0]
+                by_dev[did] = de
+            last_did = did
+            last_de = de
+        assert last_de is not None
+        last_de[3] += 1
+        last_de[4] += tok
+        last_de[5] += out
+        last_de[6] += c_val
 
-        me = by_model.get(m)
-        if me is None:
-            me = {"model": m, "requests": 0, "tokens": 0, "output": 0, "cost": 0.0}
-            by_model[m] = me
-        me["requests"] += 1
-        me["tokens"] += tok
-        me["output"] += out
-        me["cost"] += c_val
+        if m != last_m:
+            me = by_model_get(m)
+            if me is None:
+                me = [m, 0, 0, 0, 0.0]
+                by_model[m] = me
+            last_m = m
+            last_me = me
+        assert last_me is not None
+        last_me[1] += 1
+        last_me[2] += tok
+        last_me[3] += out
+        last_me[4] += c_val
 
     req_count = len(recs)
     dev_list = sorted(
         (
-            {**v, "cost": round(v["cost"], 4)}
+            {
+                "device_id": v[0],
+                "device_name": v[1],
+                "is_local": v[2],
+                "requests": v[3],
+                "tokens": v[4],
+                "output": v[5],
+                "cost": round(v[6], 4),
+            }
             for v in by_dev.values()
         ),
         key=lambda x: (x["cost"], x["tokens"], x["requests"]),
@@ -5049,7 +5233,13 @@ def _summarize_interval_records(
     )
     model_list = sorted(
         (
-            {**v, "cost": round(v["cost"], 4)}
+            {
+                "model": v[0],
+                "requests": v[1],
+                "tokens": v[2],
+                "output": v[3],
+                "cost": round(v[4], 4),
+            }
             for v in by_model.values()
         ),
         key=lambda x: (x["tokens"], x["cost"], x["requests"]),
@@ -5213,60 +5403,72 @@ def build_reconciliation(
                 }
             )
 
-    # Pre-index merged records per group_key sorted by effective completion timestamp for O(log N) range & quiet queries
-    family_recs_cache: dict[str, tuple[list[dict[str, Any]], list[float], list[float]]] = {}
+    # Pre-index merged records per group_key sorted by effective completion timestamp for O(log N) range,
+    # quiet, and prefix-sum aggregate queries (eliminates thousands of O(K) interval scans).
+    family_recs_cache: dict[
+        str,
+        tuple[list[dict[str, Any]], list[float], list[float], list[float], list[float], list[int], list[int], list[float], list[int]],
+    ] = {}
 
-    def _get_family_index(group_key: str) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+    def _get_family_index(
+        group_key: str,
+    ) -> tuple[list[dict[str, Any]], list[float], list[float], list[float], list[float], list[int], list[int], list[float], list[int]]:
         cached = family_recs_cache.get(group_key)
         if cached is not None:
             return cached
-        filtered = [r for r in all_merged_sorted if _model_matches_quota_group(str(r.get("model") or ""), group_key)]
-        filtered.sort(key=_record_effective_ts)
-        ts_arr = [_record_effective_ts(r) for r in filtered]
-        n = len(filtered)
+        pairs: list[tuple[float, float, dict[str, Any]]] = []
+        p_append = pairs.append
+        match_fn = _model_matches_quota_group
+        for r in all_merged_sorted:
+            m_r = r.get("model") or ""
+            if match_fn(m_r, group_key):
+                ts_r = float(r.get("ts") or 0)
+                dur_r = int(r.get("duration_ms") or 0)
+                p_append((ts_r + (dur_r / 1000.0) if dur_r > 0 else ts_r, ts_r, r))
+        pairs.sort(key=_ITEMGET_0)
+        n = len(pairs)
+        filtered = [p[2] for p in pairs]
+        ts_arr = [p[0] for p in pairs]
+        start_ts_arr = [p[1] for p in pairs]
         suffix_min_start = [0.0] * n
         running_min = float("inf")
         for idx_r in range(n - 1, -1, -1):
-            st_r = float(filtered[idx_r].get("ts") or 0)
+            st_r = start_ts_arr[idx_r]
             if st_r < running_min:
                 running_min = st_r
             suffix_min_start[idx_r] = running_min
-        family_recs_cache[group_key] = (filtered, ts_arr, suffix_min_start)
-        return filtered, ts_arr, suffix_min_start
-
-    def _slice_records(group_key: str, start_ts_excl: float, end_ts_incl: float) -> list[dict[str, Any]]:
-        if end_ts_incl <= start_ts_excl:
-            return []
-        recs, ts_arr, _ = _get_family_index(group_key)
-        if not recs:
-            return []
-        lo = bisect_left(ts_arr, start_ts_excl + 1e-6)
-        hi = bisect_left(ts_arr, end_ts_incl + 1e-6)
-        return recs[lo:hi]
-
-    def _has_records(group_key: str, start_ts_excl: float, end_ts_incl: float) -> bool:
-        if end_ts_incl <= start_ts_excl:
-            return False
-        recs, ts_arr, _ = _get_family_index(group_key)
-        if not recs:
-            return False
-        lo = bisect_left(ts_arr, start_ts_excl + 1e-6)
-        hi = bisect_left(ts_arr, end_ts_incl + 1e-6)
-        return hi > lo
-
-    def _inspect_quiet_at(group_key: str, ts: float) -> tuple[bool, bool, float | None, float | None]:
-        """Return (is_quiet, in_flight, idle_before_sec, idle_after_sec) at timestamp ts."""
-        recs, ts_arr, suffix_min_start = _get_family_index(group_key)
-        if not recs:
-            return True, False, None, None
-        next_idx = bisect_right(ts_arr, ts)
-        prev_idx = next_idx - 1
-        idle_before = max(0.0, ts - ts_arr[prev_idx]) if prev_idx >= 0 else None
-        next_start = suffix_min_start[next_idx] if next_idx < len(recs) else None
-        in_flight = bool(next_start is not None and next_start <= ts)
-        idle_after = (0.0 if in_flight else (next_start - ts)) if next_start is not None else None
-        is_quiet = (not in_flight) and (idle_before is None or idle_before >= eff_settle_sec)
-        return is_quiet, in_flight, idle_before, idle_after
+        costs_arr = [0.0] * n
+        pref_tok = [0] * (n + 1)
+        pref_out = [0] * (n + 1)
+        pref_cost = [0.0] * (n + 1)
+        pref_ck = [0] * (n + 1)
+        acc_tok = 0
+        acc_out = 0
+        acc_cost = 0.0
+        acc_ck = 0
+        for idx_r, r in enumerate(filtered):
+            inp = r["input"] or 0
+            out = r["output"] or 0
+            cr = r["cache_read"] or 0
+            cw = r["cache_write"] or 0
+            c = r.get("cost")
+            if c is None:
+                c = record_cost(r["model"] or "unknown", inp, out, cr, cw)
+            if c is not None:
+                c_val = float(c)
+                costs_arr[idx_r] = c_val
+                acc_cost += c_val
+                acc_ck += 1
+            acc_tok += inp + out + cr + cw
+            acc_out += out
+            nxt = idx_r + 1
+            pref_tok[nxt] = acc_tok
+            pref_out[nxt] = acc_out
+            pref_cost[nxt] = acc_cost
+            pref_ck[nxt] = acc_ck
+        res = (filtered, ts_arr, start_ts_arr, suffix_min_start, costs_arr, pref_tok, pref_out, pref_cost, pref_ck)
+        family_recs_cache[group_key] = res
+        return res
 
     def _pending_peers_at(ts: float) -> list[str]:
         if not eff_peer_watermarks:
@@ -5394,16 +5596,20 @@ def build_reconciliation(
             continue
 
         # Hoist family record index ONCE per series instead of looking it up 14k+ times in inner loops
-        s_recs, s_ts_arr, s_suffix_min = _get_family_index(g_key)
+        s_recs, s_ts_arr, s_start_ts, s_suffix_min, s_costs, s_pref_tok, s_pref_out, s_pref_cost, s_pref_ck = _get_family_index(g_key)
         s_has_any = bool(s_recs)
         s_len = len(s_recs)
 
-        def _s_slice(start_ts_excl: float, end_ts_incl: float) -> list[dict[str, Any]]:
+        def _s_range(start_ts_excl: float, end_ts_incl: float) -> tuple[int, int]:
             if not s_has_any or end_ts_incl <= start_ts_excl:
-                return []
+                return 0, 0
             lo = bisect_left(s_ts_arr, start_ts_excl + 1e-6)
             hi = bisect_left(s_ts_arr, end_ts_incl + 1e-6)
-            return s_recs[lo:hi]
+            return (lo, hi) if hi > lo else (0, 0)
+
+        def _s_slice(start_ts_excl: float, end_ts_incl: float) -> list[dict[str, Any]]:
+            lo, hi = _s_range(start_ts_excl, end_ts_incl)
+            return s_recs[lo:hi] if hi > lo else []
 
         def _s_has(start_ts_excl: float, end_ts_incl: float) -> bool:
             if not s_has_any or end_ts_incl <= start_ts_excl:
@@ -5411,6 +5617,21 @@ def build_reconciliation(
             lo = bisect_left(s_ts_arr, start_ts_excl + 1e-6)
             hi = bisect_left(s_ts_arr, end_ts_incl + 1e-6)
             return hi > lo
+
+        def _s_fast_totals(start_ts_excl: float, end_ts_incl: float) -> tuple[int, int, int, int, int, float, int]:
+            """O(log N) exact (lo, hi, req_count, tokens, output, cost_sum, cost_known) via prefix sums."""
+            lo, hi = _s_range(start_ts_excl, end_ts_incl)
+            if hi <= lo:
+                return 0, 0, 0, 0, 0, 0.0, 0
+            return (
+                lo,
+                hi,
+                hi - lo,
+                s_pref_tok[hi] - s_pref_tok[lo],
+                s_pref_out[hi] - s_pref_out[lo],
+                s_pref_cost[hi] - s_pref_cost[lo],
+                s_pref_ck[hi] - s_pref_ck[lo],
+            )
 
         def _s_quiet(ts: float) -> tuple[bool, bool, float | None, float | None]:
             if not s_has_any:
@@ -5625,7 +5846,23 @@ def build_reconciliation(
 
         # Pass 1: Build raw snapshot-to-snapshot intervals on denoised windows, lifting `plateau_anchor`
         # back up after genuine upward rebounds so Pass 1 never gets pinned at a transient dip low.
+        # When `include_intervals=False` (default), accumulate exact KPI totals via O(log N) prefix sums
+        # without calling `_summarize_interval_records` or allocating interval dicts!
         intervals: list[dict[str, Any]] = []
+        p1_drop_cnt = 0
+        p1_matched_cnt = 0
+        p1_unacc_cnt = 0
+        p1_reset_cnt = 0
+        p1_total_drop_pct = 0.0
+        p1_matched_drop_pct = 0.0
+        p1_priced_drop_pct = 0.0
+        p1_unacc_drop_pct = 0.0
+        p1_rec_reqs = 0
+        p1_rec_toks = 0
+        p1_rec_out = 0
+        p1_rec_cost = 0.0
+        p1_rec_priced_cost = 0.0
+
         for win in windows:
             w_clean = [wp for wp in win["pts"] if id(wp) not in idle_jitter_ids]
             if w_clean:
@@ -5636,34 +5873,53 @@ def build_reconciliation(
                     drop_frac = plateau_anchor["r"] - curr["r"]
                     if drop_frac >= QUOTA_DELTA_MIN and curr["ts"] > plateau_anchor["ts"]:
                         drop_pct = round(drop_frac * 100, 2)
-                        matched_recs = _s_slice(plateau_anchor["ts"], curr["ts"])
-                        disp_start = plateau_anchor
-                        if matched_recs and len(plateau_points) > 1:
-                            first_call_ts = min(float(r.get("ts") or 0) for r in matched_recs)
-                            for pp in plateau_points:
-                                if pp["ts"] < first_call_ts:
-                                    disp_start = pp
-                                else:
-                                    break
-                        elif not matched_recs and len(plateau_points) > 1:
-                            disp_start = plateau_points[-1]
-                        summary = _summarize_interval_records(matched_recs, local_device_id, drop_pct, device_names=dev_name_map)
-                        intervals.append(
-                            {
-                                "kind": "drop",
-                                "start_ts": round(disp_start["ts"], 3),
-                                "end_ts": round(curr["ts"], 3),
-                                "start_iso": disp_start["iso"],
-                                "end_iso": curr["iso"],
-                                "from_pct": round(plateau_anchor["r"] * 100, 1),
-                                "to_pct": round(curr["r"] * 100, 1),
-                                "from_pct_exact": round(plateau_anchor["r"] * 100, 2),
-                                "to_pct_exact": round(curr["r"] * 100, 2),
-                                "drop_pct": drop_pct,
-                                "sampled_by": curr["device_name"],
-                                **summary,
-                            }
-                        )
+                        if include_intervals:
+                            matched_recs = _s_slice(plateau_anchor["ts"], curr["ts"])
+                            disp_start = plateau_anchor
+                            if matched_recs and len(plateau_points) > 1:
+                                first_call_ts = min(float(r.get("ts") or 0) for r in matched_recs)
+                                for pp in plateau_points:
+                                    if pp["ts"] < first_call_ts:
+                                        disp_start = pp
+                                    else:
+                                        break
+                            elif not matched_recs and len(plateau_points) > 1:
+                                disp_start = plateau_points[-1]
+                            summary = _summarize_interval_records(matched_recs, local_device_id, drop_pct, device_names=dev_name_map)
+                            intervals.append(
+                                {
+                                    "kind": "drop",
+                                    "start_ts": round(disp_start["ts"], 3),
+                                    "end_ts": round(curr["ts"], 3),
+                                    "start_iso": disp_start["iso"],
+                                    "end_iso": curr["iso"],
+                                    "from_pct": round(plateau_anchor["r"] * 100, 1),
+                                    "to_pct": round(curr["r"] * 100, 1),
+                                    "from_pct_exact": round(plateau_anchor["r"] * 100, 2),
+                                    "to_pct_exact": round(curr["r"] * 100, 2),
+                                    "drop_pct": drop_pct,
+                                    "sampled_by": curr["device_name"],
+                                    **summary,
+                                }
+                            )
+                        else:
+                            _lo, _hi, f_req, f_tok, f_out, f_cost, f_ck = _s_fast_totals(plateau_anchor["ts"], curr["ts"])
+                            p1_drop_cnt += 1
+                            p1_total_drop_pct += drop_pct
+                            if f_req > 0:
+                                iv_cost_r = round(f_cost, 4)
+                                p1_matched_cnt += 1
+                                p1_matched_drop_pct += drop_pct
+                                p1_rec_reqs += f_req
+                                p1_rec_toks += f_tok
+                                p1_rec_out += f_out
+                                p1_rec_cost += iv_cost_r
+                                if f_ck == f_req:
+                                    p1_priced_drop_pct += drop_pct
+                                    p1_rec_priced_cost += iv_cost_r
+                            else:
+                                p1_unacc_cnt += 1
+                                p1_unacc_drop_pct += drop_pct
                         plateau_anchor = curr
                         plateau_points = [curr]
                     elif (curr["r"] - plateau_anchor["r"]) >= QUOTA_DELTA_MIN:
@@ -5673,13 +5929,16 @@ def build_reconciliation(
                     else:
                         plateau_points.append(curr)
             if win["reset_after"] is not None:
-                intervals.append(dict(win["reset_after"]))
+                if include_intervals:
+                    intervals.append(dict(win["reset_after"]))
+                else:
+                    p1_reset_cnt += 1
 
         # Pass 2: Annotate anchor states per snapshot & build idle-bracketed calibration episodes
         episodes: list[dict[str, Any]] = []
         pt_anchor_by_id: dict[int, str] = {}
         pt_win_cost_by_id: dict[int, float] = {}
-        cost_curve_raw: list[list[Any]] = []
+        cost_curve_raw: list[tuple[float, float, int]] = []
 
         for w_idx, win in enumerate(windows):
             w_pts = [wp for wp in win["pts"] if id(wp) not in idle_jitter_ids]
@@ -5743,32 +6002,32 @@ def build_reconciliation(
                 if s_ts_arr and s_ts_arr[-1] > seg_end_ts:
                     seg_end_ts = s_ts_arr[-1]
             seg_end_ts = max(seg_end_ts, w_pts[-1]["ts"])
-            seg_recs = _s_slice(seg_start_ts, seg_end_ts)
+            lo_seg, hi_seg = _s_range(seg_start_ts, seg_end_ts)
+            base_cost = s_pref_cost[lo_seg] if hi_seg > lo_seg else 0.0
             seg_cum = 0.0
             seg_last_t = seg_start_ts
-            cost_curve_raw.append([round(seg_start_ts * 1000), 0.0, w_idx])
-            seg_rec_eff: list[float] = []
-            seg_rec_cum: list[float] = []
-            for r in seg_recs:
-                c_start = max(seg_start_ts, float(r.get("ts") or 0))
-                c_end = _record_effective_ts(r)
+            cc_append = cost_curve_raw.append
+            # Store raw float tuples during scan; round only the <=260 surviving points after downsampling!
+            cc_append((seg_start_ts, 0.0, w_idx))
+            for idx_seg in range(lo_seg, hi_seg):
+                r_ts = s_start_ts[idx_seg]
+                c_start = r_ts if r_ts > seg_start_ts else seg_start_ts
+                c_end = s_ts_arr[idx_seg]
                 if c_start - seg_last_t >= 120.0:
-                    cost_curve_raw.append([round(c_start * 1000), round(seg_cum, 4), w_idx])
-                c_val = float(r["cost"]) if r.get("cost") is not None else 0.0
-                seg_cum += c_val
-                cost_curve_raw.append([round(c_end * 1000), round(seg_cum, 4), w_idx])
-                seg_rec_eff.append(c_end)
-                seg_rec_cum.append(seg_cum)
+                    cc_append((c_start, seg_cum, w_idx))
+                seg_cum += s_costs[idx_seg]
+                cc_append((c_end, seg_cum, w_idx))
                 seg_last_t = c_end
             if seg_end_ts > seg_last_t + 1.0:
-                cost_curve_raw.append([round(seg_end_ts * 1000), round(seg_cum, 4), w_idx])
+                cc_append((seg_end_ts, seg_cum, w_idx))
 
+            # O(log N) exact window-local cost per snapshot via prefix sums (eliminates seg_rec_eff/cum arrays!)
             for wp in w_pts:
-                if wp.get("is_reset_origin"):
+                if wp.get("is_reset_origin") or hi_seg <= lo_seg:
                     pt_win_cost_by_id[id(wp)] = 0.0
                     continue
-                pos = bisect_right(seg_rec_eff, wp["ts"]) - 1
-                pt_win_cost_by_id[id(wp)] = round(seg_rec_cum[pos], 4) if pos >= 0 else 0.0
+                pos = bisect_right(s_ts_arr, wp["ts"], lo_seg, hi_seg)
+                pt_win_cost_by_id[id(wp)] = round(s_pref_cost[pos] - base_cost, 4) if pos > lo_seg else 0.0
 
             def _emit_episode(
                 start_idx: int,
@@ -5794,20 +6053,21 @@ def build_reconciliation(
                 sub_plateau = [sp]
 
                 def _append_sub(sub_cur: dict[str, Any], delta_r: float) -> None:
-                    sub_recs = _s_slice(sub_anchor["ts"], sub_cur["ts"])
+                    sub_lo, sub_hi, sub_req, sub_tok, _sub_out, sub_cost_raw, sub_ck = _s_fast_totals(sub_anchor["ts"], sub_cur["ts"])
                     sub_disp_start = sub_anchor
-                    if sub_recs and len(sub_plateau) > 1:
-                        first_call_ts = min(float(r.get("ts") or 0) for r in sub_recs)
+                    if sub_req > 0 and len(sub_plateau) > 1:
+                        first_call_ts = min(s_start_ts[sub_lo:sub_hi])
                         for pp in sub_plateau:
                             if pp["ts"] < first_call_ts:
                                 sub_disp_start = pp
                             else:
                                 break
-                    elif not sub_recs and len(sub_plateau) > 1:
+                    elif sub_req == 0 and len(sub_plateau) > 1:
                         sub_disp_start = sub_plateau[-1]
+                    sub_cost_r = round(sub_cost_raw, 4) if sub_req > 0 else 0.0
                     if delta_r <= 0:
                         sub_drop = round((-delta_r) * 100, 2) + 0.0
-                        sub_sum = _summarize_interval_records(sub_recs, local_device_id, sub_drop, device_names=dev_name_map)
+                        sub_cpp = round(sub_cost_raw / sub_drop, 4) if (sub_drop > 0 and sub_req > 0 and sub_ck == sub_req) else None
                         subs.append(
                             {
                                 "kind": "drop",
@@ -5820,17 +6080,16 @@ def build_reconciliation(
                                 "from_pct_exact": round(sub_anchor["r"] * 100, 2),
                                 "to_pct_exact": round(sub_cur["r"] * 100, 2),
                                 "drop_pct": sub_drop,
-                                "requests": sub_sum["requests"],
-                                "tokens": sub_sum["tokens"],
-                                "cost": sub_sum["cost"],
-                                "cost_per_pct": sub_sum["cost_per_pct"],
-                                "status": sub_sum["status"],
+                                "requests": sub_req,
+                                "tokens": sub_tok,
+                                "cost": sub_cost_r,
+                                "cost_per_pct": sub_cpp,
+                                "status": "matched" if sub_req > 0 else "unaccounted",
                                 "sampled_by": sub_cur["device_name"],
                             }
                         )
                     else:
                         sub_gain = round(delta_r * 100, 2) + 0.0
-                        sub_sum = _summarize_interval_records(sub_recs, local_device_id, 0.0, device_names=dev_name_map)
                         subs.append(
                             {
                                 "kind": "rebound",
@@ -5843,9 +6102,9 @@ def build_reconciliation(
                                 "from_pct_exact": round(sub_anchor["r"] * 100, 2),
                                 "to_pct_exact": round(sub_cur["r"] * 100, 2),
                                 "drop_pct": (-sub_gain) if sub_gain > 0 else 0.0,
-                                "requests": sub_sum["requests"],
-                                "tokens": sub_sum["tokens"],
-                                "cost": sub_sum["cost"],
+                                "requests": sub_req,
+                                "tokens": sub_tok,
+                                "cost": sub_cost_r,
                                 "cost_per_pct": None,
                                 "status": "rebound",
                                 "sampled_by": sub_cur["device_name"],
@@ -6059,8 +6318,7 @@ def build_reconciliation(
             busy: list[tuple[float, float]] = []
             lo_q = bisect_left(f_eff, t_min_s - eff_settle_sec)
             for idx_q in range(lo_q, len(f_recs)):
-                r_q = f_recs[idx_q]
-                st_q = float(r_q.get("ts") or 0)
+                st_q = s_start_ts[idx_q]
                 en_q = f_eff[idx_q]
                 if st_q > t_max_s:
                     # Keep checking only if earlier start could exist? f_eff is sorted by end, so st_q might dip slightly; check bound
@@ -6126,22 +6384,40 @@ def build_reconciliation(
             "models": [],
         }
 
-        drop_intervals = [iv for iv in intervals if iv["kind"] == "drop"]
-        matched_drops = [iv for iv in drop_intervals if iv["status"] == "matched"]
-        unaccounted_drops = [iv for iv in drop_intervals if iv["status"] == "unaccounted"]
-        reset_events = [iv for iv in intervals if iv["kind"] == "reset"]
-        total_unaccounted += len(unaccounted_drops)
-
-        total_drop_pct = round(sum(iv["drop_pct"] for iv in drop_intervals), 2)
-        matched_drop_pct = round(sum(iv["drop_pct"] for iv in matched_drops), 2)
-        priced_matched_drops = [iv for iv in matched_drops if iv["requests"] > 0 and iv.get("cost_known", 0) == iv["requests"]]
-        priced_drop_pct = round(sum(iv["drop_pct"] for iv in priced_matched_drops), 2)
-        unaccounted_drop_pct = round(sum(iv["drop_pct"] for iv in unaccounted_drops), 2)
-        rec_requests = sum(iv["requests"] for iv in matched_drops)
-        rec_tokens = sum(iv["tokens"] for iv in matched_drops)
-        rec_output = sum(iv["output"] for iv in matched_drops)
-        rec_cost = round(sum(iv["cost"] for iv in matched_drops), 4)
-        rec_priced_cost = round(sum(iv["cost"] for iv in priced_matched_drops), 4)
+        if include_intervals:
+            drop_intervals = [iv for iv in intervals if iv["kind"] == "drop"]
+            matched_drops = [iv for iv in drop_intervals if iv["status"] == "matched"]
+            unaccounted_drops = [iv for iv in drop_intervals if iv["status"] == "unaccounted"]
+            reset_events = [iv for iv in intervals if iv["kind"] == "reset"]
+            interval_count = len(drop_intervals)
+            matched_count = len(matched_drops)
+            unaccounted_count = len(unaccounted_drops)
+            reset_count = len(reset_events)
+            total_drop_pct = round(sum(iv["drop_pct"] for iv in drop_intervals), 2)
+            matched_drop_pct = round(sum(iv["drop_pct"] for iv in matched_drops), 2)
+            priced_matched_drops = [iv for iv in matched_drops if iv["requests"] > 0 and iv.get("cost_known", 0) == iv["requests"]]
+            priced_drop_pct = round(sum(iv["drop_pct"] for iv in priced_matched_drops), 2)
+            unaccounted_drop_pct = round(sum(iv["drop_pct"] for iv in unaccounted_drops), 2)
+            rec_requests = sum(iv["requests"] for iv in matched_drops)
+            rec_tokens = sum(iv["tokens"] for iv in matched_drops)
+            rec_output = sum(iv["output"] for iv in matched_drops)
+            rec_cost = round(sum(iv["cost"] for iv in matched_drops), 4)
+            rec_priced_cost = round(sum(iv["cost"] for iv in priced_matched_drops), 4)
+        else:
+            interval_count = p1_drop_cnt
+            matched_count = p1_matched_cnt
+            unaccounted_count = p1_unacc_cnt
+            reset_count = p1_reset_cnt
+            total_drop_pct = round(p1_total_drop_pct, 2)
+            matched_drop_pct = round(p1_matched_drop_pct, 2)
+            priced_drop_pct = round(p1_priced_drop_pct, 2)
+            unaccounted_drop_pct = round(p1_unacc_drop_pct, 2)
+            rec_requests = p1_rec_reqs
+            rec_tokens = p1_rec_toks
+            rec_output = p1_rec_out
+            rec_cost = round(p1_rec_cost, 4)
+            rec_priced_cost = round(p1_rec_priced_cost, 4)
+        total_unaccounted += unaccounted_count
         avg_cost_per_pct = round(rec_priced_cost / priced_drop_pct, 4) if (priced_drop_pct > 0 and rec_priced_cost > 0) else None
         avg_tokens_per_pct = round(rec_tokens / matched_drop_pct) if (matched_drop_pct > 0 and rec_tokens > 0) else None
         avg_output_per_pct = round(rec_output / matched_drop_pct) if (matched_drop_pct > 0 and rec_output > 0) else None
@@ -6234,31 +6510,38 @@ def build_reconciliation(
 
         # Clip cost_curve & quiet_spans to chart_pts's visible start when >300 points truncated older history
         chart_min_ms = round(chart_pts[0]["ts"] * 1000) if chart_pts else 0
-        if chart_min_ms > 0 and cost_curve_raw and cost_curve_raw[0][0] < chart_min_ms:
-            clipped_cost_curve: list[list[Any]] = []
-            prev_before: list[Any] | None = None
+        if chart_min_ms > 0 and cost_curve_raw and round(cost_curve_raw[0][0] * 1000) < chart_min_ms:
+            clipped_cost_curve: list[Any] = []
+            prev_before: Any = None
+            chart_min_s = chart_min_ms / 1000.0
             for pt_c in cost_curve_raw:
-                if pt_c[0] < chart_min_ms:
+                if pt_c[0] < chart_min_s and round(pt_c[0] * 1000) < chart_min_ms:
                     prev_before = pt_c
                 else:
-                    if not clipped_cost_curve and prev_before is not None and pt_c[0] > chart_min_ms and prev_before[2] == pt_c[2]:
-                        span_ms = pt_c[0] - prev_before[0]
-                        ratio = (chart_min_ms - prev_before[0]) / span_ms if span_ms > 0 else 0.0
-                        interp_val = round(prev_before[1] + (pt_c[1] - prev_before[1]) * ratio, 4)
-                        clipped_cost_curve.append([chart_min_ms, interp_val, pt_c[2]])
+                    if not clipped_cost_curve and prev_before is not None:
+                        pt_ms = round(pt_c[0] * 1000)
+                        prev_ms = round(prev_before[0] * 1000)
+                        if pt_ms > chart_min_ms and prev_before[2] == pt_c[2]:
+                            span_ms = pt_ms - prev_ms
+                            ratio = (chart_min_ms - prev_ms) / span_ms if span_ms > 0 else 0.0
+                            p_val = round(prev_before[1], 4)
+                            c_val_r = round(pt_c[1], 4)
+                            interp_val = round(p_val + (c_val_r - p_val) * ratio, 4)
+                            clipped_cost_curve.append((chart_min_s, interp_val, pt_c[2]))
                     clipped_cost_curve.append(pt_c)
             if not clipped_cost_curve and prev_before is not None:
-                clipped_cost_curve.append([chart_min_ms, prev_before[1], prev_before[2]])
+                clipped_cost_curve.append((chart_min_s, round(prev_before[1], 4), prev_before[2]))
             # Drop single-point orphan from a previous window when truncation lands exactly on a reset boundary
             while (
                 len(clipped_cost_curve) >= 2
-                and clipped_cost_curve[0][0] == clipped_cost_curve[1][0]
+                and round(clipped_cost_curve[0][0] * 1000) == round(clipped_cost_curve[1][0] * 1000)
                 and clipped_cost_curve[0][2] != clipped_cost_curve[1][2]
             ):
                 clipped_cost_curve.pop(0)
         else:
             clipped_cost_curve = cost_curve_raw
-        cost_curve = _downsample_cost_curve(clipped_cost_curve, max_points=260)
+        ds_curve = _downsample_cost_curve(clipped_cost_curve, max_points=260)
+        cost_curve = [[round(pt[0] * 1000), round(pt[1], 4), pt[2]] for pt in ds_curve]
 
         if chart_min_ms > 0 and quiet_spans:
             quiet_spans = [
@@ -6288,10 +6571,10 @@ def build_reconciliation(
             "current_reset_time": last_pt["rt"],
             "last_ts": round(last_pt["ts"], 3),
             "last_iso": last_pt["iso"],
-            "interval_count": len(drop_intervals),
-            "matched_count": len(matched_drops),
-            "unaccounted_count": len(unaccounted_drops),
-            "reset_count": len(reset_events),
+            "interval_count": interval_count,
+            "matched_count": matched_count,
+            "unaccounted_count": unaccounted_count,
+            "reset_count": reset_count,
             "total_drop_pct": total_drop_pct,
             "matched_drop_pct": matched_drop_pct,
             "unaccounted_drop_pct": unaccounted_drop_pct,
@@ -6412,41 +6695,75 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
     records: list[dict[str, Any]] = []
     append = records.append
     fromtimestamp = datetime.fromtimestamp
+    slot_cache = _ensure_local_tz_slot_cache()
+    slot_get = slot_cache.get
+    last_slot = -1
+    last_tz: Any = None
+    last_day = ""
+    prices = PRICES
+    price_cache: dict[str, tuple[float, float, float, float] | None] = {}
+    eff_cache: dict[str, str] = {}
+
     for row in rows:
         ts = float(row[0])
-        # Use OS historical DST rules for each timestamp rather than a single fixed offset.
-        at = fromtimestamp(ts).astimezone()
+        if 0.0 <= ts < 4_102_444_800.0:
+            slot = int(ts) // 900
+            if slot == last_slot:
+                at = fromtimestamp(ts, last_tz)
+                day_s = last_day
+            else:
+                ent = slot_get(slot)
+                if ent is None:
+                    ent = _resolve_local_tz_slot(slot, slot_cache)
+                last_slot = slot
+                last_tz, last_day = ent
+                at = fromtimestamp(ts, last_tz)
+                day_s = last_day
+        else:
+            # Use OS historical DST rules for each timestamp rather than a single fixed offset.
+            at = fromtimestamp(ts).astimezone()
+            day_s = at.date().isoformat()
         model = row[2]
         raw_model = row[3]
         inp = int(row[4])
         out = int(row[5])
         cache_read = int(row[6])
         cache_write = int(row[7])
+        if model not in price_cache:
+            p = prices.get(model) or prices.get(normalize_model(model))
+            price_cache[model] = (p["input"], p["output"], p["cache_read"], p["cache_write"]) if p else None
+        pt = price_cache[model]
+        cost = (inp * pt[0] + out * pt[1] + cache_read * pt[2] + cache_write * pt[3]) * 1e-6 if pt is not None else None
+        eff = eff_cache.get(raw_model)
+        if eff is None:
+            eff = extract_effort(raw_model)
+            eff_cache[raw_model] = eff
+        rlen = len(row)
         append(
             {
                 "time": at,
                 "ts": ts,
-                "day": at.date().isoformat(),
+                "day": day_s,
                 "agent": agent,
                 "kind": kind,
                 "conversation": conversation,
                 "step": row[1],
                 "model": model,
                 "raw_model": raw_model,
-                "effort": extract_effort(raw_model),
+                "effort": eff,
                 "input": inp,
                 "output": out,
-                "thinking_tokens": int(row[13]) if len(row) > 13 else 0,
-                "answer_tokens": int(row[14]) if len(row) > 14 else 0,
+                "thinking_tokens": int(row[13]) if rlen > 13 else 0,
+                "answer_tokens": int(row[14]) if rlen > 14 else 0,
                 "cache_read": cache_read,
                 "cache_write": cache_write,
-                "cost": record_cost(model, inp, out, cache_read, cache_write),
+                "cost": cost,
                 "ttft_ms": int(row[8]),
                 "duration_ms": int(row[9]),
                 "speed": float(row[10]),
-                "speed_output": int(row[15]) if len(row) > 15 else 0,
-                "speed_kind": str(row[16]) if len(row) > 16 else "",
-                "speed_e2e": bool(row[12]) if len(row) > 12 else False,
+                "speed_output": int(row[15]) if rlen > 15 else 0,
+                "speed_kind": str(row[16]) if rlen > 16 else "",
+                "speed_e2e": bool(row[12]) if rlen > 12 else False,
                 "response": row[11],
             }
         )
@@ -6649,11 +6966,22 @@ class UsageStore:
             return False
         self._tz_sig = tz_now
         fromtimestamp = datetime.fromtimestamp
+        slot_cache = _ensure_local_tz_slot_cache()
+        slot_get = slot_cache.get
         for _, recs in self._entries.values():
             for r in recs:
-                at = fromtimestamp(r["ts"]).astimezone()
-                r["time"] = at
-                r["day"] = at.date().isoformat()
+                ts = r["ts"]
+                if 0.0 <= ts < 4_102_444_800.0:
+                    slot = int(ts) // 900
+                    ent = slot_get(slot)
+                    if ent is None:
+                        ent = _resolve_local_tz_slot(slot, slot_cache)
+                    r["time"] = fromtimestamp(ts, ent[0])
+                    r["day"] = ent[1]
+                else:
+                    at = fromtimestamp(ts).astimezone()
+                    r["time"] = at
+                    r["day"] = at.date().isoformat()
         self._tail_state.clear()
         self._dedup_cache = None
         self._peer_sig = None
@@ -6683,6 +7011,7 @@ class UsageStore:
                 dirty.append((key, sig, file, conversation, agent, kind))
 
         cache_changed = False
+        sig_only_changed = False
         records_changed = False
         stale_keys = [key for key in self._entries if key not in seen_keys]
         for key in stale_keys:
@@ -6729,11 +7058,12 @@ class UsageStore:
                         if cacheable:
                             if unchanged and prev_entry is not None and key in self._serialized:
                                 self._entries[key] = (sig, prev_entry[1])
-                                self._serialized[key]["sig"] = sig
+                                self._serialized[key]["s"] = sig
+                                sig_only_changed = True
                             else:
                                 self._entries[key] = (sig, parsed)
                                 self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
-                            cache_changed = True
+                                cache_changed = True
             else:
                 for key, sig, fpath, conv, ag, kd in dirty:
                     try:
@@ -6760,11 +7090,12 @@ class UsageStore:
                     if cacheable:
                         if unchanged and prev_entry is not None and key in self._serialized:
                             self._entries[key] = (sig, prev_entry[1])
-                            self._serialized[key]["sig"] = sig
+                            self._serialized[key]["s"] = sig
+                            sig_only_changed = True
                         else:
                             self._entries[key] = (sig, parsed)
                             self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
-                        cache_changed = True
+                            cache_changed = True
 
         links = self.get_side_question_links()
         if (
@@ -6777,12 +7108,24 @@ class UsageStore:
         ):
             if cache_changed:
                 self._save_disk_cache()
+            elif sig_only_changed:
+                now_m = time.monotonic()
+                if self._last_async_save_mono > 0.0 and (now_m - self._last_async_save_mono) < 10.0:
+                    self._disk_dirty = True
+                else:
+                    self._last_async_save_mono = now_m
+                    self._save_disk_cache()
             return self._dedup_cache
 
         if cache_changed:
             self._save_disk_cache()
-        elif self._disk_dirty and self._async_save and (time.monotonic() - self._last_async_save_mono) >= 10.0:
-            self._save_disk_cache()
+        elif sig_only_changed or (self._disk_dirty and self._async_save and (time.monotonic() - self._last_async_save_mono) >= 10.0):
+            now_m = time.monotonic()
+            if self._last_async_save_mono > 0.0 and (now_m - self._last_async_save_mono) < 10.0:
+                self._disk_dirty = True
+            else:
+                self._last_async_save_mono = now_m
+                self._save_disk_cache()
 
         records, side_duplicates = deduplicate_side_questions(records, links)
         result = (records, len(files), errors, side_duplicates)
@@ -6809,18 +7152,23 @@ class UsageStore:
         # Tag local records with current local identity and merge peer records with
         # cross-device deduplication (both response_id when present AND natural call fingerprint)
         merged_all: list[dict[str, Any]] = []
+        m_append = merged_all.append
         seen_resp: set[str] = set()
         seen_fp: set[tuple[int, str, int, int, int, int]] = set()
+        resp_add = seen_resp.add
+        fp_add = seen_fp.add
         for r in local_records:
-            if "ts" not in r:
-                r["ts"] = r["time"].timestamp()
+            ts_v = r.get("ts")
+            if ts_v is None:
+                ts_v = r["time"].timestamp()
+                r["ts"] = ts_v
             r["device_id"] = local_dev_id
             r["device_name"] = local_dev_name
             rid = r.get("response")
             if rid:
-                seen_resp.add(rid)
-            seen_fp.add(_call_dedup_fingerprint(r))
-            merged_all.append(r)
+                resp_add(rid)
+            fp_add((round(ts_v), r["model"] or "", r["input"] or 0, r["output"] or 0, r["cache_read"] or 0, r["cache_write"] or 0))
+            m_append(r)
 
         for pr in self._peer_records:
             if pr.get("device_id") == local_dev_id:
@@ -6828,21 +7176,26 @@ class UsageStore:
             rid = pr.get("response")
             if rid and rid in seen_resp:
                 continue
-            fp = _call_dedup_fingerprint(pr)
+            ts_v = pr.get("ts")
+            if ts_v is None:
+                ts_v = pr["time"].timestamp()
+            fp = (round(ts_v), pr["model"] or "", pr["input"] or 0, pr["output"] or 0, pr["cache_read"] or 0, pr["cache_write"] or 0)
             if fp in seen_fp:
                 continue
             if rid:
-                seen_resp.add(rid)
-            seen_fp.add(fp)
-            merged_all.append(pr)
+                resp_add(rid)
+            fp_add(fp)
+            m_append(pr)
 
-        merged_all.sort(key=lambda r: r["ts"])
-        builtin_recs = [r for r in merged_all if is_antigravity_builtin_model(r["model"])]
+        merged_all.sort(key=_ITEMGET_TS)
+        is_builtin = is_antigravity_builtin_model
+        builtin_recs = [r for r in merged_all if is_builtin(r["model"])]
         self._all_merged_sorted = merged_all
         self._gemini_sorted = builtin_recs
         self._gemini_ts = [r["ts"] for r in builtin_recs]
 
         # Build device summary (local device always first, then peers by last activity desc)
+        # Defer `.isoformat()` until after the loop (1 call per device instead of 15,000+ calls!)
         dev_stats: dict[str, dict[str, Any]] = {
             local_dev_id: {
                 "device_id": local_dev_id,
@@ -6855,6 +7208,7 @@ class UsageStore:
                 "updated_at": "",
             }
         }
+        dev_last_time: dict[str, Any] = {}
         for pid, manifest in self._peer_manifests.items():
             if pid == local_dev_id:
                 continue
@@ -6869,9 +7223,13 @@ class UsageStore:
                 "updated_at": str(manifest.get("updated_at") or ""),
             }
 
+        # Single pass over builtin_recs computing BOTH per-device stats AND raw (kind, dev) day bounds
+        raw_bounds: dict[tuple[str, str], list[str]] = {}
+        rb_get = raw_bounds.get
+        ds_get = dev_stats.get
         for r in builtin_recs:
-            did = str(r.get("device_id") or local_dev_id)
-            entry = dev_stats.get(did)
+            did = r.get("device_id") or local_dev_id
+            entry = ds_get(did)
             if entry is None:
                 entry = {
                     "device_id": did,
@@ -6885,9 +7243,23 @@ class UsageStore:
                 }
                 dev_stats[did] = entry
             entry["records"] += 1
-            if r["ts"] >= entry["last_ts"]:
-                entry["last_ts"] = round(float(r["ts"]), 3)
-                entry["last_iso"] = r["time"].isoformat(timespec="seconds")
+            r_ts = r["ts"]
+            if r_ts >= entry["last_ts"]:
+                entry["last_ts"] = r_ts
+                dev_last_time[did] = r["time"]
+            day = r["day"]
+            rk = (r["kind"], did)
+            rb = rb_get(rk)
+            if rb is None:
+                raw_bounds[rk] = [day, day]
+            else:
+                rb[1] = day
+
+        for did, entry in dev_stats.items():
+            lt = dev_last_time.get(did)
+            if lt is not None:
+                entry["last_ts"] = round(float(entry["last_ts"]), 3)
+                entry["last_iso"] = lt.isoformat(timespec="seconds")
 
         peers_sorted = sorted(
             (v for k, v in dev_stats.items() if k != local_dev_id),
@@ -6896,12 +7268,9 @@ class UsageStore:
         )
         self._devices_summary = [dev_stats[local_dev_id], *peers_sorted]
 
-        # Build data bounds per (source, device)
+        # Roll up ~4-8 (kind, dev) pairs into full (source, device) bounds map in <0.01 ms
         bounds_by_key: dict[tuple[str, str], dict[str, str]] = {}
-        for r in builtin_recs:
-            day = r["day"]
-            r_kind = r["kind"]
-            r_dev = str(r.get("device_id") or local_dev_id)
+        for (r_kind, r_dev), (mn_d, mx_d) in raw_bounds.items():
             dev_buckets = ("all", r_dev) if r_dev != local_dev_id else ("all", "local", local_dev_id)
             src_buckets = ("all", r_kind) if r_kind in ("app", "cli") else ("all",)
             for sb in src_buckets:
@@ -6909,9 +7278,12 @@ class UsageStore:
                     k = (sb, db)
                     cur = bounds_by_key.get(k)
                     if cur is None:
-                        bounds_by_key[k] = {"min_day": day, "max_day": day}
+                        bounds_by_key[k] = {"min_day": mn_d, "max_day": mx_d}
                     else:
-                        cur["max_day"] = day
+                        if mn_d < cur["min_day"]:
+                            cur["min_day"] = mn_d
+                        if mx_d > cur["max_day"]:
+                            cur["max_day"] = mx_d
         self._data_bounds_by_key = bounds_by_key
         self._data_bounds_by_source = {
             src: bounds_by_key[(src, "all")]
@@ -7351,111 +7723,57 @@ def _build_series(
         last_ts = selected_asc[-1]["time"].timestamp()
 
     if n_raw > SERIES_BUCKET_THRESHOLD and last_ts > first_ts:
-        span_sec = max(60.0, float(last_ts) - float(first_ts))
+        first_ts_f = float(first_ts)
+        span_sec = max(60.0, float(last_ts) - first_ts_f)
         bucket_sec = max(60.0, span_sec / float(SERIES_TARGET_TIME_SLOTS))
-        # Group by (time_bucket_idx, model_idx) while keeping chronological order
-        buckets: dict[tuple[int, int], dict[str, Any]] = {}
+        # Group by (time_bucket_idx, model_idx) using compact 14-element list slots:
+        # [0:ts_last, 1:mi, 2:rc, 3:tok, 4:cost, 5:cost_known, 6:sp_sum, 7:sp_cnt,
+        #  8:tf_sum, 9:tf_cnt, 10:dur_sum, 11:dur_cnt, 12:cr_sum, 13:ch_den_sum]
+        buckets: dict[tuple[int, int], list[Any]] = {}
+        buckets_get = buckets.get
+        m_idx_get = model_idx.get
         for rec in selected_asc:
             ts_val = rec.get("ts")
-            if ts_val is None:
-                ts_val = rec["time"].timestamp()
-            ts_f = float(ts_val)
-            b_idx = int((ts_f - float(first_ts)) // bucket_sec)
-            mi = model_idx.get(rec["model"], 0)
+            ts_f = float(ts_val) if ts_val is not None else rec["time"].timestamp()
+            b_idx = int((ts_f - first_ts_f) // bucket_sec)
+            mi = m_idx_get(rec["model"], 0)
             key = (b_idx, mi)
-            slot = buckets.get(key)
+            slot = buckets_get(key)
             if slot is None:
-                slot = {
-                    "ts_last": ts_f,
-                    "mi": mi,
-                    "rc": 0,
-                    "tok": 0,
-                    "cost": 0.0,
-                    "cost_known": 0,
-                    "sp_sum": 0.0,
-                    "sp_cnt": 0,
-                    "tf_sum": 0.0,
-                    "tf_cnt": 0,
-                    "dur_sum": 0.0,
-                    "dur_cnt": 0,
-                    "cr_sum": 0,
-                    "ch_den_sum": 0,
-                }
+                slot = [ts_f, mi, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0, 0]
                 buckets[key] = slot
-            if ts_f > slot["ts_last"]:
-                slot["ts_last"] = ts_f
-            slot["rc"] += 1
+            elif ts_f > slot[0]:
+                slot[0] = ts_f
+            slot[2] += 1
             inp = rec["input"]
             out = rec["output"]
             cr = rec["cache_read"]
             cw = rec["cache_write"]
-            slot["tok"] += inp + out + cr + cw
+            slot[3] += inp + out + cr + cw
             c = rec.get("cost")
             if c is None:
                 c = record_cost(rec["model"], inp, out, cr, cw)
             if c is not None:
-                slot["cost"] += float(c)
-                slot["cost_known"] += 1
+                slot[4] += float(c)
+                slot[5] += 1
             sp = 0 if rec.get("speed_e2e") else rec.get("speed", 0)
             if sp and sp > 0:
-                slot["sp_sum"] += float(sp)
-                slot["sp_cnt"] += 1
+                slot[6] += float(sp)
+                slot[7] += 1
             tf = rec.get("ttft_ms", 0)
             if tf and tf > 0:
-                slot["tf_sum"] += float(tf)
-                slot["tf_cnt"] += 1
+                slot[8] += float(tf)
+                slot[9] += 1
             dur = rec.get("duration_ms", 0)
             if dur and dur > 0:
-                slot["dur_sum"] += float(dur)
-                slot["dur_cnt"] += 1
+                slot[10] += float(dur)
+                slot[11] += 1
             ch_den = inp + cr
             if ch_den > 0:
-                slot["cr_sum"] += cr
-                slot["ch_den_sum"] += ch_den
+                slot[12] += cr
+                slot[13] += ch_den
 
-        ordered_slots = sorted(buckets.values(), key=lambda s: (s["ts_last"], s["mi"]))
-        t0 = round(ordered_slots[0]["ts_last"] * 1000)
-        prev_ms = t0
-        dt_arr: list[int] = []
-        m_arr: list[int] = []
-        tok_arr: list[int] = []
-        cost_arr: list[int] = []
-        sp_arr: list[int] = []
-        tf_arr: list[int] = []
-        dur_arr: list[int] = []
-        ch_arr: list[int] = []
-        rc_arr: list[int] = []
-        for s in ordered_slots:
-            cur_ms = round(s["ts_last"] * 1000)
-            delta = max(0, cur_ms - prev_ms)
-            prev_ms += delta
-            dt_arr.append(delta)
-            m_arr.append(s["mi"])
-            tok_arr.append(s["tok"])
-            cost_arr.append(round(s["cost"] * 100_000) if s["cost_known"] > 0 else -1)
-            sp_arr.append(round(s["sp_sum"] / s["sp_cnt"]) if s["sp_cnt"] > 0 else 0)
-            tf_arr.append(round(s["tf_sum"] / s["tf_cnt"]) if s["tf_cnt"] > 0 else 0)
-            dur_arr.append(round(s["dur_sum"] / s["dur_cnt"]) if s["dur_cnt"] > 0 else 0)
-            ch_arr.append(round(s["cr_sum"] * 10_000 / s["ch_den_sum"]) if s["ch_den_sum"] > 0 else -1)
-            rc_arr.append(s["rc"])
-
-        return {
-            "mode": "per_request",
-            "bucketed": True,
-            "raw_count": n_raw,
-            "models": model_order,
-            "t0": t0,
-            "count": len(ordered_slots),
-            "dt": dt_arr,
-            "m": m_arr,
-            "rc": rc_arr,
-            "tok": tok_arr,
-            "cost": cost_arr,
-            "sp": sp_arr,
-            "tf": tf_arr,
-            "dur": dur_arr,
-            "ch": ch_arr,
-        }
+        return _emit_bucketed_series_slots(buckets.values(), model_order, n_raw)
 
     t0 = round(first_ts * 1000)
     prev_ms = t0
@@ -7599,6 +7917,121 @@ def _build_heatmap(records: list[dict[str, Any]], now: datetime, source: str, we
     }
 
 
+def _emit_bucketed_series_slots(
+    slots: Any,
+    model_order: list[str],
+    n_raw: int,
+) -> dict[str, Any]:
+    ordered_slots = sorted(slots, key=lambda s: (s[0], s[1]))
+    t0 = round(ordered_slots[0][0] * 1000)
+    prev_ms = t0
+    dt_arr: list[int] = []
+    m_arr: list[int] = []
+    tok_arr: list[int] = []
+    cost_arr: list[int] = []
+    sp_arr: list[int] = []
+    tf_arr: list[int] = []
+    dur_arr: list[int] = []
+    ch_arr: list[int] = []
+    rc_arr: list[int] = []
+    for s in ordered_slots:
+        cur_ms = round(s[0] * 1000)
+        delta = cur_ms - prev_ms
+        if delta < 0:
+            delta = 0
+        prev_ms += delta
+        dt_arr.append(delta)
+        m_arr.append(s[1])
+        tok_arr.append(s[3])
+        cost_arr.append(round(s[4] * 100_000) if s[5] > 0 else -1)
+        sp_arr.append(round(s[6] / s[7]) if s[7] > 0 else 0)
+        tf_arr.append(round(s[8] / s[9]) if s[9] > 0 else 0)
+        dur_arr.append(round(s[10] / s[11]) if s[11] > 0 else 0)
+        ch_arr.append(round(s[12] * 10_000 / s[13]) if s[13] > 0 else -1)
+        rc_arr.append(s[2])
+    return {
+        "mode": "per_request",
+        "bucketed": True,
+        "raw_count": n_raw,
+        "models": model_order,
+        "t0": t0,
+        "count": len(ordered_slots),
+        "dt": dt_arr,
+        "m": m_arr,
+        "rc": rc_arr,
+        "tok": tok_arr,
+        "cost": cost_arr,
+        "sp": sp_arr,
+        "tf": tf_arr,
+        "dur": dur_arr,
+        "ch": ch_arr,
+    }
+
+
+class _AggAcc:
+    """Slot-backed accumulator replacing 19-key dict hashing inside _finalize_aggregate hot loop."""
+    __slots__ = (
+        "requests", "input", "output", "cache_read", "cache_write", "tokens",
+        "cost", "cost_known", "decode_out", "decode_ms", "speed_count",
+        "speed_e2e_excluded", "speed_tool_excluded", "speed_short_excluded",
+        "ttft_sum", "ttft_count", "duration_sum", "duration_count",
+    )
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self.input = 0
+        self.output = 0
+        self.cache_read = 0
+        self.cache_write = 0
+        self.tokens = 0
+        self.cost = 0.0
+        self.cost_known = 0
+        self.decode_out = 0
+        self.decode_ms = 0
+        self.speed_count = 0
+        self.speed_e2e_excluded = 0
+        self.speed_tool_excluded = 0
+        self.speed_short_excluded = 0
+        self.ttft_sum = 0.0
+        self.ttft_count = 0
+        self.duration_sum = 0.0
+        self.duration_count = 0
+
+
+def _finish_acc(
+    acc: _AggAcc,
+    extra_key: str | None = None,
+    extra_val: str = "",
+    total_tokens_for_share: int | None = None,
+) -> dict[str, Any]:
+    denominator = acc.input + acc.cache_read
+    out: dict[str, Any] = {}
+    if extra_key is not None:
+        out[extra_key] = extra_val
+    out["requests"] = acc.requests
+    out["input"] = acc.input
+    out["output"] = acc.output
+    out["cache_read"] = acc.cache_read
+    out["cache_write"] = acc.cache_write
+    out["tokens"] = acc.tokens
+    out["cost"] = acc.cost
+    out["cost_known"] = acc.cost_known
+    out["cost_unknown"] = max(0, acc.requests - acc.cost_known)
+    out["cache_hit"] = acc.cache_read / denominator if denominator else 0.0
+    out["avg_speed"] = round(acc.decode_out / (acc.decode_ms / 1000), 1) if acc.decode_ms > 0 else 0.0
+    out["speed_count"] = acc.speed_count
+    out["speed_e2e_excluded"] = acc.speed_e2e_excluded
+    out["speed_tool_excluded"] = acc.speed_tool_excluded
+    out["speed_short_excluded"] = acc.speed_short_excluded
+    out["avg_ttft_ms"] = round(acc.ttft_sum / acc.ttft_count) if acc.ttft_count else 0
+    out["ttft_count"] = acc.ttft_count
+    out["avg_duration_ms"] = round(acc.duration_sum / acc.duration_count) if acc.duration_count else 0
+    out["duration_count"] = acc.duration_count
+    if total_tokens_for_share is not None:
+        out["share"] = acc.tokens / total_tokens_for_share if total_tokens_for_share else 0.0
+    return out
+
+
 def _finalize_aggregate(
     selected_asc: list[dict[str, Any]],
     now: datetime,
@@ -7610,24 +8043,57 @@ def _finalize_aggregate(
     data_bounds: dict[str, str],
     heatmap: dict[str, Any],
 ) -> dict[str, Any]:
-    models: dict[str, dict[str, Any]] = {}
-    days: dict[str, dict[str, Any]] = {}
+    models: dict[str, _AggAcc] = {}
+    days: dict[str, _AggAcc] = {}
     conversations: set[str] = set()
+    conv_add = conversations.add
+    models_get = models.get
+    days_get = days.get
     prices = PRICES
 
-    # Single-pass accumulation per (model, day); roll up `total` from the ~8 model buckets (3x fewer updates!)
+    n_sel = len(selected_asc)
+    use_fused_series = False
+    first_ts_f = 0.0
+    bucket_sec = 60.0
+    ser_buckets: dict[tuple[int, str], list[Any]] = {}
+    ser_get = ser_buckets.get
+    if n_sel > SERIES_BUCKET_THRESHOLD:
+        t_first = selected_asc[0].get("ts")
+        first_ts_f = float(t_first) if t_first is not None else selected_asc[0]["time"].timestamp()
+        t_last = selected_asc[-1].get("ts")
+        last_ts_f = float(t_last) if t_last is not None else selected_asc[-1]["time"].timestamp()
+        if last_ts_f > first_ts_f:
+            use_fused_series = True
+            bucket_sec = max(60.0, max(60.0, last_ts_f - first_ts_f) / float(SERIES_TARGET_TIME_SLOTS))
+
+    last_m_name = ""
+    model: _AggAcc | None = None
+    last_d_name = ""
+    day: _AggAcc | None = None
+    last_conv = ""
+
+    # Single-pass slot-backed accumulation per (model, day) + fused bucketed series for >4000 slices;
+    # roll up `total` from the ~8 model buckets (3x fewer updates + zero dict hashing per field!)
     for record in selected_asc:
-        conversations.add(record["conversation"])
+        conv = record["conversation"]
+        if conv != last_conv:
+            conv_add(conv)
+            last_conv = conv
         m_name = record["model"]
-        model = models.get(m_name)
-        if model is None:
-            model = {"model": m_name, **empty_totals()}
-            models[m_name] = model
+        if m_name != last_m_name:
+            model = models_get(m_name)
+            if model is None:
+                model = _AggAcc()
+                models[m_name] = model
+            last_m_name = m_name
         d_name = record["day"]
-        day = days.get(d_name)
-        if day is None:
-            day = {"day": d_name, **empty_totals()}
-            days[d_name] = day
+        if d_name != last_d_name:
+            day = days_get(d_name)
+            if day is None:
+                day = _AggAcc()
+                days[d_name] = day
+            last_d_name = d_name
+        assert model is not None and day is not None
 
         inp = record["input"]
         out = record["output"]
@@ -7640,80 +8106,110 @@ def _finalize_aggregate(
             if p:
                 cost = (inp * p["input"] + out * p["output"] + cr * p["cache_read"] + cw * p["cache_write"]) / 1_000_000
 
-        model["requests"] += 1
-        model["input"] += inp
-        model["output"] += out
-        model["cache_read"] += cr
-        model["cache_write"] += cw
-        model["tokens"] += tok
+        model.requests += 1
+        model.input += inp
+        model.output += out
+        model.cache_read += cr
+        model.cache_write += cw
+        model.tokens += tok
 
-        day["requests"] += 1
-        day["input"] += inp
-        day["output"] += out
-        day["cache_read"] += cr
-        day["cache_write"] += cw
-        day["tokens"] += tok
+        day.requests += 1
+        day.input += inp
+        day.output += out
+        day.cache_read += cr
+        day.cache_write += cw
+        day.tokens += tok
 
         if cost is not None:
-            model["cost"] += cost
-            model["cost_known"] += 1
-            day["cost"] += cost
-            day["cost_known"] += 1
+            model.cost += cost
+            model.cost_known += 1
+            day.cost += cost
+            day.cost_known += 1
 
         speed = record.get("speed", 0)
         dur = record.get("duration_ms", 0)
         ttft = record.get("ttft_ms", 0)
+        is_e2e = bool(record.get("speed_e2e")) if speed else False
         if speed and speed > 0:
-            if record.get("speed_e2e"):
-                model["_speed_e2e_excluded"] += 1
-                day["_speed_e2e_excluded"] += 1
+            if is_e2e:
+                model.speed_e2e_excluded += 1
+                day.speed_e2e_excluded += 1
                 if record.get("speed_kind") in ("short_e2e", "no_ttft_e2e"):
-                    model["_speed_short_excluded"] += 1
-                    day["_speed_short_excluded"] += 1
+                    model.speed_short_excluded += 1
+                    day.speed_short_excluded += 1
                 else:
-                    model["_speed_tool_excluded"] += 1
-                    day["_speed_tool_excluded"] += 1
+                    model.speed_tool_excluded += 1
+                    day.speed_tool_excluded += 1
             else:
                 decode_ms = dur - ttft
                 speed_out = record.get("speed_output") or out
                 if decode_ms >= 100 and speed_out > 0:
-                    model["_decode_out"] += speed_out
-                    model["_decode_ms"] += decode_ms
-                    model["_speed_count"] += 1
-                    day["_decode_out"] += speed_out
-                    day["_decode_ms"] += decode_ms
-                    day["_speed_count"] += 1
+                    model.decode_out += speed_out
+                    model.decode_ms += decode_ms
+                    model.speed_count += 1
+                    day.decode_out += speed_out
+                    day.decode_ms += decode_ms
+                    day.speed_count += 1
         if ttft and ttft > 0:
-            model["_ttft_sum"] += ttft
-            model["_ttft_count"] += 1
-            day["_ttft_sum"] += ttft
-            day["_ttft_count"] += 1
+            model.ttft_sum += ttft
+            model.ttft_count += 1
+            day.ttft_sum += ttft
+            day.ttft_count += 1
         if dur and dur > 0:
-            model["_duration_sum"] += dur
-            model["_duration_count"] += 1
-            day["_duration_sum"] += dur
-            day["_duration_count"] += 1
+            model.duration_sum += dur
+            model.duration_count += 1
+            day.duration_sum += dur
+            day.duration_count += 1
 
-    total = empty_totals()
+        if use_fused_series:
+            ts_val = record.get("ts")
+            ts_f = float(ts_val) if ts_val is not None else record["time"].timestamp()
+            bkey = (int((ts_f - first_ts_f) // bucket_sec), m_name)
+            slot = ser_get(bkey)
+            if slot is None:
+                slot = [ts_f, m_name, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0, 0]
+                ser_buckets[bkey] = slot
+            elif ts_f > slot[0]:
+                slot[0] = ts_f
+            slot[2] += 1
+            slot[3] += tok
+            if cost is not None:
+                slot[4] += float(cost)
+                slot[5] += 1
+            if speed and speed > 0 and not is_e2e:
+                slot[6] += float(speed)
+                slot[7] += 1
+            if ttft and ttft > 0:
+                slot[8] += float(ttft)
+                slot[9] += 1
+            if dur and dur > 0:
+                slot[10] += float(dur)
+                slot[11] += 1
+            ch_den = inp + cr
+            if ch_den > 0:
+                slot[12] += cr
+                slot[13] += ch_den
+
+    total = _AggAcc()
     for mb in models.values():
-        total["requests"] += mb["requests"]
-        total["input"] += mb["input"]
-        total["output"] += mb["output"]
-        total["cache_read"] += mb["cache_read"]
-        total["cache_write"] += mb["cache_write"]
-        total["tokens"] += mb["tokens"]
-        total["cost"] += mb["cost"]
-        total["cost_known"] += mb["cost_known"]
-        total["_decode_out"] += mb["_decode_out"]
-        total["_decode_ms"] += mb["_decode_ms"]
-        total["_speed_count"] += mb["_speed_count"]
-        total["_speed_e2e_excluded"] += mb["_speed_e2e_excluded"]
-        total["_speed_tool_excluded"] += mb["_speed_tool_excluded"]
-        total["_speed_short_excluded"] += mb["_speed_short_excluded"]
-        total["_ttft_sum"] += mb["_ttft_sum"]
-        total["_ttft_count"] += mb["_ttft_count"]
-        total["_duration_sum"] += mb["_duration_sum"]
-        total["_duration_count"] += mb["_duration_count"]
+        total.requests += mb.requests
+        total.input += mb.input
+        total.output += mb.output
+        total.cache_read += mb.cache_read
+        total.cache_write += mb.cache_write
+        total.tokens += mb.tokens
+        total.cost += mb.cost
+        total.cost_known += mb.cost_known
+        total.decode_out += mb.decode_out
+        total.decode_ms += mb.decode_ms
+        total.speed_count += mb.speed_count
+        total.speed_e2e_excluded += mb.speed_e2e_excluded
+        total.speed_tool_excluded += mb.speed_tool_excluded
+        total.speed_short_excluded += mb.speed_short_excluded
+        total.ttft_sum += mb.ttft_sum
+        total.ttft_count += mb.ttft_count
+        total.duration_sum += mb.duration_sum
+        total.duration_count += mb.duration_count
 
     if effective_period == "all":
         day_names = sorted(days)
@@ -7729,18 +8225,29 @@ def _finalize_aggregate(
         count = 1 if effective_period == "today" else 30 if effective_period == "30d" else 7
         day_names = [(start + timedelta(days=i)).date().isoformat() for i in range(count)]
 
-    finished_total = finish(total)
+    finished_total = _finish_acc(total)
     finished_total["conversations"] = len(conversations)
     finished_total["active_days"] = len(days)
 
     total_tokens = finished_total["tokens"]
     finished_models = sorted(
-        (finish(value, total_tokens) for value in models.values()),
+        (_finish_acc(acc, "model", m_name, total_tokens) for m_name, acc in models.items()),
         key=lambda value: value["tokens"],
         reverse=True,
     )
-    finished_days = [finish(days.get(day, {"day": day, **empty_totals()})) for day in day_names]
-    series = _build_series(selected_asc, [m["model"] for m in finished_models])
+    empty_day_acc = _AggAcc()
+    finished_days = [
+        _finish_acc(days.get(day_k) or empty_day_acc, "day", day_k)
+        for day_k in day_names
+    ]
+    model_order = [m["model"] for m in finished_models]
+    if use_fused_series:
+        m_idx_map = {name: i for i, name in enumerate(model_order)}
+        for sl in ser_buckets.values():
+            sl[1] = m_idx_map.get(sl[1], 0)
+        series = _emit_bucketed_series_slots(ser_buckets.values(), model_order, n_sel)
+    else:
+        series = _build_series(selected_asc, model_order)
     sorted_requests = list(reversed(selected_asc))
 
     range_start_iso = day_names[0] if day_names else (start.date().isoformat() if effective_period != "all" else today.date().isoformat())
@@ -7913,33 +8420,119 @@ def serialize_report(
     reqs = data["requests"]
     model_filter = (req_model or "").strip()
     query_filter = (req_query or "").strip().lower()
-    if model_filter:
-        reqs = [r for r in reqs if r["model"] == model_filter]
-    if query_filter:
-        reqs = [
-            r
-            for r in reqs
-            if query_filter in (
-                f"{r['model']} {r.get('raw_model', '')} {r.get('agent', '')} {r.get('effort', '')} {r.get('conversation', '')} {r.get('device_name', '')}"
-            ).lower()
-        ]
-    matched_count = len(reqs)
-    matched_summary = (
-        {
-            "requests": matched_count,
-            "input": sum(r["input"] for r in reqs),
-            "output": sum(r["output"] for r in reqs),
-            "cache_write": sum(r["cache_write"] for r in reqs),
-            "cache_read": sum(r["cache_read"] for r in reqs),
-        }
-        if (model_filter or query_filter)
-        else None
-    )
     safe_offset = max(0, int(offset or 0))
-    if limit and limit > 0:
-        reqs = reqs[safe_offset : safe_offset + limit]
-    elif safe_offset > 0:
-        reqs = reqs[safe_offset:]
+    safe_limit = int(limit or 0)
+    slice_end = (safe_offset + safe_limit) if safe_limit > 0 else 0
+
+    if model_filter and not query_filter:
+        # Fast O(1) matched_summary from pre-aggregated data["models"] + early break once page fills!
+        models_list = data.get("models")
+        models_in_sync = isinstance(models_list, list) and sum(m.get("requests", 0) for m in models_list) == len(reqs)
+        if models_in_sync:
+            m_row = next((m for m in models_list if m.get("model") == model_filter), None)
+            if m_row is not None:
+                matched_count = int(m_row["requests"])
+                matched_summary: dict[str, int] | None = {
+                    "requests": matched_count,
+                    "input": int(m_row["input"]),
+                    "output": int(m_row["output"]),
+                    "cache_write": int(m_row["cache_write"]),
+                    "cache_read": int(m_row["cache_read"]),
+                }
+            else:
+                matched_count = 0
+                matched_summary = {"requests": 0, "input": 0, "output": 0, "cache_write": 0, "cache_read": 0}
+            page_reqs: list[dict[str, Any]] = []
+            if matched_count > safe_offset:
+                seen_m = 0
+                for r in reqs:
+                    if r["model"] != model_filter:
+                        continue
+                    if seen_m >= safe_offset:
+                        page_reqs.append(r)
+                        if safe_limit > 0 and len(page_reqs) >= safe_limit:
+                            break
+                    seen_m += 1
+            reqs = page_reqs
+        else:
+            page_reqs = []
+            matched_count = 0
+            s_in = s_out = s_cw = s_cr = 0
+            for r in reqs:
+                if r["model"] != model_filter:
+                    continue
+                if matched_count >= safe_offset and (safe_limit <= 0 or matched_count < slice_end):
+                    page_reqs.append(r)
+                matched_count += 1
+                s_in += r["input"]
+                s_out += r["output"]
+                s_cw += r["cache_write"]
+                s_cr += r["cache_read"]
+            matched_summary = {"requests": matched_count, "input": s_in, "output": s_out, "cache_write": s_cw, "cache_read": s_cr}
+            reqs = page_reqs
+    elif query_filter:
+        # Single-pass low-cardinality tuple-cached search + inline summary + pagination
+        page_reqs = []
+        matched_count = 0
+        s_in = s_out = s_cw = s_cr = 0
+        multi_tok = " " in query_filter
+        meta_hit: dict[tuple[str, str, str, str, str], bool] = {}
+        meta_get = meta_hit.get
+        conv_hit: dict[str, bool] = {}
+        conv_get = conv_hit.get
+        for r in reqs:
+            rm = r["model"]
+            if model_filter and rm != model_filter:
+                continue
+            conv_v = str(r.get("conversation") or "")
+            if multi_tok:
+                # Preserve exact substring semantics across space-joined fields
+                hay = f"{rm} {r.get('raw_model') or ''} {r.get('agent') or ''} {r.get('effort') or ''} {conv_v} {r.get('device_name') or ''}".lower()
+                is_hit = query_filter in hay
+            else:
+                mk = (
+                    rm,
+                    str(r.get("raw_model") or ""),
+                    str(r.get("agent") or ""),
+                    str(r.get("effort") or ""),
+                    str(r.get("device_name") or ""),
+                )
+                mh = meta_get(mk)
+                if mh is None:
+                    mh = (
+                        query_filter in mk[0].lower()
+                        or query_filter in mk[1].lower()
+                        or query_filter in mk[2].lower()
+                        or query_filter in mk[3].lower()
+                        or query_filter in mk[4].lower()
+                    )
+                    meta_hit[mk] = mh
+                if mh:
+                    is_hit = True
+                else:
+                    ch = conv_get(conv_v)
+                    if ch is None:
+                        ch = query_filter in conv_v.lower()
+                        conv_hit[conv_v] = ch
+                    is_hit = ch
+            if not is_hit:
+                continue
+            if matched_count >= safe_offset and (safe_limit <= 0 or matched_count < slice_end):
+                page_reqs.append(r)
+            matched_count += 1
+            s_in += r["input"]
+            s_out += r["output"]
+            s_cw += r["cache_write"]
+            s_cr += r["cache_read"]
+        matched_summary = {"requests": matched_count, "input": s_in, "output": s_out, "cache_write": s_cw, "cache_read": s_cr}
+        reqs = page_reqs
+    else:
+        matched_count = len(reqs)
+        matched_summary = None
+        if safe_limit > 0:
+            reqs = reqs[safe_offset : safe_offset + safe_limit]
+        elif safe_offset > 0:
+            reqs = reqs[safe_offset:]
     eff_settings = ui_settings if isinstance(ui_settings, dict) else load_ui_settings()
     if local_device_id is None or local_device_name is None:
         auto_id, auto_name = get_device_identity(eff_settings)

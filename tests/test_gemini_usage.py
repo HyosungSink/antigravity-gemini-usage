@@ -5130,6 +5130,104 @@ console.log("ACTIVE_SCALE_OK");
             self.assertEqual(removed_cnt, 1)
             self.assertEqual(len(kept), 2)
 
+    def test_wave2_prefix_sum_reconcile_fused_series_and_fast_report_filters_exact_parity(self) -> None:
+        """Verify Wave-2 prefix-sum reconciliation, fused >4000 series, O(1) model/search filter, and TZ slot cache."""
+        base_ts = 1_795_000_000.0
+        slot_cache = module._ensure_local_tz_slot_cache()
+        recs: list[dict[str, object]] = []
+        models = ("gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon")
+        for i in range(4200):
+            ts_i = base_ts + i * 20.0
+            dt_ref = datetime.fromtimestamp(ts_i).astimezone()
+            slot = int(ts_i) // 900
+            ent = slot_cache.get(slot) or module._resolve_local_tz_slot(slot, slot_cache)
+            dt_fast = datetime.fromtimestamp(ts_i, ent[0])
+            self.assertEqual(dt_fast, dt_ref)
+            self.assertEqual(ent[1], dt_ref.date().isoformat())
+            m_name = models[i % 3]
+            inp = 1000 + (i % 500)
+            out = 100 + (i % 80)
+            cr = 4000 + (i % 900)
+            recs.append({
+                "time": dt_fast,
+                "ts": ts_i,
+                "day": ent[1],
+                "agent": "Antigravity",
+                "kind": "app" if i % 4 else "cli",
+                "conversation": f"conv-{i // 10}",
+                "step": i % 10,
+                "model": m_name,
+                "raw_model": f"{m_name}-high",
+                "effort": "high",
+                "input": inp,
+                "output": out,
+                "thinking_tokens": 20,
+                "answer_tokens": out - 20,
+                "cache_read": cr,
+                "cache_write": 0,
+                "cost": module.record_cost(m_name, inp, out, cr, 0),
+                "ttft_ms": 500,
+                "duration_ms": 2000,
+                "speed": 60.0,
+                "speed_output": out,
+                "speed_kind": "decode",
+                "speed_e2e": False,
+                "response": f"resp-{i}",
+                "device_id": "dev-a" if i % 2 == 0 else "dev-b",
+                "device_name": "Mac-A" if i % 2 == 0 else "Mac-B",
+            })
+
+        now = datetime.fromtimestamp(base_ts + 4200 * 20.0 + 60.0).astimezone()
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        hm = {"start_day": recs[0]["day"], "end_day": recs[-1]["day"], "weeks": 12, "days": {}}
+        agg = module._finalize_aggregate(
+            recs,
+            now,
+            today,
+            datetime.min.replace(tzinfo=now.tzinfo),
+            today,
+            "all",
+            "all",
+            {"min_day": str(recs[0]["day"]), "max_day": str(recs[-1]["day"])},
+            hm,
+        )
+        ref_series = module._build_series(recs, [m["model"] for m in agg["models"]])
+        self.assertEqual(agg["series"], ref_series)
+
+        # Verify O(1) model_filter + single-pass query_filter exact parity
+        rep_m = module.serialize_report(agg, 10, 0, 0, limit=15, offset=10, req_model="gemini-4-neon", ui_settings=dict(module.DEFAULT_UI_SETTINGS), cached_quota={}, drive_sync={}, reconciliation={})
+        neon_all = [r for r in agg["requests"] if r["model"] == "gemini-4-neon"]
+        self.assertEqual(rep_m["requests_matched"], len(neon_all))
+        self.assertEqual(rep_m["requests_summary"]["input"], sum(int(r["input"]) for r in neon_all))
+        self.assertEqual(len(rep_m["requests"]), 15)
+        self.assertEqual([r["ts"] for r in rep_m["requests"]], [r["ts"] for r in neon_all[10:25]])
+
+        rep_q = module.serialize_report(agg, 10, 0, 0, limit=10, offset=5, req_query="Mac-B", ui_settings=dict(module.DEFAULT_UI_SETTINGS), cached_quota={}, drive_sync={}, reconciliation={})
+        macb_all = [r for r in agg["requests"] if r["device_name"] == "Mac-B"]
+        self.assertEqual(rep_q["requests_matched"], len(macb_all))
+        self.assertEqual(rep_q["requests_summary"]["output"], sum(int(r["output"]) for r in macb_all))
+        self.assertEqual([r["ts"] for r in rep_q["requests"]], [r["ts"] for r in macb_all[5:15]])
+
+        rep_mq = module.serialize_report(agg, 10, 0, 0, limit=10, offset=0, req_query="conv-12 Mac-A", ui_settings=dict(module.DEFAULT_UI_SETTINGS), cached_quota={}, drive_sync={}, reconciliation={})
+        exp_mq = [r for r in agg["requests"] if str(r["conversation"]) == "conv-12" and r["device_name"] == "Mac-A"]
+        self.assertEqual(rep_mq["requests_matched"], len(exp_mq))
+
+        # Verify prefix-sum build_reconciliation(include_intervals=False) matches include_intervals=True bit-for-bit!
+        q_hist = [
+            {"v": 1, "ts": base_ts - 600.0, "iso": "2026-11-18T00:00:00Z", "device_id": "dev-a", "device_name": "Mac-A", "buckets": {"gemini:weekly": {"g": "Gemini", "w": "weekly", "r": 1.0, "rt": ""}}},
+            {"v": 1, "ts": base_ts + 2000.0, "iso": "2026-11-18T00:40:00Z", "device_id": "dev-a", "device_name": "Mac-A", "buckets": {"gemini:weekly": {"g": "Gemini", "w": "weekly", "r": 0.96, "rt": ""}}},
+            {"v": 1, "ts": base_ts + 5000.0, "iso": "2026-11-18T01:30:00Z", "device_id": "dev-a", "device_name": "Mac-A", "buckets": {"gemini:weekly": {"g": "Gemini", "w": "weekly", "r": 0.965, "rt": ""}}},
+            {"v": 1, "ts": base_ts + 12000.0, "iso": "2026-11-18T03:20:00Z", "device_id": "dev-a", "device_name": "Mac-A", "buckets": {"gemini:weekly": {"g": "Gemini", "w": "weekly", "r": 0.91, "rt": ""}}},
+            {"v": 1, "ts": base_ts + 90000.0, "iso": "2026-11-19T01:00:00Z", "device_id": "dev-a", "device_name": "Mac-A", "buckets": {"gemini:weekly": {"g": "Gemini", "w": "weekly", "r": 0.80, "rt": ""}}},
+        ]
+        rec_fast = module.build_reconciliation(recs[:1200], q_hist, [], None, "dev-a", "Mac-A", include_intervals=False)
+        rec_full = module.build_reconciliation(recs[:1200], q_hist, [], None, "dev-a", "Mac-A", include_intervals=True)
+        for s_fast, s_full in zip(rec_fast["series"], rec_full["series"]):
+            full_no_iv = {k: v for k, v in s_full.items() if k != "intervals"}
+            self.assertEqual(s_fast, full_no_iv)
+        self.assertEqual(rec_fast["unaccounted_total"], rec_full["unaccounted_total"])
+        self.assertEqual(rec_fast["unaccounted_episodes_total"], rec_full["unaccounted_episodes_total"])
+
 
 if __name__ == "__main__":
     unittest.main()
