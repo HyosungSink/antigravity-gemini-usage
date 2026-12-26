@@ -206,14 +206,15 @@ async function boot() {
     await app.connect();
     applyHostContext(app.getHostContext(), dashboard);
 
-    // If opened directly without an incoming tool call, fetch immediately after a tiny grace window
+    // If opened directly without an incoming tool call, fetch immediately after a tiny grace window;
+    // when a tool call is already in flight, wait 5s before fallback so cold worker wakes don't duplicate work.
     setTimeout(() => {
       if (!receivedResult && !receivedInput) {
         void dashboard.refresh();
       } else if (!receivedResult) {
         setTimeout(() => {
           if (!receivedResult) void dashboard.refresh();
-        }, 1800);
+        }, 5000);
       }
     }, 160);
   } catch (err) {

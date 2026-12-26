@@ -5028,7 +5028,8 @@ console.log("BOOT_R8_OK");
         dash_src = dash_path.read_text(encoding="utf-8")
         self.assertNotIn("Math.max(2.5, maxTotalBreakPx / breakCount)", dash_src)
         self.assertIn("decoded.bucketed", dash_src)
-        self.assertIn("(rawSpanMs / 1200) * 2.5", dash_src)
+        self.assertIn("(rawSpanMs / slotCountHint) * 2.5", dash_src)
+        self.assertIn("state.data?.series?.target_slots", dash_src)
         # Verify the extracted active-scale pixel layout math directly on a 36-day 540-bucket series
         check_js = r"""
 import assert from "node:assert/strict";
@@ -5349,6 +5350,128 @@ try {
                 if mcp_proc.stderr is not None:
                     mcp_proc.stderr.close()
             self.assertEqual(rc, 0)
+
+    def test_v20261227_full_audit_regressions(self) -> None:
+        """Regression suite for 2026-12-27 audit fixes: Claude 3.5/3.7/4/(Thinking) pricing, disk cache throttle, _refresh_merged_view immutability, HEAD / no-wake."""
+        # 1) G-P1-1: Claude 3.5 / 3.7 / 4 / (Thinking) normalization & pricing
+        for raw_m, exp_m in (
+            ("claude-3-5-sonnet", "claude-sonnet-3-5"),
+            ("claude-3-7-sonnet-thinking", "claude-sonnet-3-7"),
+            ("claude-3-5-haiku-20241022", "claude-haiku-3-5"),
+            ("Claude Sonnet 4.6 (Thinking)", "claude-sonnet-4-6"),
+            ("claude-4-sonnet", "claude-sonnet-4"),
+            ("claude-4-opus", "claude-opus-4"),
+        ):
+            norm = module.normalize_model(raw_m)
+            self.assertEqual(norm, exp_m, f"Unexpected normalization for {raw_m}")
+            c = module.record_cost(norm, 100_000, 10_000, 50_000, 0)
+            self.assertIsNotNone(c, f"Model {raw_m} ({norm}) must be priced")
+            self.assertGreater(c, 0.0)
+
+        # 2) G-P2-3: _deserialize_entry_compact handles str subclass without TypeError & does not crash on interning
+        class SubStr(str):
+            pass
+        sample_entry = {
+            "s": [1, 2, 0, 0, 0, 0],
+            "a": SubStr("Antigravity"),
+            "k": SubStr("app"),
+            "c": SubStr("conv-uuid-sub-001"),
+            "r": [[1_760_000_000.0, 1, SubStr("gemini-4-neon"), SubStr("gemini-4-neon-high"), 100, 20, 50, 0, 400, 1200, 50.0, "resp1", False, 5, 15, 15, SubStr("decode")]],
+        }
+        res_dec = module._deserialize_entry_compact(sample_entry)
+        self.assertIsNotNone(res_dec)
+        assert res_dec is not None
+        self.assertEqual(len(res_dec[1]), 1)
+        self.assertEqual(res_dec[1][0]["model"], "gemini-4-neon")
+
+        # 3) G-P1-2 & G-P2-4: UsageStore async save does not self-throttle, and _refresh_merged_view does not mutate _entries in place
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            brain = data_root / "brain"
+            conv_dir = brain / "conv-audit-1" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            tfile = conv_dir / "transcript_full.jsonl"
+            now_iso = (datetime.now().astimezone().replace(microsecond=0) - timedelta(minutes=5)).isoformat()
+            line1 = json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 1000,
+                "output_tokens": 50,
+                "cache_read_tokens": 200,
+            }) + "\n"
+            tfile.write_text(line1, encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in ("HOME", "ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_USAGE_SETTINGS_PATH", "ANTIGRAVITY_DATA_ROOT", "ANTIGRAVITY_BRAIN_ROOT")}
+            try:
+                os.environ["HOME"] = str(root / "home")
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(data_root)
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(brain)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                store = module.UsageStore(async_save=True)
+                r1 = store.query_report("7d", "all", limit=50, include_reconcile=False, include_traffic=False)
+                self.assertEqual(r1["totals"]["requests"], 1)
+                # Verify _entries dicts were NOT mutated with device_id by _refresh_merged_view (G-P2-4)
+                for _sig, recs in store._entries.values():
+                    for r in recs:
+                        self.assertNotIn("device_id", r, "_refresh_merged_view must not mutate cached _entries dicts in place")
+
+                # Simulate throttled dirty save > 10s ago -> next load() must actually persist (G-P1-2)
+                store._last_async_save_mono = time.monotonic() - 20.0
+                store._disk_dirty = True
+                prev_gen = store._save_gen
+                store.load()
+                self.assertGreater(store._save_gen, prev_gen, "Throttled dirty cache must flush after 10s instead of self-throttling")
+                store.flush_disk_cache()
+                self.assertFalse(store._disk_dirty)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 4) G-P1-4: HEAD / on magpie/service.mjs must NOT wake a sleeping Python worker
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ)
+            env["HOME"] = str(root / "home")
+            env["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+            env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+            env["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+            env["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+            (root / "data" / "brain").mkdir(parents=True)
+            head_js = """
+import assert from "node:assert/strict";
+import { startServer } from "./magpie/service.mjs";
+
+const srv = await startServer({ port: 0 });
+try {
+  const rHead = await fetch(`http://127.0.0.1:${srv.port}/`, { method: "HEAD" });
+  assert.equal(rHead.status, 200);
+  const h = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h.worker_alive, false, "HEAD / must not wake a sleeping Gemini Python worker");
+  console.log("GEMINI_HEAD_NO_WAKE_OK");
+} finally {
+  await srv.stop();
+}
+"""
+            res_head = subprocess.run(
+                ["node", "--input-type=module", "-e", head_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_head.returncode, 0, f"HEAD no-wake test failed:\n{res_head.stdout}\n{res_head.stderr}")
+            self.assertIn("GEMINI_HEAD_NO_WAKE_OK", res_head.stdout)
 
 
 if __name__ == "__main__":

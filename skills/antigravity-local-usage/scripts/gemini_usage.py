@@ -191,6 +191,9 @@ PRICES: dict[str, dict[str, float]] = {
 # Underlying model pricing aliases (preserve served model names while pricing by base model)
 PRICES["gemini-flash-worker-agy"] = dict(PRICES["gemini-4-hydrogen"])
 PRICES["gemini-pro-orchestrator-g1-pro"] = dict(PRICES["gemini-4-argon"])
+PRICES["claude-sonnet-3-7"] = dict(PRICES["claude-3-7-sonnet"])
+PRICES["claude-sonnet-3-5"] = dict(PRICES["claude-3-5-sonnet"])
+PRICES["claude-haiku-3-5"] = dict(PRICES["claude-3-5-haiku"])
 EFFORT_SUFFIX = re.compile(
     r"(?:-(?:tiered-)?|\s*\()(minimal|extra[- ]low|low|medium|high|extra[- ]high|xhigh)\)?$",
     re.I,
@@ -209,9 +212,9 @@ WORKER_ELEMENT_RE = re.compile(
     r"^gemini-flash-worker-(agy|neon|carbon|argon|hydrogen|helium|titanium)(?:(?:-[a-z]|-trial)*)$",
     re.I,
 )
-CLAUDE_VARIANT_SUFFIX = re.compile(r"-(?:thinking|202\d{5}|latest)$", re.I)
+CLAUDE_VARIANT_SUFFIX = re.compile(r"(?:-(?:thinking|\(thinking\)|202\d{5}|latest)|\s*\(thinking\))$", re.I)
 CLAUDE_DOT_VER_RE = re.compile(r"(?<=\d)\.(?=\d)")
-CLAUDE_VER_FIRST_RE = re.compile(r"^claude-(\d+-\d+)-(opus|sonnet|haiku)$", re.I)
+CLAUDE_VER_FIRST_RE = re.compile(r"^claude-(\d+(?:-\d+)?)-(opus|sonnet|haiku)$", re.I)
 ANTIGRAVITY_BUILTIN_PREFIXES: tuple[str, ...] = ("gemini", "claude", "gpt-oss")
 _ISO_FRAC_RE = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
 DISPLAY_MODEL_ALIASES: dict[str, str] = {
@@ -427,7 +430,7 @@ def _extract_effort_str(text: str) -> str:
     if not text:
         return ""
     match = EFFORT_SUFFIX.search(text)
-    if not match and text.startswith("claude") and "-thinking" in text:
+    if not match and text.startswith("claude") and ("-thinking" in text or "(thinking)" in text):
         stripped = CLAUDE_VARIANT_SUFFIX.sub("", text).strip()
         match = EFFORT_SUFFIX.search(stripped)
     return re.sub(r"\s+", "-", match.group(1)) if match else ""
@@ -4049,7 +4052,7 @@ def _decode_usage_shard_v2(
     for grp in groups:
         if not isinstance(grp, list) or len(grp) < 5:
             continue
-        cid = intern(str(grp[0] or "")[:64])
+        cid = str(grp[0] or "")[:64]
         g1, g2, g3, g4 = grp[1], grp[2], grp[3], grp[4]
         ag_i = g1 if type(g1) is int else safe_int(g1, 0)
         k_i = g2 if type(g2) is int else safe_int(g2, 0)
@@ -6022,12 +6025,12 @@ def build_reconciliation(
             if seg_end_ts > seg_last_t + 1.0:
                 cc_append((seg_end_ts, seg_cum, w_idx))
 
-            # O(log N) exact window-local cost per snapshot via prefix sums (eliminates seg_rec_eff/cum arrays!)
+            # O(log N) exact window-local cost per snapshot via prefix sums (matches _s_range +1e-6 boundary!)
             for wp in w_pts:
                 if wp.get("is_reset_origin") or hi_seg <= lo_seg:
                     pt_win_cost_by_id[id(wp)] = 0.0
                     continue
-                pos = bisect_right(s_ts_arr, wp["ts"], lo_seg, hi_seg)
+                pos = bisect_left(s_ts_arr, wp["ts"] + 1e-6, lo_seg, hi_seg)
                 pt_win_cost_by_id[id(wp)] = round(s_pref_cost[pos] - base_cost, 4) if pos > lo_seg else 0.0
 
             def _emit_episode(
@@ -6694,9 +6697,12 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
     if not isinstance(sig, list) or len(sig) != 6 or not isinstance(rows, list) or not isinstance(agent, str):
         return None
     intern = sys.intern
-    agent = intern(agent)
-    kind = intern(kind) if isinstance(kind, str) else kind
-    conversation = intern(conversation) if isinstance(conversation, str) else conversation
+    if type(agent) is str:
+        agent = intern(agent)
+        entry["a"] = agent
+    if type(kind) is str:
+        kind = intern(kind)
+        entry["k"] = kind
     records: list[dict[str, Any]] = []
     append = records.append
     fromtimestamp = datetime.fromtimestamp
@@ -6728,8 +6734,11 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
             # Use OS historical DST rules for each timestamp rather than a single fixed offset.
             at = fromtimestamp(ts).astimezone()
             day_s = intern(at.date().isoformat())
-        model = intern(row[2]) if isinstance(row[2], str) else row[2]
-        raw_model = intern(row[3]) if isinstance(row[3], str) else row[3]
+        model = intern(row[2]) if type(row[2]) is str else row[2]
+        raw_model = intern(row[3]) if type(row[3]) is str else row[3]
+        if type(row) is list:
+            row[2] = model
+            row[3] = raw_model
         inp = int(row[4])
         out = int(row[5])
         cache_read = int(row[6])
@@ -6741,10 +6750,17 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
         cost = (inp * pt[0] + out * pt[1] + cache_read * pt[2] + cache_write * pt[3]) * 1e-6 if pt is not None else None
         eff = eff_cache.get(raw_model)
         if eff is None:
-            eff = intern(extract_effort(raw_model))
+            eff_raw = extract_effort(raw_model)
+            eff = intern(eff_raw) if type(eff_raw) is str else eff_raw
             eff_cache[raw_model] = eff
         rlen = len(row)
-        spk_val = intern(str(row[16])) if rlen > 16 else ""
+        if rlen > 16:
+            r16 = row[16]
+            spk_val = intern(r16) if type(r16) is str else intern(str(r16))
+            if type(row) is list:
+                row[16] = spk_val
+        else:
+            spk_val = ""
         append(
             {
                 "time": at,
@@ -6788,6 +6804,7 @@ class UsageStore:
         self._async_save = async_save
         self._save_lock = threading.Lock()
         self._save_gen = 0
+        self._bg_save_thread: threading.Thread | None = None
         self._disk_loaded = False
         self._tz_sig = _current_tz_sig()
         self._entries: dict[str, tuple[list[int], list[dict[str, Any]]]] = {}
@@ -6915,7 +6932,9 @@ class UsageStore:
                     return
                 self._write_cache_bytes(cache_path, data, gen=gen)
 
-            threading.Thread(target=_bg_write, daemon=True).start()
+            t = threading.Thread(target=_bg_write, daemon=True)
+            self._bg_save_thread = t
+            t.start()
         else:
             try:
                 data = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
@@ -6924,6 +6943,11 @@ class UsageStore:
             self._write_cache_bytes(cache_path, data, gen=gen)
 
     def flush_disk_cache(self) -> None:
+        t = self._bg_save_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
+        with self._save_lock:
+            pass
         if self._disk_dirty:
             self._save_disk_cache(force=True)
 
@@ -7054,7 +7078,10 @@ class UsageStore:
                             records_changed = True
                             continue
                         if new_tail is not None:
+                            self._tail_state.pop(key, None)
                             self._tail_state[key] = new_tail
+                            while len(self._tail_state) > 64:
+                                self._tail_state.pop(next(iter(self._tail_state)), None)
                         else:
                             self._tail_state.pop(key, None)
                         records.extend(parsed)
@@ -7086,7 +7113,10 @@ class UsageStore:
                         records_changed = True
                         continue
                     if new_tail is not None:
+                        self._tail_state.pop(key, None)
                         self._tail_state[key] = new_tail
+                        while len(self._tail_state) > 64:
+                            self._tail_state.pop(next(iter(self._tail_state)), None)
                     else:
                         self._tail_state.pop(key, None)
                     records.extend(parsed)
@@ -7104,6 +7134,11 @@ class UsageStore:
                             cache_changed = True
 
         links = self.get_side_question_links()
+        need_save_now = (
+            cache_changed
+            or sig_only_changed
+            or (self._disk_dirty and self._async_save and (time.monotonic() - self._last_async_save_mono) >= 10.0)
+        )
         if (
             not records_changed
             and not stale_keys
@@ -7112,26 +7147,12 @@ class UsageStore:
             and self._dedup_links_sig == self._links_sig
             and self._dedup_cache[1] == len(files)
         ):
-            if cache_changed:
+            if need_save_now:
                 self._save_disk_cache()
-            elif sig_only_changed:
-                now_m = time.monotonic()
-                if self._last_async_save_mono > 0.0 and (now_m - self._last_async_save_mono) < 10.0:
-                    self._disk_dirty = True
-                else:
-                    self._last_async_save_mono = now_m
-                    self._save_disk_cache()
             return self._dedup_cache
 
-        if cache_changed:
+        if need_save_now:
             self._save_disk_cache()
-        elif sig_only_changed or (self._disk_dirty and self._async_save and (time.monotonic() - self._last_async_save_mono) >= 10.0):
-            now_m = time.monotonic()
-            if self._last_async_save_mono > 0.0 and (now_m - self._last_async_save_mono) < 10.0:
-                self._disk_dirty = True
-            else:
-                self._last_async_save_mono = now_m
-                self._save_disk_cache()
 
         records, side_duplicates = deduplicate_side_questions(records, links)
         result = (records, len(files), errors, side_duplicates)
@@ -7167,14 +7188,16 @@ class UsageStore:
             ts_v = r.get("ts")
             if ts_v is None:
                 ts_v = r["time"].timestamp()
-                r["ts"] = ts_v
-            r["device_id"] = local_dev_id
-            r["device_name"] = local_dev_name
-            rid = r.get("response")
+            # Shallow-copy with local device tags so cached _entries/_tail_state dicts stay immutable for == checks!
+            lr = dict(r)
+            lr["ts"] = ts_v
+            lr["device_id"] = local_dev_id
+            lr["device_name"] = local_dev_name
+            rid = lr.get("response")
             if rid:
                 resp_add(rid)
-            fp_add((round(ts_v), r["model"] or "", r["input"] or 0, r["output"] or 0, r["cache_read"] or 0, r["cache_write"] or 0))
-            m_append(r)
+            fp_add((round(ts_v), lr["model"] or "", lr["input"] or 0, lr["output"] or 0, lr["cache_read"] or 0, lr["cache_write"] or 0))
+            m_append(lr)
 
         for pr in self._peer_records:
             if pr.get("device_id") == local_dev_id:
@@ -8813,6 +8836,12 @@ def run_worker() -> int:
             except BrokenPipeError:
                 return 0
     finally:
+        # Disarm SIGTERM/SIGINT while flushing disk cache so graceful idle sleep never bisects os.replace()
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
         store.flush_disk_cache()
     return 0
 

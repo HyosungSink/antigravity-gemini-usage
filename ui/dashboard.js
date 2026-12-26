@@ -181,7 +181,12 @@ function parseModelElement(modelName) {
     }
   }
   if (!raw.includes("/") && raw.startsWith("claude")) {
-    const m = raw.match(/^claude-(opus|sonnet|haiku)(?:-(\d+(?:-\d+)?))?/);
+    const m =
+      raw.match(/^claude-(opus|sonnet|haiku)(?:-(\d+(?:-\d+)?))?/) ||
+      (() => {
+        const vf = raw.match(/^claude-(\d+(?:-\d+)?)-(opus|sonnet|haiku)\b/);
+        return vf ? [vf[0], vf[2], vf[1]] : null;
+      })();
     if (m) {
       const tier = m[1];
       const ver = m[2] ? m[2].replace(/-/g, ".") : "";
@@ -1156,9 +1161,9 @@ function esc(v) {
 function hashColor(name) {
   if (FIXED_COLORS[name]) return FIXED_COLORS[name];
   const low = String(name || "").toLowerCase();
-  if (low.startsWith("claude-opus")) return "#c2410c";
-  if (low.startsWith("claude-sonnet")) return "#d97706";
-  if (low.startsWith("claude-haiku")) return "#0f766e";
+  if (low.startsWith("claude-opus") || /^claude-\d+(?:-\d+)?-opus\b/.test(low)) return "#c2410c";
+  if (low.startsWith("claude-sonnet") || /^claude-\d+(?:-\d+)?-sonnet\b/.test(low)) return "#d97706";
+  if (low.startsWith("claude-haiku") || /^claude-\d+(?:-\d+)?-haiku\b/.test(low)) return "#0f766e";
   if (low.startsWith("claude")) return "#c2410c";
   if (low.startsWith("gpt-oss")) return "#059669";
   let h = 0;
@@ -1766,10 +1771,76 @@ export function createUsageDashboard(mount, adapter) {
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
+  const BG_POLL_PAUSE_MS = 60 * 1000;
+  let windowFocused = typeof document !== "undefined" && typeof document.hasFocus === "function" ? document.hasFocus() : true;
+  let mountVisible = true;
+  let bgPaused = typeof document !== "undefined" && Boolean(document.hidden);
+  let bgPauseTimer = null;
+  let pendingBgReload = false;
+  let mountVisibilityObserver = null;
+
+  function isForegroundActive() {
+    if (typeof document !== "undefined" && document.hidden) return false;
+    return windowFocused && mountVisible;
+  }
+
+  function syncBackgroundPollState({ fromResume = false } = {}) {
+    if (destroyed) return;
+    if (isForegroundActive()) {
+      if (bgPauseTimer) {
+        clearTimeout(bgPauseTimer);
+        bgPauseTimer = null;
+      }
+      const wasPaused = bgPaused;
+      const hadPendingReload = pendingBgReload;
+      bgPaused = false;
+      pendingBgReload = false;
+      if (fromResume && (wasPaused || hadPendingReload) && state.data) {
+        const started = hadPendingReload
+          ? (canRunSilentRefresh({ forceReload: true }) ? (void refresh({ keepScroll: true, silent: true, forceReload: true }), true) : false)
+          : triggerForegroundRefresh();
+        maybeRefreshQuota();
+        maybeAutoSyncDrive();
+        if (!started) scheduleAutoRefresh();
+        scheduleMultiDeviceTimer();
+      } else if (fromResume) {
+        if (!autoRefreshTimer) scheduleAutoRefresh();
+        if (!multiDeviceTimer) scheduleMultiDeviceTimer();
+      }
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) {
+      if (bgPauseTimer) {
+        clearTimeout(bgPauseTimer);
+        bgPauseTimer = null;
+      }
+      bgPaused = true;
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+      clearTimeout(multiDeviceTimer);
+      multiDeviceTimer = null;
+      return;
+    }
+    // Unfocused desktop window or CSS-hidden iframe: pause background polling after 60s so backend idle auto-sleep can reclaim RAM
+    if (!bgPaused && !bgPauseTimer) {
+      bgPauseTimer = setTimeout(() => {
+        bgPauseTimer = null;
+        if (!destroyed && !isForegroundActive()) {
+          bgPaused = true;
+          clearTimeout(autoRefreshTimer);
+          autoRefreshTimer = null;
+          clearTimeout(multiDeviceTimer);
+          multiDeviceTimer = null;
+        }
+      }, BG_POLL_PAUSE_MS);
+    }
+  }
+
   function canRunSilentRefresh({ forceReload = false } = {}) {
     if (!state.data) return false;
+    if (typeof document !== "undefined" && document.hidden) return false;
+    if (bgPaused) return false;
     if (!forceReload && (state.settings.auto_refresh_sec || 0) <= 0) return false;
-    if (!forceReload && typeof document !== "undefined" && document.hidden) return false;
     if (!forceReload && state.activeTab === "settings") return false;
     if (state.loading || silentRefreshInFlight || searchTimer || pageFetchTimer) return false;
     if (state.settingsSaveState === "saving") return false;
@@ -1780,11 +1851,12 @@ export function createUsageDashboard(mount, adapter) {
   function scheduleAutoRefresh() {
     clearTimeout(autoRefreshTimer);
     autoRefreshTimer = null;
-    if (typeof document !== "undefined" && document.hidden) return;
+    if ((typeof document !== "undefined" && document.hidden) || bgPaused) return;
     const sec = state.settings.auto_refresh_sec || 0;
     if (sec <= 0) return;
     autoRefreshTimer = setTimeout(() => {
       autoRefreshTimer = null;
+      if ((typeof document !== "undefined" && document.hidden) || bgPaused) return;
       if (canRunSilentRefresh()) {
         void refresh({ keepScroll: true, silent: true });
       } else {
@@ -2077,14 +2149,18 @@ export function createUsageDashboard(mount, adapter) {
         updateQuotaViewsInPlace("quota");
         scheduleMultiDeviceTimer();
         if (shouldReloadReport && state.data) {
-          void refresh({ keepScroll: true, silent: !force, forceReload: true });
+          if (!force && ((typeof document !== "undefined" && document.hidden) || bgPaused)) {
+            pendingBgReload = true;
+          } else {
+            void refresh({ keepScroll: true, silent: !force, forceReload: true });
+          }
         }
       }
     }
   }
 
   function maybeRefreshQuota() {
-    if (typeof document !== "undefined" && document.hidden) return;
+    if ((typeof document !== "undefined" && document.hidden) || bgPaused) return;
     if (!quotaNeedsRefresh()) return;
     void refreshQuota({ force: false });
   }
@@ -2150,14 +2226,18 @@ export function createUsageDashboard(mount, adapter) {
         updateQuotaViewsInPlace("sync");
         scheduleMultiDeviceTimer();
         if (shouldReload && state.data) {
-          void refresh({ keepScroll: true, silent: !force, forceReload: true });
+          if (!force && ((typeof document !== "undefined" && document.hidden) || bgPaused)) {
+            pendingBgReload = true;
+          } else {
+            void refresh({ keepScroll: true, silent: !force, forceReload: true });
+          }
         }
       }
     }
   }
 
   function maybeAutoSyncDrive() {
-    if (typeof document !== "undefined" && document.hidden) return;
+    if ((typeof document !== "undefined" && document.hidden) || bgPaused) return;
     if (!driveSyncNeedsAutoRun()) return;
     void triggerDriveSync({ force: false });
   }
@@ -2165,7 +2245,7 @@ export function createUsageDashboard(mount, adapter) {
   function scheduleMultiDeviceTimer() {
     clearTimeout(multiDeviceTimer);
     multiDeviceTimer = null;
-    if (typeof document !== "undefined" && document.hidden) return;
+    if ((typeof document !== "undefined" && document.hidden) || bgPaused) return;
     const nowSec = Date.now() / 1000;
     let nextDelaySec = Infinity;
     const localQuotaUnavail = state.quota?.status === "unavailable" || (state.quota?.source === "peer_sync" && state.quota?.local_status === "unavailable");
@@ -3775,7 +3855,7 @@ export function createUsageDashboard(mount, adapter) {
     const globalTsList = [];
     const bucketsByModel = new Map();
     for (const mi of allowedIndices) {
-      bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], incs2: [], toks: [] });
+      bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], incs2: [], toks: [], rcs: [] });
     }
 
     let visibleReqTotal = 0;
@@ -3816,6 +3896,7 @@ export function createUsageDashboard(mount, adapter) {
       b.incs.push(val);
       if (isDualLatency) b.incs2.push(val2);
       b.toks.push(decoded.tok[i]);
+      b.rcs.push(ptRc);
     }
 
     const M = globalTsList.length;
@@ -3845,8 +3926,9 @@ export function createUsageDashboard(mount, adapter) {
     // Build shared X pixel coordinate array globalPx[0..M-1]
     const globalPx = new Float64Array(M);
     const baseIdleMs = rawSpanMs >= 6 * 3600e3 ? 30 * 60e3 : rawSpanMs >= 60 * 60e3 ? 10 * 60e3 : 3 * 60e3;
+    const slotCountHint = Math.max(1, Number(state.data?.series?.target_slots) || 1200);
     const idleThresholdMs = decoded.bucketed
-      ? Math.max(baseIdleMs, (rawSpanMs / 1200) * 2.5)
+      ? Math.max(baseIdleMs, (rawSpanMs / slotCountHint) * 2.5)
       : baseIdleMs;
     const breaks = [];
 
@@ -3916,7 +3998,7 @@ export function createUsageDashboard(mount, adapter) {
     if (pillEl) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
-      if (metric === "speed" || metric === "ttft_ms") modeLabel = tr.badgeTimed(M);
+      if (metric === "speed" || metric === "ttft_ms") modeLabel = tr.badgeTimed(decoded.bucketed ? visibleReqTotal : M);
       else if (metric === "requests") modeLabel = tr.badgeReqs(visibleReqTotal);
       else modeLabel = tr.badgePoints(decoded.bucketed ? visibleReqTotal : M);
       pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)}`;
@@ -3932,6 +4014,7 @@ export function createUsageDashboard(mount, adapter) {
       const px = new Float64Array(len);
       const incs = Float64Array.from(b.incs);
       const toks = Float64Array.from(b.toks);
+      const rcs = Float64Array.from(b.rcs);
       const ys = new Float64Array(len);
       const ys2 = isDualLatency ? Float64Array.from(b.incs2) : null;
       for (let j = 0; j < len; j++) px[j] = globalPx[b.gIdx[j]];
@@ -3953,6 +4036,7 @@ export function createUsageDashboard(mount, adapter) {
         ys2,
         incs,
         toks,
+        rcs,
         len,
       });
     }
@@ -3984,7 +4068,7 @@ export function createUsageDashboard(mount, adapter) {
         cx: padL + (si + 0.5) * slotPx,
         tStart: Infinity,
         tEnd: -Infinity,
-        perSeries: seriesList.map(() => ({ sum: 0, cnt: 0, sum2: 0, cnt2: 0 })),
+        perSeries: seriesList.map(() => ({ sum: 0, cnt: 0, reqCnt: 0, sum2: 0, cnt2: 0 })),
       }));
       seriesList.forEach((s, si) => {
         for (let j = 0; j < s.len; j++) {
@@ -3995,16 +4079,19 @@ export function createUsageDashboard(mount, adapter) {
           if (s.xs[j] < slot.tStart) slot.tStart = s.xs[j];
           if (s.xs[j] > slot.tEnd) slot.tEnd = s.xs[j];
           const cell = slot.perSeries[si];
+          const wRc = s.rcs ? Math.max(1, s.rcs[j] || 1) : 1;
           const v1 = s.incs[j];
           if (!Number.isNaN(v1)) {
-            cell.sum += v1;
-            cell.cnt += 1;
+            cell.sum += isInstant ? (v1 * wRc) : v1;
+            cell.cnt += wRc;
+            cell.reqCnt += wRc;
           }
           if (isDualLatency && s.ys2) {
             const v2 = s.ys2[j];
             if (!Number.isNaN(v2)) {
-              cell.sum2 += v2;
-              cell.cnt2 += 1;
+              cell.sum2 += v2 * wRc;
+              cell.cnt2 += wRc;
+              if (Number.isNaN(v1)) cell.reqCnt += wRc;
             }
           }
         }
@@ -4814,15 +4901,17 @@ export function createUsageDashboard(mount, adapter) {
             if (!cell.cnt && !cell.cnt2) return;
             const valL = cell.cnt > 0 ? cell.sum / cell.cnt : 0;
             const valR = cell.cnt2 > 0 ? cell.sum2 / cell.cnt2 : 0;
-            totalCnt += Math.max(cell.cnt, cell.cnt2);
-            rows.push({ key: s.key, color: s.color, val: valR || valL, valL, valR, cnt: Math.max(cell.cnt, cell.cnt2) });
+            const rcSlot = cell.reqCnt || Math.max(cell.cnt, cell.cnt2);
+            totalCnt += rcSlot;
+            rows.push({ key: s.key, color: s.color, val: valR || valL, valL, valR, cnt: rcSlot });
             return;
           }
           if (!cell.cnt) return;
           const val = isInstant ? cell.sum / cell.cnt : cell.sum;
           sum += val;
-          totalCnt += cell.cnt;
-          rows.push({ key: s.key, color: s.color, val, cnt: cell.cnt });
+          const rcSlot = cell.reqCnt || cell.cnt;
+          totalCnt += rcSlot;
+          rows.push({ key: s.key, color: s.color, val, cnt: rcSlot });
         });
         rows.sort((a, b) => b.val - a.val);
         let title = "—";
@@ -9284,6 +9373,10 @@ export function createUsageDashboard(mount, adapter) {
 
   // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
   const onMountPointerDown = (ev) => {
+    if (!windowFocused) {
+      windowFocused = true;
+      syncBackgroundPollState({ fromResume: true });
+    }
     if (ev.button === 0) isPointerDown = true;
   };
   const onWindowContextMenu = () => {
@@ -9312,6 +9405,8 @@ export function createUsageDashboard(mount, adapter) {
       setTimeout(() => { if (!destroyed) void flushPendingBlurCommit(); }, 0);
     }
     setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
+    windowFocused = false;
+    syncBackgroundPollState();
   };
   const onMountFocusOut = () => {
     setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
@@ -9351,24 +9446,35 @@ export function createUsageDashboard(mount, adapter) {
     return true;
   };
   const onVisibilityChange = () => {
-    if (typeof document !== "undefined" && !document.hidden) {
-      const started = triggerForegroundRefresh();
-      maybeRefreshQuota();
-      maybeAutoSyncDrive();
-      if (!started) scheduleAutoRefresh();
-      scheduleMultiDeviceTimer();
-    } else {
-      clearTimeout(autoRefreshTimer);
-      autoRefreshTimer = null;
-      clearTimeout(multiDeviceTimer);
-      multiDeviceTimer = null;
-    }
+    syncBackgroundPollState({ fromResume: typeof document !== "undefined" && !document.hidden });
   };
   const onWindowFocus = () => {
-    triggerForegroundRefresh();
-    maybeRefreshQuota();
-    maybeAutoSyncDrive();
+    windowFocused = true;
+    syncBackgroundPollState({ fromResume: true });
+    if (isForegroundActive()) {
+      triggerForegroundRefresh();
+      maybeRefreshQuota();
+      maybeAutoSyncDrive();
+    }
   };
+  if (typeof IntersectionObserver === "function") {
+    try {
+      mountVisibilityObserver = new IntersectionObserver((entries) => {
+        if (destroyed) return;
+        const ent = entries && entries[entries.length - 1];
+        if (!ent) return;
+        const vis = Boolean(ent.isIntersecting);
+        if (vis !== mountVisible) {
+          mountVisible = vis;
+          syncBackgroundPollState({ fromResume: vis });
+        }
+      }, { threshold: 0 });
+      mountVisibilityObserver.observe(mount);
+    } catch {}
+  }
+  if (!isForegroundActive()) {
+    syncBackgroundPollState();
+  }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
@@ -9398,8 +9504,14 @@ export function createUsageDashboard(mount, adapter) {
     clearTimeout(autoRefreshTimer);
     clearTimeout(multiDeviceTimer);
     clearTimeout(searchTimer);
+    clearTimeout(bgPauseTimer);
+    bgPauseTimer = null;
     cancelPendingChartWork({ abortDrag: true });
     if (resizeObserver) resizeObserver.disconnect();
+    if (mountVisibilityObserver) {
+      mountVisibilityObserver.disconnect();
+      mountVisibilityObserver = null;
+    }
     if (darkMediaQuery && onDarkMediaChange && darkMediaQuery.removeEventListener) {
       try { darkMediaQuery.removeEventListener("change", onDarkMediaChange); } catch {}
     }

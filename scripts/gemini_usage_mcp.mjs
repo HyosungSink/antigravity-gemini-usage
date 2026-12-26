@@ -4,7 +4,6 @@ import { spawn } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -31,12 +30,17 @@ function escHtml(value) {
 }
 
 // --- Persistent async Python worker with coalescing, bounded micro-cache & idle auto-sleep ---
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_MCP_STDIN_LINE_BYTES = 4 * 1024 * 1024;
 function parseIdleMs(raw, defaultMs) {
-  if (raw === undefined || raw === null || raw === "") return defaultMs;
-  const n = Number(raw);
+  if (raw === undefined || raw === null) return defaultMs;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return defaultMs;
+  const n = Number(trimmed);
   if (!Number.isFinite(n) || n < 0) return defaultMs;
   if (n === 0) return 0;
-  return Math.max(100, Math.floor(n));
+  return Math.min(MAX_TIMEOUT_MS, Math.max(100, Math.floor(n)));
 }
 const WORKER_IDLE_MS = parseIdleMs(process.env.GEMINI_WORKER_IDLE_MS, 3 * 60 * 1000);
 let workerProc = null;
@@ -45,6 +49,9 @@ let workerIdleTimer = null;
 let shuttingDown = false;
 let cacheEpoch = 0;
 let settingsEpoch = 0;
+let settingsWritesInFlight = 0;
+let settingsWriteChain = Promise.resolve();
+const exitingWorkers = new Set();
 let quotaProc = null;
 let quotaInflight = null;
 let quotaInflightForced = false;
@@ -94,6 +101,7 @@ function invalidateQueryCache() {
 }
 
 function getMicroCache(key) {
+  if (settingsWritesInFlight > 0) return null;
   const entry = microCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.at >= CACHE_TTL_MS) {
@@ -104,6 +112,7 @@ function getMicroCache(key) {
 }
 
 function setMicroCache(key, data) {
+  if (settingsWritesInFlight > 0) return;
   const now = Date.now();
   for (const [k, v] of microCache) {
     if (now - v.at >= CACHE_TTL_MS) microCache.delete(k);
@@ -137,6 +146,51 @@ function clearWorkerIdleTimer() {
   }
 }
 
+function hasPendingFor(targetProc) {
+  for (const entry of pending.values()) {
+    if (entry.proc === targetProc) return true;
+  }
+  return false;
+}
+
+function trackExitingWorker(proc) {
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (exitingWorkers.has(proc)) return;
+  exitingWorkers.add(proc);
+  const cleanup = () => {
+    exitingWorkers.delete(proc);
+    proc.removeListener("exit", cleanup);
+    proc.removeListener("close", cleanup);
+    proc.removeListener("error", cleanup);
+  };
+  proc.once("exit", cleanup);
+  proc.once("close", cleanup);
+  proc.once("error", cleanup);
+}
+
+function waitForProcExit(proc, budgetMs = 2000) {
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      proc.removeListener("exit", finish);
+      proc.removeListener("close", finish);
+      proc.removeListener("error", finish);
+      resolve();
+    };
+    const t = setTimeout(finish, budgetMs);
+    if (typeof t.unref === "function") t.unref();
+    proc.once("exit", finish);
+    proc.once("close", finish);
+    proc.once("error", finish);
+  });
+}
+
 function scheduleWorkerIdleCheck(delayMs = WORKER_IDLE_MS) {
   clearWorkerIdleTimer();
   if (shuttingDown || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
@@ -144,52 +198,70 @@ function scheduleWorkerIdleCheck(delayMs = WORKER_IDLE_MS) {
   workerIdleTimer = setTimeout(() => {
     workerIdleTimer = null;
     if (shuttingDown || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
-    if (pending.size > 0 || inflight.size > 0) {
+    if (hasPendingFor(workerProc) || inflight.size > 0 || settingsWritesInFlight > 0) {
       scheduleWorkerIdleCheck(WORKER_IDLE_MS);
       return;
     }
     microCache.clear();
-    stopWorker(workerProc, { graceful: true });
+    stopWorker(workerProc, { graceful: true, reason: "idle worker sleep" });
   }, waitMs);
   if (typeof workerIdleTimer.unref === "function") workerIdleTimer.unref();
 }
 
-function stopWorker(targetProc = workerProc, { graceful = false } = {}) {
+function terminateWorkerProc(targetProc, { graceful = false, immediate = false } = {}) {
+  if (!targetProc) return;
+  try {
+    if (targetProc.stdin && !targetProc.stdin.destroyed) targetProc.stdin.end();
+  } catch {}
+  if (!targetProc.pid || targetProc.exitCode !== null || targetProc.signalCode !== null) return;
+  if (immediate) {
+    try { targetProc.kill("SIGKILL"); } catch {}
+    return;
+  }
+  if (graceful) {
+    const termTimer = setTimeout(() => {
+      if (targetProc.exitCode === null && targetProc.signalCode === null) {
+        try { targetProc.kill("SIGTERM"); } catch {}
+      }
+    }, 1500);
+    const killTimer = setTimeout(() => {
+      if (targetProc.exitCode === null && targetProc.signalCode === null) {
+        try { targetProc.kill("SIGKILL"); } catch {}
+      }
+    }, 3000);
+    if (typeof termTimer.unref === "function") termTimer.unref();
+    if (typeof killTimer.unref === "function") killTimer.unref();
+    targetProc.once("exit", () => {
+      clearTimeout(termTimer);
+      clearTimeout(killTimer);
+    });
+  } else {
+    try { targetProc.kill("SIGTERM"); } catch {}
+    const killTimer = setTimeout(() => {
+      if (targetProc.exitCode === null && targetProc.signalCode === null) {
+        try { targetProc.kill("SIGKILL"); } catch {}
+      }
+    }, 1200);
+    if (typeof killTimer.unref === "function") killTimer.unref();
+    targetProc.once("exit", () => clearTimeout(killTimer));
+  }
+}
+
+function stopWorker(targetProc = workerProc, { graceful = false, immediate = false, reason = "" } = {}) {
   if (!targetProc) return;
   if (workerProc === targetProc) {
     clearWorkerIdleTimer();
     workerProc = null;
   }
-  try {
-    if (targetProc.stdin && !targetProc.stdin.destroyed) targetProc.stdin.end();
-  } catch {}
-  if (targetProc.pid && targetProc.exitCode === null && targetProc.signalCode === null) {
-    if (graceful) {
-      const termTimer = setTimeout(() => {
-        if (targetProc.exitCode === null && targetProc.signalCode === null) {
-          try { targetProc.kill("SIGTERM"); } catch {}
-        }
-      }, 150);
-      const killTimer = setTimeout(() => {
-        if (targetProc.exitCode === null && targetProc.signalCode === null) {
-          try { targetProc.kill("SIGKILL"); } catch {}
-        }
-      }, 1500);
-      if (typeof termTimer.unref === "function") termTimer.unref();
-      if (typeof killTimer.unref === "function") killTimer.unref();
-      targetProc.once("exit", () => {
-        clearTimeout(termTimer);
-        clearTimeout(killTimer);
-      });
-    } else if (!targetProc.killed) {
-      try { targetProc.kill(); } catch {}
-    }
-  }
-  if (shuttingDown) {
-    const err = new Error("usage server is shutting down");
-    err.isShutdownError = true;
-    rejectPendingFor(targetProc, err);
-  }
+  trackExitingWorker(targetProc);
+  terminateWorkerProc(targetProc, { graceful, immediate });
+  const err = new Error(
+    reason || (shuttingDown ? "usage server is shutting down" : "usage worker recycled")
+  );
+  if (shuttingDown) err.isShutdownError = true;
+  else err.isRecycledError = true;
+  err.workerProc = targetProc;
+  rejectPendingFor(targetProc, err);
 }
 
 function rejectPendingFor(targetProc, err) {
@@ -208,8 +280,17 @@ function ensureWorker() {
     err.isShutdownError = true;
     throw err;
   }
-  if (workerProc && !workerProc.killed && workerProc.exitCode === null && workerProc.signalCode === null) {
+  if (isWorkerAlive(workerProc)) {
     return workerProc;
+  }
+  if (workerProc) {
+    const stale = workerProc;
+    if (stale.pid && stale.exitCode === null && stale.signalCode === null) {
+      stopWorker(stale, { reason: "usage worker stdin no longer writable" });
+    } else {
+      clearWorkerIdleTimer();
+      workerProc = null;
+    }
   }
   const proc = spawn("python3", [REPORTER, "--worker"], {
     cwd: ROOT,
@@ -217,11 +298,22 @@ function ensureWorker() {
   });
   workerProc = proc;
 
-  const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
+  const stdoutDecoder = new StringDecoder("utf8");
+  let stdoutLineBuf = "";
+  let stdoutLineBytes = 0;
+
+  const handleStdoutFrame = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
     let msg;
-    try { msg = JSON.parse(line); } catch { return; }
+    try { msg = JSON.parse(trimmed); } catch {
+      stopWorker(proc, { reason: "malformed JSON frame from usage worker" });
+      return;
+    }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      stopWorker(proc, { reason: "invalid IPC frame from usage worker" });
+      return;
+    }
     const entry = pending.get(msg.id);
     if (!entry) return;
     pending.delete(msg.id);
@@ -231,6 +323,27 @@ function ensureWorker() {
       const appErr = new Error(msg.error || "usage worker error");
       appErr.isWorkerAppError = true;
       entry.reject(appErr);
+    }
+  };
+
+  proc.stdout.on("data", (chunk) => {
+    if (workerProc !== proc && !hasPendingFor(proc)) return;
+    stdoutLineBytes += chunk.length;
+    if (stdoutLineBytes > MAX_WORKER_LINE_BYTES) {
+      stdoutLineBuf = "";
+      stdoutLineBytes = 0;
+      stopWorker(proc, { reason: "usage worker response exceeded size limit" });
+      return;
+    }
+    stdoutLineBuf += stdoutDecoder.write(chunk);
+    let nl = stdoutLineBuf.indexOf("\n");
+    while (nl !== -1) {
+      const frame = stdoutLineBuf.slice(0, nl);
+      stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+      stdoutLineBytes = Buffer.byteLength(stdoutLineBuf, "utf8");
+      handleStdoutFrame(frame);
+      if (workerProc !== proc && !hasPendingFor(proc)) return;
+      nl = stdoutLineBuf.indexOf("\n");
     }
   });
 
@@ -242,18 +355,30 @@ function ensureWorker() {
 
   proc.stdin.on("error", (err) => {
     err.workerProc = proc;
-    if (workerProc === proc) workerProc = null;
+    if (shuttingDown) return;
+    if (workerProc === proc) {
+      clearWorkerIdleTimer();
+      workerProc = null;
+    }
+    trackExitingWorker(proc);
     rejectPendingFor(proc, err);
   });
 
   proc.on("error", (err) => {
     err.workerProc = proc;
-    if (workerProc === proc) workerProc = null;
+    if (workerProc === proc) {
+      clearWorkerIdleTimer();
+      workerProc = null;
+    }
     rejectPendingFor(proc, err);
   });
 
   proc.on("close", (code) => {
     stderrBuf = (stderrBuf + stderrDecoder.end()).slice(-2048);
+    const tailOut = stdoutLineBuf + stdoutDecoder.end();
+    stdoutLineBuf = "";
+    stdoutLineBytes = 0;
+    if (tailOut.trim()) handleStdoutFrame(tailOut);
     if (workerProc === proc) {
       clearWorkerIdleTimer();
       workerProc = null;
@@ -264,18 +389,21 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 15000) {
+async function sendWorkerRequest(payload, timeoutMs = 30000) {
+  if (!isWorkerAlive(workerProc) && exitingWorkers.size > 0 && !shuttingDown) {
+    await Promise.all([...exitingWorkers].map((p) => waitForProcExit(p, 1800)));
+  }
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
     clearWorkerIdleTimer();
     const id = ++workerSeq;
     const settleResolve = (val) => {
-      if (pending.size === 0) scheduleWorkerIdleCheck();
+      if (isWorkerAlive(workerProc) && !hasPendingFor(workerProc)) scheduleWorkerIdleCheck();
       resolve(val);
     };
     const settleReject = (err) => {
-      if (pending.size === 0) scheduleWorkerIdleCheck();
+      if (isWorkerAlive(workerProc) && !hasPendingFor(workerProc)) scheduleWorkerIdleCheck();
       reject(err);
     };
     const timer = setTimeout(() => {
@@ -299,11 +427,21 @@ function sendWorkerRequest(payload, timeoutMs = 15000) {
 }
 
 function shouldRecycleWorker(err) {
-  if (!err || err.isWorkerAppError) return false;
+  if (!err || err.isWorkerAppError || err.isShutdownError) return false;
   const failedProc = err.workerProc;
   if (!failedProc || workerProc !== failedProc) return false;
-  if (err.timedOut || failedProc.exitCode !== null || failedProc.signalCode !== null || failedProc.killed) return true;
-  return ![...pending.values()].some((entry) => entry.proc === failedProc);
+  if (
+    err.timedOut ||
+    failedProc.exitCode !== null ||
+    failedProc.signalCode !== null ||
+    failedProc.killed ||
+    !failedProc.stdin ||
+    failedProc.stdin.destroyed ||
+    !failedProc.stdin.writable
+  ) {
+    return true;
+  }
+  return !hasPendingFor(failedProc);
 }
 
 async function sendWorkerWithRetry(req) {
@@ -990,6 +1128,7 @@ function compactSeries(series, targetSlots = 600) {
   const out = {
     mode: "per_request",
     bucketed: true,
+    target_slots: targetSlots,
     raw_count: Number(series.raw_count) || rawCountTotal,
     models: Array.isArray(series.models) ? series.models : [],
     t0: outT0,
@@ -1149,19 +1288,23 @@ async function handle(message) {
         return;
       }
       if (name === appDataTool.name || name === "get_gemini_usage_data") {
+        const reqOffset = Number(args.offset || 0) || 0;
+        const reqModel = args.model || "";
+        const reqQ = args.q || "";
         const data = await queryUsage({
           period: args.period || "default",
           start: args.start || "",
           end: args.end || "",
           source: args.source || "all",
           device: args.device || "all",
-          model: args.model || "",
-          q: args.q || "",
+          model: reqModel,
+          q: reqQ,
           limit: args.limit || 250,
-          offset: args.offset || 0,
+          offset: reqOffset,
+          ensurePageFit: reqOffset === 0 && !reqModel && !reqQ,
           includeReconcile: Boolean(args.include_reconcile),
           includeTraffic: Boolean(args.include_traffic),
-          bypassCache: true,
+          bypassCache: Boolean(args.fresh),
         });
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify({ ok: true, requests: data.totals?.requests || 0 }) }],
@@ -1170,13 +1313,26 @@ async function handle(message) {
         return;
       }
       if (name === appSettingsTool.name) {
-        const saved = await sendWorkerWithRetry({
-          cmd: "save_settings",
-          settings: args,
-          reset: Boolean(args.reset),
-        });
-        settingsEpoch += 1;
-        invalidateQueryCache();
+        const runSave = settingsWriteChain
+          .catch(() => {})
+          .then(async () => {
+            settingsWritesInFlight += 1;
+            settingsEpoch += 1;
+            invalidateQueryCache();
+            try {
+              return await sendWorkerWithRetry({
+                cmd: "save_settings",
+                settings: args,
+                reset: Boolean(args.reset),
+              });
+            } finally {
+              settingsWritesInFlight = Math.max(0, settingsWritesInFlight - 1);
+              settingsEpoch += 1;
+              invalidateQueryCache();
+            }
+          });
+        settingsWriteChain = runSave.catch(() => {});
+        const saved = await runSave;
         send(result(message.id, {
           content: [{ type: "text", text: JSON.stringify(saved) }],
           structuredContent: saved,
@@ -1224,25 +1380,79 @@ async function handle(message) {
   }
 }
 
-const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-input.on("line", (line) => {
-  if (!line.trim()) return;
+// Bounded manual '\n' stdin framing (prevents readline OOM on oversized MCP lines)
+const stdinDecoder = new StringDecoder("utf8");
+let stdinLineBuf = "";
+let stdinLineBytes = 0;
+let stdinSkippingLine = false;
+
+const dispatchMcpLine = (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
   try {
-    void handle(JSON.parse(line));
+    void handle(JSON.parse(trimmed));
   } catch (e) {
     process.stderr.write(`${e?.stack || e}\n`);
   }
+};
+
+process.stdin.on("data", (chunk) => {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  if (stdinSkippingLine) {
+    const nlIdx = buf.indexOf(0x0a);
+    if (nlIdx === -1) return;
+    stdinSkippingLine = false;
+    stdinLineBuf = "";
+    stdinLineBytes = 0;
+    const rest = buf.subarray(nlIdx + 1);
+    if (rest.length) process.stdin.emit("data", rest);
+    return;
+  }
+  stdinLineBytes += buf.length;
+  if (stdinLineBytes > MAX_MCP_STDIN_LINE_BYTES) {
+    const nlIdx = buf.indexOf(0x0a);
+    stdinLineBuf = "";
+    stdinLineBytes = 0;
+    process.stderr.write("MCP stdin line exceeded size limit; dropped\n");
+    if (nlIdx === -1) {
+      stdinSkippingLine = true;
+    } else {
+      const rest = buf.subarray(nlIdx + 1);
+      if (rest.length) process.stdin.emit("data", rest);
+    }
+    return;
+  }
+  stdinLineBuf += stdinDecoder.write(buf);
+  let nl = stdinLineBuf.indexOf("\n");
+  while (nl !== -1) {
+    const frame = stdinLineBuf.slice(0, nl);
+    stdinLineBuf = stdinLineBuf.slice(nl + 1);
+    stdinLineBytes = Buffer.byteLength(stdinLineBuf, "utf8");
+    dispatchMcpLine(frame);
+    nl = stdinLineBuf.indexOf("\n");
+  }
 });
-function shutdownAll() {
+
+function shutdownAll({ immediate = false } = {}) {
   shuttingDown = true;
   const shutdownErr = new Error("usage server is shutting down");
   shutdownErr.isShutdownError = true;
-  stopWorker();
+  stopWorker(workerProc, { immediate });
+  for (const p of [...exitingWorkers]) {
+    terminateWorkerProc(p, { immediate });
+  }
   stopQuotaProc(quotaProc, shutdownErr);
   stopSyncProc(syncProc, shutdownErr);
 }
 
-input.on("close", shutdownAll);
+process.stdin.on("end", () => {
+  const tail = stdinLineBuf + stdinDecoder.end();
+  stdinLineBuf = "";
+  stdinLineBytes = 0;
+  if (!stdinSkippingLine && tail.trim()) dispatchMcpLine(tail);
+  shutdownAll();
+});
+process.stdin.on("close", () => shutdownAll());
 process.stdout.on("error", (err) => {
   if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) {
     shutdownAll();
@@ -1251,7 +1461,7 @@ process.stdout.on("error", (err) => {
 });
 process.on("SIGTERM", () => { shutdownAll(); process.exit(0); });
 process.on("SIGINT", () => { shutdownAll(); process.exit(0); });
-process.on("exit", shutdownAll);
+process.on("exit", () => shutdownAll({ immediate: true }));
 
 // Preload lightweight HTML shell only; spawn Python worker lazily on first tool call
 loadAppHtml();

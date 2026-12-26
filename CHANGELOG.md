@@ -4,7 +4,20 @@
 
 ---
 
-## [1.1.0] - 2026-12-20 ~ 2026-12-26
+## [1.1.0] - 2026-12-20 ~ 2026-12-27
+
+### 2026-12-27 · 全栈深度审计 11 项问题修复与失焦 60 秒后台暂停轮询
+- **失焦窗口 / CSS 隐藏 iframe 60 秒自动停轮询（`ui/dashboard.js`）**
+  - 新增 `window` focus/blur 与 `IntersectionObserver` 可见性追踪：当窗口失焦或宿主 iframe 不可见满 60 秒时自动暂停 10 秒轮询与多设备定时器（且隐藏/暂停期间异步额度与同步完成不再绕过后台态强刷，改为标记 `pendingBgReload`），确保后端 3 分钟空闲休眠真正落地至 `0 MB`；重新聚焦/切回时 0ms 立即恢复并补拉最新数据；
+- **Claude 3.5 / 3.7 / 4 与 `(Thinking)` 计价与徽章修复（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `ui/dashboard.js`）**
+  - 补齐 `claude-sonnet-3-7` / `claude-sonnet-3-5` / `claude-haiku-3-5` 规范键名映射，扩展 `CLAUDE_VARIANT_SUFFIX` 与 `CLAUDE_VER_FIRST_RE` 以正确归一化 `(Thinking)` 括号后缀与 `claude-4-sonnet/opus`，同步适配前端徽章与固定配色；
+- **磁盘缓存节流自锁、优雅休眠写盘安全与冷唤醒零重复查询（`gemini_usage.py` / `magpie/service.mjs` / `scripts/gemini_usage_mcp.mjs` / `ui/mcp-entry.js`）**
+  - 修复 `UsageStore.load()` 在调用 `_save_disk_cache()` 前提前写入 `_last_async_save_mono` 导致的节流自锁，并在 `flush_disk_cache()` 中等待在途后台写线程且在 Worker `finally` 屏蔽 `SIGTERM/SIGINT`；
+  - `magpie/service.mjs` 与 `gemini_usage_mcp.mjs` 将优雅休眠宽限提至 1.5s/3.0s、追踪 `exitingWorkers` 并在拉起新 Worker 前等待旧 Worker 落盘退出、补齐 `settingsWritesInFlight` 写围栏与 16 MiB 有界手动行分帧（替换无界 `readline`）、将 MCP Worker 超时提升至 30s；
+  - 对齐 Magpie SSR 与 `/api/data` 的 `ensurePageFit` 参数、`HEAD /` 短路不唤醒休眠 Worker，并在 MCP `get_usage_data` 去除无条件 `bypassCache: true` 同时将 `ui/mcp-entry.js` 冷启动回退宽限提至 5s，消除冷唤醒背靠背双查询；
+- **内存驻留与图表细节修正（`gemini_usage.py` / `ui/dashboard.js`）**
+  - 停止对高基数 `conversation`/`cid` 调用 `sys.intern()`、改用 `type(x) is str` 安全驻留并与 `_serialized` 共享驻留引用，对 `_tail_state` 增加 64 条 LRU 上限；`_refresh_merged_view()` 浅拷贝本地记录避免破坏增量 `==` 判等；
+  - 对齐 `pt_win_cost_by_id` 与 `_s_range` 的 `+1e-6s` 边界；MCP `compactSeries()` 透传 `target_slots` 修复 250 槽降采样图在「压缩空闲」下碎裂成散点的问题，并修正分桶柱状图悬浮窗与头部徽章为真实请求数 `rc`。
 
 ### 2026-12-26 · 内存治理、按需懒启动与空闲自动休眠（空闲零常驻 Python 内存）
 - **取消启动期急切拉起 Python 常驻进程（`magpie/service.mjs` / `scripts/gemini_usage_mcp.mjs`）**
