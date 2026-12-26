@@ -4,6 +4,21 @@
 
 ---
 
+## [1.1.1] - 2026-12-27
+
+### 隐私保护与本地服务安全加固
+- **Google Drive 多设备同步最小权限与凭据安全（`docs/multi-device-sync.md` / `skills/antigravity-local-usage/scripts/gemini_usage.py`）**
+  - 将多设备同步指南中的 Google Drive OAuth 权限从全盘 `https://www.googleapis.com/auth/drive` 收窄为最小权限 `https://www.googleapis.com/auth/drive.file`（仅允许访问本工具自身创建的同步目录与分片文件）；
+  - 将终端登录示例中的明文 `--client-secret` 命令行参数替换为 `read -rs` 无回显输入，避免 OAuth 凭据残留在 `~/.zsh_history` / `~/.bash_history` 与进程列表；
+  - 新初始化设备不再默认使用真实主机名（`socket.gethostname()`）生成 `device_name` 与 `device_id`，改为中性系统标签（`Mac` / `Linux` / `Windows` / `Device`）与匿名随机标识 `dev-<12hex>`（已有本地 `device-id` / `settings.json` / 环境变量完全保留不变）。
+- **MCP 模型上下文数据最小化（`scripts/gemini_usage_mcp.mjs`）**
+  - 对暴露给模型的 `show_gemini_usage` 返回体增加 `sanitizeShowStructuredContent()`：将 `requests[].conversation` 匿名化为 12 位 SHA-256 哈希、隐藏 `drive_sync.folder_id`、剔除 `devices[].platform` 并脱敏错误信息中的本机文件系统路径；仅 UI 可见的 `get_usage_data`（`visibility: ["app"]`）保持完整展示能力。
+- **本地缓存权限、脱敏键名与 Magpie 回环接口鉴权（`gemini_usage.py` / `magpie/service.mjs` / `ui/magpie-entry.js`）**
+  - 所有本地缓存与配置目录/文件（`records-cache-v*.json`、`settings.json`、`device-id`、`quota-history.jsonl`、`drive-traffic.jsonl`、`sync-peers/`）统一收紧为 POSIX `0700` / `0600` 权限；缓存文件键名改为脱敏相对/哈希键（无损兼容迁移历史绝对路径缓存）；所有异常/子进程报错路径统一经 `_safe_error_text()` 脱敏；对端同步 `.gz` 分片增加 64 MiB 有界解压防护；
+  - `magpie/service.mjs` 全部 `/api/*`（除 `/api/health`）强制校验每启动随机 192-bit `X-Page-Token`（阻断无 `Origin` 的本机探针与未授权写入），为 HTML 响应启用每请求随机 Nonce `Content-Security-Policy` 与 `Referrer-Policy: no-referrer`，为 `/icon.svg` 启用 `default-src 'none'`，并在服务端重启后通过 `401 reload_required` 引导前端无感重载。
+
+---
+
 ## [1.1.0] - 2026-12-20 ~ 2026-12-27
 
 ### 2026-12-27（二轮加固）· 智能 iframe 可见暂停、Buffer 逐帧解析与全栈 13 项边界修复

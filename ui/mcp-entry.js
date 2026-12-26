@@ -38,7 +38,7 @@ async function boot() {
     return;
   }
 
-  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.0" }, {});
+  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.1" }, {});
   let receivedInput = false;
   let receivedResult = false;
   const bootStart = performance.now();

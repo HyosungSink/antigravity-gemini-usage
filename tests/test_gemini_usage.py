@@ -2414,17 +2414,18 @@ class UsageTests(unittest.TestCase):
                             "import { startServer } from './magpie/service.mjs';"
                             "const srv = await startServer({ port: 0 });"
                             "try {"
-                            "  const rGet = await fetch(`${srv.url}api/quota?force=1`);"
+                            "  const tok = { 'X-Page-Token': srv.pageToken };"
+                            "  const rGet = await fetch(`${srv.url}api/quota?force=1`, { headers: tok });"
                             "  if (rGet.status !== 405) throw new Error(`GET quota expected 405, got ${rGet.status}`);"
-                            "  const rHead = await fetch(`${srv.url}api/quota?force=1`, { method: 'HEAD' });"
+                            "  const rHead = await fetch(`${srv.url}api/quota?force=1`, { method: 'HEAD', headers: tok });"
                             "  if (rHead.status !== 405) throw new Error(`HEAD quota expected 405, got ${rHead.status}`);"
-                            "  const rCsrf = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' }, body: '{}' });"
+                            "  const rCsrf = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { ...tok, 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' }, body: '{}' });"
                             "  if (rCsrf.status !== 403) throw new Error(`CSRF quota expected 403, got ${rCsrf.status}`);"
-                            "  const rCt = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });"
+                            "  const rCt = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { ...tok, 'Content-Type': 'text/plain' }, body: '{}' });"
                             "  if (rCt.status !== 415) throw new Error(`non-JSON quota expected 415, got ${rCt.status}`);"
-                            "  const rSyncCt = await fetch(`${srv.url}api/sync`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });"
+                            "  const rSyncCt = await fetch(`${srv.url}api/sync`, { method: 'POST', headers: { ...tok, 'Content-Type': 'text/plain' }, body: '{}' });"
                             "  if (rSyncCt.status !== 415) throw new Error(`non-JSON sync expected 415, got ${rSyncCt.status}`);"
-                            "  const rOk = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: false }) });"
+                            "  const rOk = await fetch(`${srv.url}api/quota`, { method: 'POST', headers: { ...tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ force: false }) });"
                             "  if (rOk.status !== 200) throw new Error(`POST quota expected 200, got ${rOk.status}`);"
                             "} finally { await srv.stop(); }"
                         ),
@@ -3559,12 +3560,13 @@ await new Promise((resolve) => blocker.close(resolve));
 const srv = await startServer({ host: "127.0.0.1", port: 0 });
 try {
   const port = srv.port;
-  const rDefault = await fetch(`http://127.0.0.1:${port}/api/data?period=7d`);
+  const tok = { "X-Page-Token": srv.pageToken };
+  const rDefault = await fetch(`http://127.0.0.1:${port}/api/data?period=7d`, { headers: tok });
   assert.equal(rDefault.status, 200);
   const dDefault = await rDefault.json();
   assert.equal(dDefault.reconciliation?.omitted, true, "Default /api/data must omit heavy reconciliation");
 
-  const rRecon = await fetch(`http://127.0.0.1:${port}/api/data?period=7d&reconcile=1`);
+  const rRecon = await fetch(`http://127.0.0.1:${port}/api/data?period=7d&reconcile=1`, { headers: tok });
   assert.equal(rRecon.status, 200);
   const dRecon = await rRecon.json();
   assert.ok(!dRecon.reconciliation?.omitted, "/api/data?reconcile=1 must include reconciliation");
@@ -3573,7 +3575,7 @@ try {
   const hugePayload = JSON.stringify({ device_name: "A".repeat(12000) });
   const r413 = await fetch(`http://127.0.0.1:${port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Magpie-Plugin": "antigravity-gemini-usage" },
+    headers: { ...tok, "Content-Type": "application/json", "X-Magpie-Plugin": "antigravity-gemini-usage" },
     body: hugePayload,
   });
   assert.equal(r413.status, 413);
@@ -4306,10 +4308,11 @@ const s2 = await startServer({ port: p2 });
 await s1.stop();
 await s1.stop();
 try {
+  const tok = { "X-Page-Token": s2.pageToken };
   // Default /api/data omits full traffic payload; ?traffic=1 includes it
-  const d0 = await (await fetch(`http://127.0.0.1:${p2}/api/data?period=7d`)).json();
+  const d0 = await (await fetch(`http://127.0.0.1:${p2}/api/data?period=7d`, { headers: tok })).json();
   assert.equal(d0.drive_sync.traffic.omitted, true);
-  const d1 = await (await fetch(`http://127.0.0.1:${p2}/api/data?period=7d&traffic=1`)).json();
+  const d1 = await (await fetch(`http://127.0.0.1:${p2}/api/data?period=7d&traffic=1`, { headers: tok })).json();
   assert.equal(d1.drive_sync.traffic.omitted, false);
   assert.ok(Array.isArray(d1.drive_sync.traffic.daily));
 
@@ -4317,6 +4320,7 @@ try {
   const okV6 = await fetch(`http://127.0.0.1:${p2}/api/settings`, {
     method: "POST",
     headers: {
+      ...tok,
       "Content-Type": "application/json",
       "Origin": `http://[::1]:${p2}`,
       "X-Magpie-Plugin": "antigravity-gemini-usage",
@@ -4330,7 +4334,7 @@ try {
   await fetch(`http://127.0.0.1:${p2}/?period=7d`);
   const ssrHtml = await (await fetch(`http://127.0.0.1:${p2}/?period=7d`)).text();
   assert.ok(ssrHtml.includes("window.__BOOT_DATA__="), "Expected SSR __BOOT_DATA__ script");
-  assert.ok(ssrHtml.includes("<\\/script>"), "Expected escaped </script> in SSR HTML");
+  assert.ok(ssrHtml.includes("\\u003c/script\\u003e"), "Expected escaped </script> in SSR HTML");
   assert.ok(ssrHtml.includes("\\u2028TestDev"), "Expected escaped U+2028 line separator in SSR HTML");
   assert.ok(!ssrHtml.includes("</script>\u2028TestDev"), "Raw </script> leaked into SSR HTML");
 
@@ -4780,18 +4784,19 @@ const s2 = await plugin.server(null, { port: p2 });
 await stopP;
 assert.notEqual(s1, s2, "Concurrent stop() + server() must return a fresh server instance!");
 try {
+  const tok = { "X-Page-Token": s2.pageToken };
   const health = await fetch(`http://127.0.0.1:${s2.port}/api/health`);
   assert.equal(health.status, 200);
   // [P3-M1] Strict MIME essence check rejects text/plain; x=application/json with 415
   const badMime = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "text/plain; x=application/json" },
+    headers: { ...tok, "Content-Type": "text/plain; x=application/json" },
     body: JSON.stringify({ lang: "en" }),
   });
   assert.equal(badMime.status, 415);
   const okMime = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: { ...tok, "Content-Type": "application/json; charset=utf-8" },
     body: JSON.stringify({ lang: "en" }),
   });
   assert.equal(okMime.status, 200);
@@ -5255,7 +5260,8 @@ try {
   assert.equal(h0.ok, true);
   assert.equal(h0.worker_alive, false, "Magpie service must NOT eagerly spawn Python worker at boot");
 
-  const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  const tok = { "X-Page-Token": srv.pageToken };
+  const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`, { headers: tok });
   assert.equal(r1.status, 200);
   const h1 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
   assert.equal(h1.worker_alive, true, "Worker should be alive after first /api/data query");
@@ -5271,7 +5277,7 @@ try {
   }
   assert.equal(slept, true, "Magpie Gemini worker did not auto-sleep after idle timeout");
 
-  const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`, { headers: tok });
   assert.equal(r2.status, 200);
   const h2 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
   assert.equal(h2.worker_alive, true, "Worker should transparently respawn after sleep");
@@ -5635,6 +5641,256 @@ console.log("GEMINI_R2_MCP_OK");
             )
             self.assertEqual(res_mcp.returncode, 0, f"Gemini R2 MCP test failed:\n{res_mcp.stdout}\n{res_mcp.stderr}")
             self.assertIn("GEMINI_R2_MCP_OK", res_mcp.stdout)
+
+    def test_v111_privacy_and_security_hardening(self) -> None:
+        """Regression suite for v1.1.1 privacy & security hardening: 0700/0600 perms, relative cache keys, anonymous default device id/name, error path scrubbing, bounded gzip, drive.file doc, MCP minimization, and CSP + X-Page-Token."""
+        # 1) Multi-device sync doc uses minimal drive.file scope and safe read -rs (no plaintext secret CLI arg)
+        sync_doc = (ROOT / "docs" / "multi-device-sync.md").read_text(encoding="utf-8")
+        self.assertIn("https://www.googleapis.com/auth/drive.file", sync_doc)
+        self.assertNotIn('--scopes "https://www.googleapis.com/auth/drive"', sync_doc)
+        self.assertNotIn('--client-secret "<YOUR_CLIENT_SECRET>"', sync_doc)
+        self.assertIn("read -rs", sync_doc)
+
+        # 2) Error path scrubbing strips user home directory prefixes
+        self.assertNotIn("/Users/alice", module._safe_error_text("failed reading /Users/alice/.gemini/antigravity/secret.json"))
+        self.assertIn("<path>", module._safe_error_text("failed reading /Users/alice/.gemini/antigravity/secret.json"))
+        self.assertNotIn("/home/bob", module._safe_error_text("permission denied: /home/bob/data.db"))
+
+        # 3) Bounded gzip reader rejects oversized decompressed payload + 4) Neutral default device name / anonymous device ID + 0700/0600 permissions + relative cache keys
+        import gzip as _gzip
+        import stat as _stat
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gz_path = root / "sample.jsonl.gz"
+            raw_big = b"A" * (64 * 1024)
+            gz_path.write_bytes(_gzip.compress(raw_big))
+            self.assertEqual(len(module._read_bounded_gzip_text(gz_path, max_bytes=128 * 1024)), len(raw_big))
+            with self.assertRaises(ValueError):
+                module._read_bounded_gzip_text(gz_path, max_bytes=1024)
+
+            home_dir = root / "alice_home"
+            brain = home_dir / ".gemini" / "antigravity" / "brain"
+            cdir = brain / "conv-privacy-1" / ".system_generated" / "logs"
+            cdir.mkdir(parents=True)
+            tfile = cdir / "transcript_full.jsonl"
+            now_iso = (datetime.now().astimezone().replace(microsecond=0) - timedelta(hours=2)).isoformat()
+            tfile.write_text(json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 1200,
+                "output_tokens": 80,
+                "cache_read_tokens": 400,
+            }) + "\n", encoding="utf-8")
+            old_mtime = time.time() - 900
+            os.utime(tfile, (old_mtime, old_mtime))
+
+            cache_dir = root / "cache"
+            settings_path = root / "cfg" / "settings.json"
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "HOME",
+                    "ANTIGRAVITY_USAGE_CACHE_DIR",
+                    "ANTIGRAVITY_USAGE_SETTINGS_PATH",
+                    "ANTIGRAVITY_DATA_ROOT",
+                    "ANTIGRAVITY_BRAIN_ROOT",
+                    "ANTIGRAVITY_USAGE_DEVICE_ID",
+                    "ANTIGRAVITY_USAGE_DEVICE_NAME",
+                )
+            }
+            try:
+                os.environ["HOME"] = str(home_dir)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(settings_path)
+                os.environ["ANTIGRAVITY_DATA_ROOT"] = str(home_dir / ".gemini" / "antigravity")
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(brain)
+                os.environ.pop("ANTIGRAVITY_USAGE_DEVICE_ID", None)
+                os.environ.pop("ANTIGRAVITY_USAGE_DEVICE_NAME", None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                # Default device name & ID are neutral/anonymous (no raw hostname)
+                dname = module._default_device_name()
+                self.assertIn(dname, {"Mac", "Linux", "Windows", "Device"})
+                did = module._default_device_id()
+                self.assertRegex(did, r"^dev-[0-9a-f]{12}$")
+                self.assertEqual(module._default_device_id(), did, "Persisted device-id must stay stable")
+
+                # Persist settings + cache + traffic + quota history and verify 0700/0600 permissions
+                module.save_ui_settings({"device_name": "Workstation"})
+                module._append_drive_traffic_event({
+                    "ts": round(time.time(), 3),
+                    "op": "sync",
+                    "status": "ok",
+                    "up_bytes": 123,
+                    "down_bytes": 0,
+                    "raw_bytes": 456,
+                    "saved_bytes": 0,
+                    "api_calls": 1,
+                    "dur_ms": 10,
+                })
+                ok_snap = module.record_quota_snapshot({
+                    "status": "ok",
+                    "fetched_at": time.time(),
+                    "groups": [{
+                        "name": "Gemini",
+                        "short_name": "Gemini",
+                        "buckets": [{
+                            "id": "gemini_5h",
+                            "window": "5h",
+                            "remaining_fraction": 0.9,
+                            "reset_time": "2026-12-27T00:00:00Z",
+                        }],
+                    }],
+                })
+                self.assertTrue(ok_snap)
+                store = module.UsageStore(async_save=False)
+                recs, _, errs, _ = store.load()
+                self.assertEqual((len(recs), errs), (1, 0))
+                store.flush_disk_cache()
+
+                if os.name == "posix":
+                    self.assertEqual(_stat.S_IMODE(cache_dir.stat().st_mode), 0o700)
+                    self.assertEqual(_stat.S_IMODE(settings_path.parent.stat().st_mode), 0o700)
+                    for fname in (
+                        settings_path,
+                        settings_path.parent / "device-id",
+                        cache_dir / "drive-traffic.jsonl",
+                        cache_dir / "quota-history.jsonl",
+                        cache_dir / f"records-cache-v{module.CACHE_VERSION}.json",
+                    ):
+                        self.assertTrue(fname.exists(), f"Expected private file {fname}")
+                        self.assertEqual(_stat.S_IMODE(fname.stat().st_mode), 0o600, f"Expected 0600 on {fname.name}")
+
+                # Cache keys must NOT contain user home / absolute path strings
+                cache_raw = (cache_dir / f"records-cache-v{module.CACHE_VERSION}.json").read_text(encoding="utf-8")
+                self.assertNotIn("alice_home", cache_raw, "records-cache must not store raw user home path")
+                self.assertNotIn(str(brain), cache_raw, "records-cache must not store raw brain absolute path")
+
+                # 5) MCP show_gemini_usage sanitizes model-visible structuredContent while get_usage_data stays full
+                env = dict(os.environ)
+                mcp_priv_js = r"""
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+
+const child = spawn(process.execPath, ["./scripts/gemini_usage_mcp.mjs"], {
+  stdio: ["pipe", "pipe", "pipe"],
+  env: process.env,
+});
+const out = [];
+let buf = "";
+child.stdout.on("data", (d) => {
+  buf += d.toString("utf8");
+  let idx;
+  while ((idx = buf.indexOf("\n")) !== -1) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (line) out.push(JSON.parse(line));
+  }
+});
+
+const msgs = [
+  { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
+  { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "show_gemini_usage", arguments: { period: "7d" } } },
+  { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_usage_data", arguments: { period: "7d" } } },
+];
+child.stdin.write(msgs.map((m) => JSON.stringify(m)).join("\n") + "\n");
+child.stdin.end();
+
+await new Promise((resolve, reject) => {
+  const t = setTimeout(() => reject(new Error("MCP privacy test timed out")), 15000);
+  child.once("close", () => { clearTimeout(t); resolve(); });
+});
+
+const byId = new Map(out.map((m) => [m.id, m]));
+const showData = byId.get(2)?.result?.structuredContent;
+const appData = byId.get(3)?.result?.structuredContent;
+assert.ok(showData && Array.isArray(showData.requests) && showData.requests.length === 1);
+assert.ok(appData && Array.isArray(appData.requests) && appData.requests.length === 1);
+assert.notEqual(showData.requests[0].conversation, "conv-privacy-1", "show_gemini_usage must hash conversation IDs");
+assert.match(showData.requests[0].conversation, /^[0-9a-f]{12}$/);
+assert.equal(appData.requests[0].conversation, "conv-privacy-1", "get_usage_data keeps full conversation ID for UI");
+assert.equal(showData.drive_sync?.folder_id || "", "", "show_gemini_usage must blank drive_sync.folder_id");
+for (const d of showData.devices || []) {
+  assert.equal("platform" in d, false, "show_gemini_usage must strip devices[].platform");
+}
+console.log("MCP_PRIVACY_OK");
+"""
+                res_mcp_priv = subprocess.run(
+                    ["node", "--input-type=module", "-e", mcp_priv_js],
+                    cwd=str(ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(res_mcp_priv.returncode, 0, f"MCP privacy test failed:\n{res_mcp_priv.stdout}\n{res_mcp_priv.stderr}")
+                self.assertIn("MCP_PRIVACY_OK", res_mcp_priv.stdout)
+
+                # 6) Magpie service enforces X-Page-Token on all /api/* except /api/health, emits CSP nonce + Referrer-Policy, and handles stale tokens with 401
+                magpie_priv_js = r"""
+import assert from "node:assert/strict";
+import { startServer } from "./magpie/service.mjs";
+
+const srv = await startServer({ port: 0 });
+try {
+  const base = `http://127.0.0.1:${srv.port}`;
+  const rRoot = await fetch(`${base}/`);
+  assert.equal(rRoot.status, 200);
+  const csp = rRoot.headers.get("content-security-policy") || "";
+  assert.ok(csp.includes("nonce-") && csp.includes("object-src 'none'"), `Missing strict CSP: ${csp}`);
+  assert.equal(rRoot.headers.get("referrer-policy"), "no-referrer");
+  const rIcon = await fetch(`${base}/icon.svg`);
+  assert.equal(rIcon.status, 200);
+  assert.equal(rIcon.headers.get("content-security-policy"), "default-src 'none'");
+
+  // /api/health stays accessible without X-Page-Token
+  const rHealth = await fetch(`${base}/api/health`);
+  assert.equal(rHealth.status, 200);
+
+  // Origin-less unauthenticated requests to /api/data, /api/settings (GET/POST), /api/sync, /api/quota MUST fail with 403
+  assert.equal((await fetch(`${base}/api/data?period=7d`)).status, 403);
+  assert.equal((await fetch(`${base}/api/settings`)).status, 403);
+  assert.equal((await fetch(`${base}/api/settings`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 403);
+  assert.equal((await fetch(`${base}/api/sync`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 403);
+  assert.equal((await fetch(`${base}/api/quota`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 403);
+
+  // Stale 48-hex token returns 401 reload_required
+  const staleTok = "0".repeat(48);
+  const rStale = await fetch(`${base}/api/data?period=7d`, { headers: { "X-Page-Token": staleTok } });
+  assert.equal(rStale.status, 401);
+  const bStale = await rStale.json();
+  assert.equal(bStale.reload_required, true);
+
+  // Valid token succeeds
+  const rOk = await fetch(`${base}/api/data?period=7d`, { headers: { "X-Page-Token": srv.pageToken } });
+  assert.equal(rOk.status, 200);
+  const rSettingsOk = await fetch(`${base}/api/settings`, { headers: { "X-Page-Token": srv.pageToken } });
+  assert.equal(rSettingsOk.status, 200);
+  console.log("MAGPIE_PRIVACY_OK");
+} finally {
+  await srv.stop();
+}
+"""
+                res_magpie_priv = subprocess.run(
+                    ["node", "--input-type=module", "-e", magpie_priv_js],
+                    cwd=str(ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(res_magpie_priv.returncode, 0, f"Magpie privacy test failed:\n{res_magpie_priv.stdout}\n{res_magpie_priv.stderr}")
+                self.assertIn("MAGPIE_PRIVACY_OK", res_magpie_priv.stdout)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
 
 
 if __name__ == "__main__":

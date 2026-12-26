@@ -1589,24 +1589,146 @@ def _settings_file_path() -> Path | None:
     return base / "antigravity-gemini-usage" / "settings.json"
 
 
+_ABS_PATH_PREFIX = r"(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/|[A-Za-z]:[/\\])"
+_RE_ABS_PATH = re.compile(
+    rf"""(?:'{_ABS_PATH_PREFIX}(?:\\.|[^'\r\n])*'?|"{_ABS_PATH_PREFIX}(?:\\.|[^"\r\n])*"?|{_ABS_PATH_PREFIX}[^\s:'",)]+)"""
+)
+MAX_PEER_GZIP_BYTES = 64 * 1024 * 1024
+
+
+def _safe_error_text(raw: Any, max_len: int = 240) -> str:
+    """Strip absolute local filesystem paths before returning or persisting error messages."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = _RE_ABS_PATH.sub("<path>", text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return text[:max_len]
+
+
+def _should_chmod_private_dir(path: Path) -> bool:
+    """Only chmod 0700 app-dedicated directories, never $HOME, /tmp, ~/.config, ~/.cache, or system roots."""
+    try:
+        res = path.resolve()
+    except OSError:
+        res = path
+    if res.parent == res:
+        return False
+    protected: set[Path] = set()
+    try:
+        home = Path.home().resolve()
+        protected.update({home, home / ".config", home / ".cache", home / ".local"})
+    except OSError:
+        pass
+    try:
+        protected.add(Path(tempfile.gettempdir()).resolve())
+    except OSError:
+        pass
+    for env_k in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+        ev = (os.environ.get(env_k) or "").strip()
+        if ev:
+            try:
+                protected.add(Path(ev).resolve())
+            except OSError:
+                pass
+    if res in protected:
+        return False
+    name_low = res.name.lower()
+    if name_low in ("antigravity-gemini-usage", "sync-peers"):
+        return True
+    try:
+        return any(p.name.lower() == "antigravity-gemini-usage" for p in res.parents)
+    except OSError:
+        return False
+
+
+def _ensure_private_dir(path: Path) -> None:
+    existed = path.exists()
+    path.mkdir(parents=True, exist_ok=True)
+    if not existed or _should_chmod_private_dir(path):
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def _ensure_private_file(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _append_private_line(path: Path, line: str) -> None:
+    _ensure_private_dir(path.parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    _ensure_private_file(path)
+
+
+def _read_bounded_gzip_text(path: Path, max_bytes: int = MAX_PEER_GZIP_BYTES) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.open(path, "rb") as gz:
+        while True:
+            chunk = gz.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("gzip peer shard exceeds size limit")
+            chunks.append(chunk)
+    raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _relative_transcript_cache_key(file: Path) -> str:
+    """Store cache keys without $HOME or OS usernames on disk."""
+    try:
+        home = Path.home()
+        for base, prefix in ((home / ".gemini", "g:"), (home, "h:")):
+            try:
+                return prefix + file.relative_to(base).as_posix()
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return "ext:" + hashlib.sha256(str(file).encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
 def _default_device_name() -> str:
     env_name = (os.environ.get("ANTIGRAVITY_DEVICE_NAME") or "").strip()
     if env_name:
         return env_name[:48]
-    raw = (socket.gethostname() or platform.node() or "device").strip()
-    raw = re.sub(r"\.(local|lan|home|localdomain)$", "", raw, flags=re.I).strip()
-    return (raw or "device")[:48]
+    # Privacy-safe neutral default (never leak real-name computer hostnames by default;
+    # users can still set any friendly device_name in Settings or ANTIGRAVITY_DEVICE_NAME).
+    sys_name = (platform.system() or "").strip().lower()
+    if sys_name == "darwin":
+        return "Mac"
+    if sys_name == "windows":
+        return "Windows"
+    if sys_name == "linux":
+        return "Linux"
+    return "Device"
 
 
 def _default_device_id() -> str:
     env_id = (os.environ.get("ANTIGRAVITY_DEVICE_ID") or "").strip().lower()
     if env_id and DEVICE_ID_RE.match(env_id):
         return env_id
-    host = _default_device_name().lower()
-    slug = re.sub(r"[^a-z0-9]+", "-", host).strip("-")[:20] or "dev"
+    # Privacy-safe anonymous stable ID (no hostname slug embedded in Drive sync filenames).
     seed = f"{platform.node()}:{uuid.getnode()}:{Path.home()}"
-    suffix = hashlib.sha256(seed.encode("utf-8", errors="ignore")).hexdigest()[:8]
-    return f"{slug}-{suffix}"
+    suffix = hashlib.sha256(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    return f"dev-{suffix}"
 
 
 def _device_id_file_path() -> Path | None:
@@ -1634,12 +1756,14 @@ def _load_or_persist_default_device_id() -> str:
         pass
     computed = _default_device_id()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(path.parent)
         fd, tmp_name = tempfile.mkstemp(prefix=".device-id-", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(computed + "\n")
+            _ensure_private_file(Path(tmp_name))
             os.replace(tmp_name, path)
+            _ensure_private_file(path)
         except Exception:
             try:
                 os.unlink(tmp_name)
@@ -1743,13 +1867,15 @@ def save_ui_settings(patch: Any, reset: bool = False) -> dict[str, Any]:
     updated = _sanitize_ui_settings(patch, base=current)
     path = _settings_file_path()
     if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(path.parent)
         fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(updated, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
+            _ensure_private_file(Path(tmp_name))
             os.replace(tmp_name, path)
+            _ensure_private_file(path)
         except Exception:
             try:
                 os.unlink(tmp_name)
@@ -1949,11 +2075,11 @@ def _parse_agy_usage_output(stdout: str, stderr: str, returncode: int) -> dict[s
 
     if payload is None:
         if any(tok in low_combined for tok in ("api key", "not signed in", "not logged in", "unauthenticated", "login")):
-            return {"status": "unavailable", "reason": "not_supported_auth", "message": (stderr or stdout or "").strip()[:240], "groups": []}
+            return {"status": "unavailable", "reason": "not_supported_auth", "message": _safe_error_text(stderr or stdout), "groups": []}
         return {
             "status": "error",
             "reason": f"invalid_output_rc_{returncode}",
-            "message": (stderr or stdout or "").strip()[:240],
+            "message": _safe_error_text(stderr or stdout),
             "groups": [],
         }
 
@@ -1963,11 +2089,11 @@ def _parse_agy_usage_output(stdout: str, stderr: str, returncode: int) -> dict[s
     data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
 
     if status_str and status_str != "SUCCESS":
-        err_msg = str(payload.get("error") or resp_text or stderr or "").strip()
+        err_msg = _safe_error_text(payload.get("error") or resp_text or stderr)
         low_err = err_msg.lower()
         if any(tok in low_err for tok in ("api key", "not signed in", "not logged in", "unauthenticated", "login", "not available")):
-            return {"status": "unavailable", "reason": "not_supported_auth", "message": err_msg[:240], "groups": []}
-        return {"status": "error", "reason": "command_failed", "message": err_msg[:240], "groups": []}
+            return {"status": "unavailable", "reason": "not_supported_auth", "message": err_msg, "groups": []}
+        return {"status": "error", "reason": "command_failed", "message": err_msg, "groups": []}
 
     raw_groups = data.get("groups") if isinstance(data.get("groups"), list) else []
     groups: list[dict[str, Any]] = []
@@ -2017,8 +2143,8 @@ def _parse_agy_usage_output(stdout: str, stderr: str, returncode: int) -> dict[s
     if not groups and resp_text:
         low_resp = resp_text.lower()
         if any(tok in low_resp for tok in ("api key", "not available", "not signed in", "not logged in")):
-            return {"status": "unavailable", "reason": "not_supported_auth", "message": resp_text[:240], "groups": []}
-        summary_text = resp_text[:240]
+            return {"status": "unavailable", "reason": "not_supported_auth", "message": _safe_error_text(resp_text), "groups": []}
+        summary_text = _safe_error_text(resp_text)
 
     if not groups and not summary_text:
         return {"status": "unavailable", "reason": "empty_quota", "groups": []}
@@ -2060,12 +2186,14 @@ def _write_quota_cache(payload: dict[str, Any]) -> None:
     if path is None:
         return
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(path.parent)
         fd, tmp_name = tempfile.mkstemp(prefix=".quota-", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            _ensure_private_file(Path(tmp_name))
             os.replace(tmp_name, path)
+            _ensure_private_file(path)
         except Exception:
             try:
                 os.unlink(tmp_name)
@@ -2316,10 +2444,8 @@ def record_quota_snapshot(
         if not should_append:
             return False
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+            _append_private_line(path, line)
             existing.append(entry)
             # Bounded 90-day / 8,000-snapshot retention with 10-day hysteresis so quota-history.jsonl
             # and quota_<dev>.jsonl.gz never grow unboundedly across months/years.
@@ -2338,7 +2464,9 @@ def record_quota_snapshot(
                         with os.fdopen(fd, "w", encoding="utf-8") as tmp_qh:
                             for qe in kept_q:
                                 tmp_qh.write(json.dumps(qe, ensure_ascii=False, separators=(",", ":")) + "\n")
+                        _ensure_private_file(Path(tmp_q))
                         os.replace(tmp_q, path)
+                        _ensure_private_file(path)
                         existing = kept_q
                     except Exception:
                         try:
@@ -2503,8 +2631,10 @@ def _cross_process_lock(name: str, non_blocking: bool = True):
     handle = None
     acquired = False
     try:
-        root.mkdir(parents=True, exist_ok=True)
-        handle = lock_path.open("a+", encoding="utf-8")
+        _ensure_private_dir(root)
+        lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        handle = os.fdopen(lock_fd, "a+", encoding="utf-8")
+        _ensure_private_file(lock_path)
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
         try:
             fcntl.flock(handle.fileno(), flags)
@@ -2661,7 +2791,7 @@ def fetch_server_quota(force: bool = False, activity_sig: str | None = None) -> 
             parsed = {"status": "error", "reason": "timeout", "message": "agy usage timed out", "groups": []}
         except OSError as exc:
             elapsed_ms = round((time.perf_counter() - t0) * 1000)
-            parsed = {"status": "error", "reason": "exec_error", "message": str(exc)[:240], "groups": []}
+            parsed = {"status": "error", "reason": "exec_error", "message": _safe_error_text(exc), "groups": []}
 
         done_ts = time.time()
         done_iso = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -2991,12 +3121,14 @@ def _write_drive_sync_state(payload: dict[str, Any]) -> None:
     if path is None:
         return
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(path.parent)
         fd, tmp_name = tempfile.mkstemp(prefix=".drive-sync-", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            _ensure_private_file(Path(tmp_name))
             os.replace(tmp_name, path)
+            _ensure_private_file(path)
         except Exception:
             try:
                 os.unlink(tmp_name)
@@ -3082,10 +3214,8 @@ def _append_drive_traffic_event(event: dict[str, Any]) -> None:
     if path is None:
         return
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
+        _append_private_line(path, line)
         # Age-based retention (35 days) with 5-day hysteresis via O(1) first-line peek so
         # we rewrite only once every ~5 days instead of re-parsing & rewriting 2-4 MB on every sync.
         try:
@@ -3131,7 +3261,9 @@ def _append_drive_traffic_event(event: dict[str, Any]) -> None:
                         try:
                             with os.fdopen(fd, "w", encoding="utf-8") as tmp_h:
                                 tmp_h.write(trimmed)
+                            _ensure_private_file(Path(tmp_name))
                             os.replace(tmp_name, path)
+                            _ensure_private_file(path)
                         except Exception:
                             try:
                                 os.unlink(tmp_name)
@@ -3731,7 +3863,7 @@ def read_drive_sync_status(
         "cli_mode": bin_mode,
         "status": status,
         "reason": str(raw.get("reason") or ""),
-        "message": str(raw.get("message") or ""),
+        "message": _safe_error_text(raw.get("message")),
         "folder_name": folder_name,
         "folder_id": "" if folder_changed else str(raw.get("folder_id") or ""),
         "interval_sec": interval_sec,
@@ -4540,7 +4672,7 @@ def _sync_google_drive_locked(
             "version": DRIVE_SYNC_STATE_VERSION,
             "status": eff_status,
             "reason": eff_reason,
-            "message": message,
+            "message": _safe_error_text(message),
             "folder_name": folder_name,
             "folder_id": folder_id,
             "uploaded_hashes": uploaded_hashes,
@@ -4692,6 +4824,7 @@ def _sync_google_drive_locked(
                 break
             local_file = stage_root / fname
             local_file.write_bytes(payload_bytes)
+            _ensure_private_file(local_file)
             op_kind = "update" if remote_entry is not None else "upload"
             if remote_entry is not None:
                 args = ["mutate", "update", str(remote_entry["id"]), str(local_file), "--mime-type", mime_type, "--json"]
@@ -4738,7 +4871,7 @@ def _sync_google_drive_locked(
     peer_device_ids: set[str] = set()
     active_peer_filenames: set[str] = set()
     if peers_dir is not None and not budget_exhausted:
-        peers_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(peers_dir)
         peer_items: list[tuple[int, str, str, dict[str, Any]]] = []
         for fname, remote_entry in remote_by_name.items():
             if PEER_USAGE_FILE_RE.match(fname):
@@ -5056,8 +5189,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
         raw_manifest_name = str((manifests.get(did) or {}).get("device_name") or "").strip()
         manifest_name = raw_manifest_name or did
         try:
-            with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as gz:
-                raw_text = gz.read().strip()
+            raw_text = _read_bounded_gzip_text(path).strip()
             if not raw_text:
                 continue
             # Support both compact v2 columnar JSON (single object) and legacy v1 JSONL seamlessly
@@ -5100,8 +5232,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
     peer_quota: list[dict[str, Any]] = []
     for did, path in sorted(quota_files):
         try:
-            with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as gz:
-                lines = gz.read().splitlines()
+            lines = _read_bounded_gzip_text(path).splitlines()
             peer_quota.extend(_parse_quota_history_lines(lines, fallback_device_id=did))
         except (OSError, EOFError, gzip.BadGzipFile, TypeError, ValueError, OverflowError, KeyError, IndexError):
             continue
@@ -6902,12 +7033,14 @@ class UsageStore:
             if gen is not None and gen < self._save_gen:
                 return
             try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                _ensure_private_dir(cache_path.parent)
                 fd, tmp_name = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=str(cache_path.parent))
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as handle:
                         handle.write(data)
+                    _ensure_private_file(Path(tmp_name))
                     os.replace(tmp_name, cache_path)
+                    _ensure_private_file(cache_path)
                     self._cleanup_old_caches(cache_path)
                 except Exception:
                     try:
@@ -7041,10 +7174,21 @@ class UsageStore:
         errors = 0
 
         for file, conversation, agent, kind in files:
-            key = str(file)
+            key = _relative_transcript_cache_key(file)
             seen_keys.add(key)
             sig = _file_signature(file, conversation, kind)
             cached = self._entries.get(key)
+            if cached is None:
+                # Transparent one-time migration from legacy absolute-path cache keys
+                legacy_key = str(file)
+                legacy_cached = self._entries.pop(legacy_key, None)
+                legacy_ser = self._serialized.pop(legacy_key, None)
+                if legacy_cached is not None and legacy_cached[0] == sig:
+                    self._entries[key] = legacy_cached
+                    if legacy_ser is not None:
+                        self._serialized[key] = legacy_ser
+                    cached = legacy_cached
+                    cache_changed = True
             if cached is not None and cached[0] == sig:
                 records.extend(cached[1])
             else:

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -27,6 +28,56 @@ function cleanDate(value) {
 
 function escHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+const ABS_PATH_RE = /(?:'(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)\/|[A-Za-z]:[/\\])(?:\\.|[^'\r\n])*'?|"(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)\/|[A-Za-z]:[/\\])(?:\\.|[^"\r\n])*"?|(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)\/|[A-Za-z]:[/\\])[^\s:'",)]+)/g;
+
+function sanitizeMsgPaths(value) {
+  if (typeof value !== "string" || !value) return value;
+  return value.replace(ABS_PATH_RE, "<path>");
+}
+
+function anonConvId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return createHash("sha256").update(s).digest("hex").slice(0, 12);
+}
+
+/**
+ * Minimize and anonymize model-visible `show_gemini_usage` structuredContent written to
+ * LLM trajectories (app-only `get_usage_data` still supplies full local details to the UI).
+ */
+function sanitizeShowStructuredContent(data) {
+  if (!data || typeof data !== "object") return data;
+  const out = { ...data };
+  if (Array.isArray(out.requests)) {
+    out.requests = out.requests.map((r) => {
+      if (!r || typeof r !== "object") return r;
+      const { file: _dropFile, path: _dropPath, ...rest } = r;
+      return { ...rest, conversation: anonConvId(rest.conversation) };
+    });
+  }
+  if (Array.isArray(out.devices)) {
+    out.devices = out.devices.map((d) => {
+      if (!d || typeof d !== "object") return d;
+      const { platform: _dropPlatform, ...rest } = d;
+      return rest;
+    });
+  }
+  if (out.drive_sync && typeof out.drive_sync === "object") {
+    out.drive_sync = {
+      ...out.drive_sync,
+      folder_id: "",
+      message: sanitizeMsgPaths(out.drive_sync.message || ""),
+    };
+  }
+  if (out.quota && typeof out.quota === "object") {
+    out.quota = {
+      ...out.quota,
+      message: sanitizeMsgPaths(out.quota.message || ""),
+    };
+  }
+  return out;
 }
 
 // --- Persistent async Python worker with coalescing, bounded micro-cache & idle auto-sleep ---
@@ -1190,7 +1241,7 @@ async function handle(message) {
     send(result(message.id, {
       protocolVersion: "2025-06-18",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: SERVER_NAME, version: "1.1.0" },
+      serverInfo: { name: SERVER_NAME, version: "1.1.1" },
     }));
     return;
   }
@@ -1240,7 +1291,8 @@ async function handle(message) {
         });
         const mdText = reportMarkdown(data);
         const mdBytes = Buffer.byteLength(mdText, "utf8");
-        let structured = data;
+        const safeData = sanitizeShowStructuredContent(data);
+        let structured = safeData;
         let payload = {
           content: [{ type: "text", text: mdText }],
           structuredContent: structured,
@@ -1248,14 +1300,14 @@ async function handle(message) {
         };
         let encoded = `${JSON.stringify(result(message.id, payload))}\n`;
         if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
-          structured = { ...data, requests: (data.requests || []).slice(0, 50) };
+          structured = { ...safeData, requests: (safeData.requests || []).slice(0, 50) };
           payload.structuredContent = structured;
           encoded = `${JSON.stringify(result(message.id, payload))}\n`;
           if (Buffer.byteLength(encoded, "utf8") > TRAJECTORY_PAYLOAD_LIMIT_BYTES) {
-            const compactRecon = data.reconciliation && !data.reconciliation.omitted && Array.isArray(data.reconciliation.series)
+            const compactRecon = safeData.reconciliation && !safeData.reconciliation.omitted && Array.isArray(safeData.reconciliation.series)
               ? {
-                  ...data.reconciliation,
-                  series: data.reconciliation.series.map(({ intervals: _dropIv, ...s }) => ({
+                  ...safeData.reconciliation,
+                  series: safeData.reconciliation.series.map(({ intervals: _dropIv, ...s }) => ({
                     ...s,
                     episodes: Array.isArray(s.episodes)
                       ? s.episodes.slice(0, 40).map(({ sub_intervals: _dropSubs, ...rest }) => ({
@@ -1266,22 +1318,22 @@ async function handle(message) {
                       : s.episodes,
                   })),
                 }
-              : data.reconciliation;
-            const compactDriveSync = data.drive_sync && data.drive_sync.traffic && !data.drive_sync.traffic.omitted
+              : safeData.reconciliation;
+            const compactDriveSync = safeData.drive_sync && safeData.drive_sync.traffic && !safeData.drive_sync.traffic.omitted
               ? {
-                  ...data.drive_sync,
+                  ...safeData.drive_sync,
                   traffic: {
-                    ...data.drive_sync.traffic,
-                    recent: Array.isArray(data.drive_sync.traffic.recent)
-                      ? data.drive_sync.traffic.recent.slice(0, 5).map(({ files: _dropF, ...ev }) => ev)
+                    ...safeData.drive_sync.traffic,
+                    recent: Array.isArray(safeData.drive_sync.traffic.recent)
+                      ? safeData.drive_sync.traffic.recent.slice(0, 5).map(({ files: _dropF, ...ev }) => ev)
                       : [],
                   },
                 }
-              : data.drive_sync;
+              : safeData.drive_sync;
             structured = {
-              ...data,
-              series: compactSeries(data.series, 600),
-              requests: (data.requests || []).slice(0, 15),
+              ...safeData,
+              series: compactSeries(safeData.series, 600),
+              requests: (safeData.requests || []).slice(0, 15),
               reconciliation: compactRecon,
               drive_sync: compactDriveSync,
             };

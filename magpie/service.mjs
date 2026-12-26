@@ -24,6 +24,24 @@ function cleanDate(value) {
   return s;
 }
 
+function buildHtmlCsp(port, nonce = "") {
+  const originList = port === 80
+    ? [`'self'`, "http://127.0.0.1", "http://localhost", "http://[::1]"]
+    : [`'self'`, `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://[::1]:${port}`];
+  const origins = originList.join(" ");
+  const scriptSrc = nonce ? `${origins} 'nonce-${nonce}'` : origins;
+  return [
+    `default-src ${origins}`,
+    `script-src ${scriptSrc}`,
+    `style-src ${origins} 'unsafe-inline'`,
+    `img-src ${origins} data:`,
+    `connect-src ${origins}`,
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
+}
+
 // --- Persistent async Python worker (Node & Bun compatible) ---
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024;
@@ -886,7 +904,10 @@ function readCachedInlineCss(filePath) {
 function readCachedInlineJs(filePath) {
   const entry = readCachedEntry(filePath);
   if (entry.inlineJs === null) {
-    entry.inlineJs = entry.body.toString("utf8").replace(/<\/script/gi, "<\\/script");
+    entry.inlineJs = entry.body
+      .toString("utf8")
+      .replace(/<\/script/gi, "<\\/script")
+      .replace(/<!--/g, "<\\!--");
   }
   return entry.inlineJs;
 }
@@ -902,6 +923,7 @@ function sendJson(res, status, value, allowedOrigin = "", headOnly = false, extr
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
     "Content-Length": Buffer.byteLength(body),
   };
   if (allowedOrigin) {
@@ -917,34 +939,44 @@ function sendJson(res, status, value, allowedOrigin = "", headOnly = false, extr
 
 function safeInlineJson(value) {
   return JSON.stringify(value)
-    .replace(/<\//g, "<\\/")
-    .replace(/<!--/g, "<\\!--")
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029");
 }
 
-function sendStatic(res, filePath, type, headOnly = false) {
+function sendStatic(res, filePath, type, headOnly = false, extraCsp = "") {
   try {
     const body = readCachedFile(filePath);
-    res.writeHead(200, {
+    const headers = {
       "Content-Type": type,
       "Cache-Control": "no-cache",
       "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
       "Content-Length": body.length,
-    });
+    };
+    if (extraCsp) {
+      headers["Content-Security-Policy"] = extraCsp;
+    }
+    res.writeHead(200, headers);
     res.end(headOnly ? undefined : body);
   } catch {
     sendJson(res, 404, { error: "not found" }, "", headOnly);
   }
 }
 
-async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "" } = {}) {
+async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", port = 3498 } = {}) {
+  const nonce = randomBytes(16).toString("base64");
+  const htmlCsp = buildHtmlCsp(port, nonce);
   // Short-circuit HEAD / without waking a sleeping Python worker
   if (headOnly) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": htmlCsp,
     });
     res.end();
     return;
@@ -980,18 +1012,34 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "" } 
     const bootParts = [];
     if (pageToken) bootParts.push(`window.__PAGE_TOKEN__=${safeInlineJson(pageToken)};`);
     if (bootData) bootParts.push(`window.__BOOT_DATA__=${safeInlineJson(bootData)};window.__BOOT_MS__=${bootMs};`);
-    const bootScript = bootParts.length ? `<script>${bootParts.join("")}</script>` : "";
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Gemini 用量</title><link rel="icon" href="icon.svg" type="image/svg+xml"><style>${css}</style></head><body><div id="app"></div>${bootScript}<script>${js}</script></body></html>`;
+    const bootScript = bootParts.length ? `<script nonce="${nonce}">${bootParts.join("")}</script>` : "";
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Gemini 用量</title><link rel="icon" href="icon.svg" type="image/svg+xml"><style>${css}</style></head><body><div id="app"></div>${bootScript}<script nonce="${nonce}">${js}</script></body></html>`;
     const buf = Buffer.from(html, "utf8");
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": htmlCsp,
       "Content-Length": buf.length,
     });
     res.end(headOnly ? undefined : buf);
   } catch {
-    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8", headOnly);
+    const fallbackNonce = randomBytes(16).toString("base64");
+    const tokenScript = pageToken
+      ? `<script nonce="${fallbackNonce}">window.__PAGE_TOKEN__=${safeInlineJson(pageToken)};</script>`
+      : "";
+    const fallbackHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Gemini 用量</title><link rel="icon" href="icon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"></head><body><div id="app"></div>${tokenScript}<script src="app.js" nonce="${fallbackNonce}"></script></body></html>`;
+    const buf = Buffer.from(fallbackHtml, "utf8");
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": buildHtmlCsp(port, fallbackNonce),
+      "Content-Length": buf.length,
+    });
+    res.end(headOnly ? undefined : buf);
   }
 }
 
@@ -1067,6 +1115,7 @@ export async function startServer({ port = 3498 } = {}) {
   let actualPort = port;
   const pageToken = randomBytes(24).toString("hex");
   const pageTokenBuf = Buffer.from(pageToken, "utf8");
+  const STALE_TOKEN_RE = /^[0-9a-f]{48}$/;
   const hasValidPageToken = (req) => {
     const raw = req.headers["x-page-token"];
     if (typeof raw !== "string" || !raw) return false;
@@ -1099,9 +1148,12 @@ export async function startServer({ port = 3498 } = {}) {
     const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
     const isLoopbackOrigin = isAllowedOrigin(rawOrigin);
     const isNullOrigin = rawOrigin === "null";
+    const rawPageToken = typeof req.headers["x-page-token"] === "string" ? req.headers["x-page-token"] : "";
     const tokenOk = hasValidPageToken(req);
+    const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+    const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
     // Magpie desktop & web mount plugin pages in <iframe sandbox="allow-scripts"> (opaque Origin: null).
-    // Only grant CORS & mutation access for Origin: null when accompanied by the per-boot X-Page-Token.
+    // Only grant CORS & API access when accompanied by the per-boot X-Page-Token.
     const reqOrigin = isLoopbackOrigin ? rawOrigin : (isNullOrigin && tokenOk ? "null" : "");
 
     if (method === "OPTIONS") {
@@ -1129,8 +1181,25 @@ export async function startServer({ port = 3498 } = {}) {
       sendJson(res, 400, { error: "invalid request url" }, reqOrigin, headOnly);
       return;
     }
+
+    // Short-circuit expired 48-hex tokens after service restart so open UI frames cleanly auto-reload.
+    if (
+      (url.pathname === "/api/data" || url.pathname === "/api/settings" || url.pathname === "/api/sync" || url.pathname === "/api/quota") &&
+      !tokenOk &&
+      STALE_TOKEN_RE.test(rawPageToken) &&
+      (isNullOrigin || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin)))
+    ) {
+      const staleCorsOrigin = isNullOrigin ? "null" : (isLoopbackOrigin ? rawOrigin : "");
+      sendJson(res, 401, { error: "stale_page_token", reload_required: true }, staleCorsOrigin, headOnly);
+      return;
+    }
+
     if (url.pathname === "/api/settings") {
       if (method === "GET" || method === "HEAD") {
+        if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin)) {
+          sendJson(res, 403, { error: "forbidden origin" }, "", headOnly);
+          return;
+        }
         try {
           const data = await getSettings();
           sendJson(res, 200, data, reqOrigin, headOnly);
@@ -1140,9 +1209,8 @@ export async function startServer({ port = 3498 } = {}) {
         return;
       }
       if (method === "POST") {
-        // Strict CSRF defense: reject any cross-origin / cross-site browser POST
-        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((rawOrigin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
+        // Enforce per-boot 192-bit X-Page-Token on ALL mutations and block cross-origin / cross-site browser POSTs
+        if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin)) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -1175,8 +1243,7 @@ export async function startServer({ port = 3498 } = {}) {
     }
     if (url.pathname === "/api/sync") {
       if (method === "POST") {
-        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((rawOrigin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
+        if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin)) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -1209,8 +1276,7 @@ export async function startServer({ port = 3498 } = {}) {
     }
     if (url.pathname === "/api/quota") {
       if (method === "POST") {
-        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((rawOrigin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
+        if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin)) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -1248,6 +1314,10 @@ export async function startServer({ port = 3498 } = {}) {
       return;
     }
     if (url.pathname === "/api/data") {
+      if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin)) {
+        sendJson(res, 403, { error: "forbidden origin" }, "", headOnly);
+        return;
+      }
       try {
         const reconParam = url.searchParams.get("reconcile") || url.searchParams.get("include_reconcile") || "";
         const trafficParam = url.searchParams.get("traffic") || url.searchParams.get("include_traffic") || "";
@@ -1281,7 +1351,7 @@ export async function startServer({ port = 3498 } = {}) {
       return;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      return sendHydratedIndex(res, url, headOnly, { pageToken });
+      return sendHydratedIndex(res, url, headOnly, { pageToken, port: actualPort });
     }
     if (url.pathname === "/app.js") {
       return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8", headOnly);
@@ -1290,7 +1360,7 @@ export async function startServer({ port = 3498 } = {}) {
       return sendStatic(res, path.join(STATIC, "style.css"), "text/css; charset=utf-8", headOnly);
     }
     if (url.pathname === "/icon.svg") {
-      return sendStatic(res, PAGE_ICON, "image/svg+xml", headOnly);
+      return sendStatic(res, PAGE_ICON, "image/svg+xml", headOnly, "default-src 'none'");
     }
     sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
@@ -1371,5 +1441,5 @@ export async function startServer({ port = 3498 } = {}) {
     return stopPromise;
   };
 
-  return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, server, stop };
+  return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, pageToken, server, stop };
 }

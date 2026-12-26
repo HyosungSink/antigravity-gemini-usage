@@ -12,7 +12,7 @@
 
 1. **独享 Google Drive API 配额**：彻底告别共享项目 403 限流，读写秒级完成。
 2. **发布为生产模式（Production）**：避免测试模式下 Refresh Token 每 7 天失效导致反复重新登录。
-3. **最小化权限范围（Minimal Scopes）**：仅申请 `drive`、`userinfo.email`、`openid` 三个必要 scope，零多余权限。
+3. **最小化权限范围（Minimal Scopes）**：仅申请 `drive.file`（仅可读写本 OAuth 客户端自建的目录与同步分片，无法访问云盘中其他任何私人文件）、`userinfo.email`、`openid` 三个最小权限 scope，零多余权限。
 
 > 整个 Google Cloud 项目配置**只需在第一台机器前操作一次**，后续接入第二台、第三台机器直接复用同一组桌面应用 Client ID / Client Secret 即可。
 
@@ -46,16 +46,23 @@
 
 ### 2. 在本机终端执行个人 OAuth 授权
 
-使用最小化的 3 个 scope 运行一次 `gdrive auth login`：
+使用最小化的 `drive.file` 权限（仅限本应用自建文件夹/分片，不接触你云盘中的其他个人文件）运行一次 `gdrive auth login`。**为避免 `client-secret` 以明文写入 `~/.zsh_history` / `~/.bash_history`，建议通过 `read -rs` 交互式读入密钥（或开启 `HISTCONTROL=ignorespace` / `setopt HIST_IGNORE_SPACE` 并在命令前加空格）**：
 
 ```sh
+# 交互输入（不回显、不进 shell 历史）
+printf "Client ID: " && IFS= read -r GDRIVE_CLIENT_ID
+printf "Client Secret: " && IFS= read -rs GDRIVE_CLIENT_SECRET && echo
+
 ~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive auth login \
-  --client-id "<YOUR_CLIENT_ID>" \
-  --client-secret "<YOUR_CLIENT_SECRET>" \
-  --scopes "https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/userinfo.email,openid"
+  --client-id "$GDRIVE_CLIENT_ID" \
+  --client-secret "$GDRIVE_CLIENT_SECRET" \
+  --scopes "https://www.googleapis.com/auth/drive.file,https://www.googleapis.com/auth/userinfo.email,openid"
+
+unset GDRIVE_CLIENT_ID GDRIVE_CLIENT_SECRET
 ```
 
-> Windows 路径为 `%USERPROFILE%\.gemini\config\plugins\gdrive\skills\gdrive\scripts\gdrive.exe`。
+> - Windows PowerShell 可使用 `Read-Host -AsSecureString` 读取密钥后传给 `%USERPROFILE%\.gemini\config\plugins\gdrive\skills\gdrive\scripts\gdrive.exe`。
+> - 多台设备使用**同一个个人 GCP OAuth Client ID** 时，`drive.file` 会自动共享该应用创建的所有同步目录与分片；如果你此前曾手动在云盘网页端预先建过同名文件夹，请删除该空目录让插件首次同步时自动创建，或在设置中改用新的同步目录名。
 
 浏览器完成授权后，凭据会由官方 `gdrive` CLI 保存在本机的：
 
@@ -81,7 +88,7 @@ GDRIVE=~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive
 预期 `auth status` 显示：
 - `Authentication Status: Logged in`
 - `Auto-refresh: Enabled (refresh token present)`
-- `Scopes` 仅包含 `drive`、`userinfo.email`、`openid` 三项。
+- `Scopes` 仅包含 `drive.file`、`userinfo.email`、`openid` 三项。
 
 ### 4. 完成首次同步
 打开 Antigravity 中的「Gemini 用量」或 Magpie 中的用量页面，切到「额度对账」标签页并点击右上角 **「同步云盘」**（或在终端执行 `python3 skills/antigravity-local-usage/scripts/gemini_usage.py --sync-drive --force`）。
@@ -97,12 +104,17 @@ GDRIVE=~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive
 1. **安装插件**
    - 在新机器上安装本插件（Antigravity 插件和/或 Magpie 插件），以及官方 **Google Drive** 插件。
 2. **用同一套个人 OAuth 凭据登录同一 Google 账号**
-   - 在新机器终端运行与第一台相同的命令（复用第一步保存的 `<YOUR_CLIENT_ID>` 和 `<YOUR_CLIENT_SECRET>`）：
+   - 在新机器终端同样通过 `read -rs` 读入第一步保存的 Client ID / Client Secret（避免明文落入 shell 历史）并授权 `drive.file` 最小权限：
      ```sh
+     printf "Client ID: " && IFS= read -r GDRIVE_CLIENT_ID
+     printf "Client Secret: " && IFS= read -rs GDRIVE_CLIENT_SECRET && echo
+
      ~/.gemini/config/plugins/gdrive/skills/gdrive/scripts/gdrive auth login \
-       --client-id "<YOUR_CLIENT_ID>" \
-       --client-secret "<YOUR_CLIENT_SECRET>" \
-       --scopes "https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/userinfo.email,openid"
+       --client-id "$GDRIVE_CLIENT_ID" \
+       --client-secret "$GDRIVE_CLIENT_SECRET" \
+       --scopes "https://www.googleapis.com/auth/drive.file,https://www.googleapis.com/auth/userinfo.email,openid"
+
+     unset GDRIVE_CLIENT_ID GDRIVE_CLIENT_SECRET
      ```
    - 浏览器中登录**同一个 Google 账号**，并用 `gdrive auth status` 确认 `Logged in` 且 `Auto-refresh: Enabled`。
 3. **保持同步目录一致（并可选命名设备）**
