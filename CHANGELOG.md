@@ -4,6 +4,14 @@
 
 ---
 
+## [1.1.2] - 2026-12-27
+
+### 修复 Magpie 桌面端沙箱 iframe `Load failed`（WKWebView `Origin: null` + `Sec-Fetch-Site: cross-site`）
+- **修复回环鉴权误杀合法沙箱 iframe 请求（`magpie/service.mjs`）**
+  - 当 Magpie 桌面端通过 `<iframe sandbox="allow-scripts">`（不透明源 `Origin: null`）访问回环 `/api/*` 时，WKWebView 会发送 `Sec-Fetch-Site: cross-site`；仅对同时满足 `Origin: null` 且通过 `X-Page-Token` 校验的合法沙箱页面放行 `Sec-Fetch-Site` 并返回 `Access-Control-Allow-Origin: null`，对无 Token 沙箱页或恶意跨站 Origin 继续严格返回 `403`。
+
+---
+
 ## [1.1.1] - 2026-12-27
 
 ### 隐私保护与本地服务安全加固

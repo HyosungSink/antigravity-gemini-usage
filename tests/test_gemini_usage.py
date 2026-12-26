@@ -5864,6 +5864,24 @@ try {
   const bStale = await rStale.json();
   assert.equal(bStale.reload_required, true);
 
+  // Valid token + WKWebView sandbox iframe (Origin: null + Sec-Fetch-Site: cross-site) MUST succeed with ACAO: null
+  const rSandboxGet = await fetch(`${base}/api/data?period=7d`, {
+    headers: { "Origin": "null", "Sec-Fetch-Site": "cross-site", "X-Page-Token": srv.pageToken },
+  });
+  assert.equal(rSandboxGet.status, 200);
+  assert.equal(rSandboxGet.headers.get("access-control-allow-origin"), "null");
+  const rSandboxPost = await fetch(`${base}/api/settings`, {
+    method: "POST",
+    headers: { "Origin": "null", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Page-Token": srv.pageToken },
+    body: JSON.stringify({ lang: "zh" }),
+  });
+  assert.equal(rSandboxPost.status, 200);
+  assert.equal(rSandboxPost.headers.get("access-control-allow-origin"), "null");
+
+  // Sandbox iframe WITHOUT token or cross-site non-null Origin WITH token MUST still fail with 403
+  assert.equal((await fetch(`${base}/api/data?period=7d`, { headers: { "Origin": "null", "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  assert.equal((await fetch(`${base}/api/data?period=7d`, { headers: { "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "X-Page-Token": srv.pageToken } })).status, 403);
+
   // Valid token succeeds
   const rOk = await fetch(`${base}/api/data?period=7d`, { headers: { "X-Page-Token": srv.pageToken } });
   assert.equal(rOk.status, 200);

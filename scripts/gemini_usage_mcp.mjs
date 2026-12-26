@@ -1241,7 +1241,7 @@ async function handle(message) {
     send(result(message.id, {
       protocolVersion: "2025-06-18",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: SERVER_NAME, version: "1.1.1" },
+      serverInfo: { name: SERVER_NAME, version: "1.1.2" },
     }));
     return;
   }
