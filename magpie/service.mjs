@@ -26,8 +26,17 @@ function cleanDate(value) {
 }
 
 // --- Persistent async Python worker (Node & Bun compatible) ---
+function parseIdleMs(raw, defaultMs) {
+  if (raw === undefined || raw === null || raw === "") return defaultMs;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return defaultMs;
+  if (n === 0) return 0;
+  return Math.max(100, Math.floor(n));
+}
+const WORKER_IDLE_MS = parseIdleMs(process.env.GEMINI_WORKER_IDLE_MS, 3 * 60 * 1000);
 let workerProc = null;
 let workerSeq = 0;
+let workerIdleTimer = null;
 let shuttingDown = false;
 let cacheEpoch = 0;
 let settingsEpoch = 0;
@@ -103,13 +112,73 @@ function setMicroCache(key, data) {
   }
 }
 
-function stopWorker(targetProc = workerProc) {
-  if (!targetProc) return;
-  if (!targetProc.killed) {
-    try { targetProc.kill(); } catch {}
+function isWorkerAlive(proc) {
+  return Boolean(
+    proc &&
+      proc.pid &&
+      !proc.killed &&
+      proc.exitCode === null &&
+      proc.signalCode === null &&
+      proc.stdin &&
+      !proc.stdin.destroyed &&
+      proc.stdin.writable
+  );
+}
+
+function clearWorkerIdleTimer() {
+  if (workerIdleTimer) {
+    clearTimeout(workerIdleTimer);
+    workerIdleTimer = null;
   }
+}
+
+function scheduleWorkerIdleCheck(delayMs = WORKER_IDLE_MS) {
+  clearWorkerIdleTimer();
+  if (shuttingDown || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
+  const waitMs = Math.max(100, Math.floor(delayMs));
+  workerIdleTimer = setTimeout(() => {
+    workerIdleTimer = null;
+    if (shuttingDown || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
+    if (pending.size > 0 || inflight.size > 0) {
+      scheduleWorkerIdleCheck(WORKER_IDLE_MS);
+      return;
+    }
+    microCache.clear();
+    stopWorker(workerProc, { graceful: true });
+  }, waitMs);
+  if (typeof workerIdleTimer.unref === "function") workerIdleTimer.unref();
+}
+
+function stopWorker(targetProc = workerProc, { graceful = false } = {}) {
+  if (!targetProc) return;
   if (workerProc === targetProc) {
+    clearWorkerIdleTimer();
     workerProc = null;
+  }
+  try {
+    if (targetProc.stdin && !targetProc.stdin.destroyed) targetProc.stdin.end();
+  } catch {}
+  if (targetProc.pid && targetProc.exitCode === null && targetProc.signalCode === null) {
+    if (graceful) {
+      const termTimer = setTimeout(() => {
+        if (targetProc.exitCode === null && targetProc.signalCode === null) {
+          try { targetProc.kill("SIGTERM"); } catch {}
+        }
+      }, 150);
+      const killTimer = setTimeout(() => {
+        if (targetProc.exitCode === null && targetProc.signalCode === null) {
+          try { targetProc.kill("SIGKILL"); } catch {}
+        }
+      }, 1500);
+      if (typeof termTimer.unref === "function") termTimer.unref();
+      if (typeof killTimer.unref === "function") killTimer.unref();
+      targetProc.once("exit", () => {
+        clearTimeout(termTimer);
+        clearTimeout(killTimer);
+      });
+    } else if (!targetProc.killed) {
+      try { targetProc.kill(); } catch {}
+    }
   }
   if (shuttingDown) {
     const err = new Error("usage server is shutting down");
@@ -180,7 +249,10 @@ function ensureWorker() {
 
   proc.on("close", (code) => {
     stderrBuf = (stderrBuf + stderrDecoder.end()).slice(-2048);
-    if (workerProc === proc) workerProc = null;
+    if (workerProc === proc) {
+      clearWorkerIdleTimer();
+      workerProc = null;
+    }
     rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
   });
 
@@ -191,22 +263,32 @@ function sendWorkerRequest(payload, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
+    clearWorkerIdleTimer();
     const id = ++workerSeq;
+    const settleResolve = (val) => {
+      if (pending.size === 0) scheduleWorkerIdleCheck();
+      resolve(val);
+    };
+    const settleReject = (err) => {
+      if (pending.size === 0) scheduleWorkerIdleCheck();
+      reject(err);
+    };
     const timer = setTimeout(() => {
       pending.delete(id);
       const err = new Error("usage query timed out");
       err.workerProc = proc;
       err.timedOut = true;
-      reject(err);
+      settleReject(err);
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer, proc });
+    if (typeof timer.unref === "function") timer.unref();
+    pending.set(id, { resolve: settleResolve, reject: settleReject, timer, proc });
     try {
       proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
     } catch (err) {
       pending.delete(id);
       clearTimeout(timer);
       err.workerProc = proc;
-      reject(err);
+      settleReject(err);
     }
   });
 }
@@ -1008,7 +1090,7 @@ export async function startServer({ port = 3498 } = {}) {
       return;
     }
     if (url.pathname === "/api/health") {
-      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true }, reqOrigin, headOnly);
+      sendJson(res, 200, { service: "antigravity-gemini-usage-magpie", ok: true, worker_alive: isWorkerAlive(workerProc) }, reqOrigin, headOnly);
       return;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
@@ -1074,12 +1156,6 @@ export async function startServer({ port = 3498 } = {}) {
   process.once("exit", onProcessExit);
   server.once("close", () => {
     shutdownChildren();
-  });
-
-  // Start warming cache only after the HTTP port bound cleanly
-  setImmediate(() => {
-    if (shuttingDown || myGen !== activeServerGen) return;
-    void queryReport({ period: "default", source: "all", limit: 400, ensurePageFit: true, includeReconcile: false, includeTraffic: false }).catch(() => {});
   });
 
   const stop = () => {

@@ -3298,7 +3298,7 @@ def _ensure_local_tz_slot_cache() -> dict[int, tuple[Any, str]]:
 
 def _resolve_local_tz_slot(slot: int, slot_cache: dict[int, tuple[Any, str]]) -> tuple[Any, str]:
     base_dt = datetime.fromtimestamp(slot * 900, tz=timezone.utc).astimezone()
-    ent = (base_dt.tzinfo, base_dt.date().isoformat())
+    ent = (base_dt.tzinfo, sys.intern(base_dt.date().isoformat()))
     if len(slot_cache) >= 32768:
         slot_cache.clear()
     slot_cache[slot] = ent
@@ -4012,9 +4012,10 @@ def _decode_usage_shard_v2(
     ms = dicts.get("m") or ["unknown"]
     rms = dicts.get("rm") or [""]
     spks = dicts.get("spk") or [""]
+    intern = sys.intern
     ts_div = 1000.0 if payload.get("u") == "ms" else 1.0
-    dev_id = str(payload.get("dev") or fallback_device_id or "").strip().lower()
-    dev_name = str(prefer_device_name or payload.get("devn") or fallback_device_name or dev_id or "peer").strip()[:48]
+    dev_id = intern(str(payload.get("dev") or fallback_device_id or "").strip().lower())
+    dev_name = intern(str(prefer_device_name or payload.get("devn") or fallback_device_name or dev_id or "peer").strip()[:48])
 
     dt_col, st_col, m_col, rm_col, in_col, out_col, th_col, cr_col, cw_col, ttft_col, dur_col, spk_col = cols[:12]
     total_n = len(dt_col)
@@ -4035,10 +4036,10 @@ def _decode_usage_shard_v2(
     spks_len = len(spks)
     ags_len = len(ags)
     ks_len = len(ks)
-    ms_strs = [str(x) for x in ms]
-    rms_strs = [str(x) for x in rms]
-    spks_strs = [str(x) for x in spks]
-    eff_strs = [extract_effort(rm) for rm in rms_strs]
+    ms_strs = [intern(str(x)) for x in ms]
+    rms_strs = [intern(str(x)) for x in rms]
+    spks_strs = [intern(str(x)) for x in spks]
+    eff_strs = [intern(extract_effort(rm)) for rm in rms_strs]
     resolved_model_cache: dict[tuple[int, int], tuple[str, tuple[float, float, float, float] | None]] = {}
     prices = PRICES
     safe_int = _safe_int
@@ -4048,13 +4049,13 @@ def _decode_usage_shard_v2(
     for grp in groups:
         if not isinstance(grp, list) or len(grp) < 5:
             continue
-        cid = str(grp[0] or "")[:64]
+        cid = intern(str(grp[0] or "")[:64])
         g1, g2, g3, g4 = grp[1], grp[2], grp[3], grp[4]
         ag_i = g1 if type(g1) is int else safe_int(g1, 0)
         k_i = g2 if type(g2) is int else safe_int(g2, 0)
         count = g3 if type(g3) is int else safe_int(g3, 0)
         t0 = g4 if type(g4) is int else safe_int(g4, 0)
-        agent = str(ags[ag_i]) if 0 <= ag_i < ags_len else "Antigravity"
+        agent = intern(str(ags[ag_i])) if 0 <= ag_i < ags_len else "Antigravity"
         kind = "cli" if (0 <= k_i < ks_len and ks[k_i] == "cli") else "app"
         cur_t = t0
         cur_st = 0
@@ -4107,7 +4108,7 @@ def _decode_usage_shard_v2(
             mk = (mi, rmi)
             mc = resolved_model_cache.get(mk)
             if mc is None:
-                m_res = _resolve_synced_model(ms_strs[mi] if 0 <= mi < ms_len else "", raw_model)
+                m_res = intern(_resolve_synced_model(ms_strs[mi] if 0 <= mi < ms_len else "", raw_model))
                 p = prices.get(m_res) or prices.get(normalize_model(m_res))
                 pt = (p["input"], p["output"], p["cache_read"], p["cache_write"]) if p else None
                 mc = (m_res, pt)
@@ -6692,6 +6693,10 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
     conversation = entry.get("c")
     if not isinstance(sig, list) or len(sig) != 6 or not isinstance(rows, list) or not isinstance(agent, str):
         return None
+    intern = sys.intern
+    agent = intern(agent)
+    kind = intern(kind) if isinstance(kind, str) else kind
+    conversation = intern(conversation) if isinstance(conversation, str) else conversation
     records: list[dict[str, Any]] = []
     append = records.append
     fromtimestamp = datetime.fromtimestamp
@@ -6722,9 +6727,9 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
         else:
             # Use OS historical DST rules for each timestamp rather than a single fixed offset.
             at = fromtimestamp(ts).astimezone()
-            day_s = at.date().isoformat()
-        model = row[2]
-        raw_model = row[3]
+            day_s = intern(at.date().isoformat())
+        model = intern(row[2]) if isinstance(row[2], str) else row[2]
+        raw_model = intern(row[3]) if isinstance(row[3], str) else row[3]
         inp = int(row[4])
         out = int(row[5])
         cache_read = int(row[6])
@@ -6736,9 +6741,10 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
         cost = (inp * pt[0] + out * pt[1] + cache_read * pt[2] + cache_write * pt[3]) * 1e-6 if pt is not None else None
         eff = eff_cache.get(raw_model)
         if eff is None:
-            eff = extract_effort(raw_model)
+            eff = intern(extract_effort(raw_model))
             eff_cache[raw_model] = eff
         rlen = len(row)
+        spk_val = intern(str(row[16])) if rlen > 16 else ""
         append(
             {
                 "time": at,
@@ -6762,7 +6768,7 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
                 "duration_ms": int(row[9]),
                 "speed": float(row[10]),
                 "speed_output": int(row[15]) if rlen > 15 else 0,
-                "speed_kind": str(row[16]) if rlen > 16 else "",
+                "speed_kind": spk_val,
                 "speed_e2e": bool(row[12]) if rlen > 12 else False,
                 "response": row[11],
             }

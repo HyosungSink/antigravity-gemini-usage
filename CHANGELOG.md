@@ -4,7 +4,15 @@
 
 ---
 
-## [1.1.0] - 2026-12-20 ~ 2026-12-24
+## [1.1.0] - 2026-12-20 ~ 2026-12-26
+
+### 2026-12-26 · 内存治理、按需懒启动与空闲自动休眠（空闲零常驻 Python 内存）
+- **取消启动期急切拉起 Python 常驻进程（`magpie/service.mjs` / `scripts/gemini_usage_mcp.mjs`）**
+  - 移除 Magpie 服务启动后的 `setImmediate` 后台预热与 MCP Server 启动/握手阶段的 `triggerWarmup()`（保留 `<1 MB` 的轻量 HTML 壳预读），未打开 Gemini 用量页时常驻 Python 内存直降至 **0 MB**；
+- **新增 3 分钟空闲优雅休眠与自动唤醒（`GEMINI_WORKER_IDLE_MS`）**
+  - 当 Magpie 服务或 Antigravity MCP 在 3 分钟内无活跃查询（可通过 `GEMINI_WORKER_IDLE_MS` 覆盖，`0` 关闭）时，主动关闭 Python Worker 的 `stdin` 发送优雅 EOF（触发 `finally: store.flush_disk_cache()` 安全落盘后干净退出，操作系统 100% 回收全部内存页），下次打开页面时无感自动拉起；
+- **解码与反序列化高频字段字符串驻留（`skills/antigravity-local-usage/scripts/gemini_usage.py`）**
+  - 在 `_resolve_local_tz_slot()`、`_decode_usage_shard_v2()` 与 `_deserialize_entry_compact()` 中对高频重复字段（`model` / `raw_model` / `effort` / `day` / `device_id` / `device_name` / `agent` / `kind` / `conversation` / `speed_kind`）启用 `sys.intern()`，进一步压缩多设备活跃期内存占用。
 
 ### 2026-12-24 · 第二轮全链路深度性能优化（对账提速 5×、稳态轮询 2.7ms、单模型筛选 3.2ms、零精度损失）
 - **对账引擎前缀和与零重复计算（`skills/antigravity-local-usage/scripts/gemini_usage.py`）**

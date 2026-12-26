@@ -5228,6 +5228,128 @@ console.log("ACTIVE_SCALE_OK");
         self.assertEqual(rec_fast["unaccounted_total"], rec_full["unaccounted_total"])
         self.assertEqual(rec_fast["unaccounted_episodes_total"], rec_full["unaccounted_episodes_total"])
 
+    def test_idle_worker_auto_sleep_and_lazy_boot_no_eager_spawn(self) -> None:
+        """Verify Magpie service & MCP server skip eager boot worker spawn, sleep idle workers to 0 RAM, and respawn transparently."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ)
+            env["HOME"] = str(root / "home")
+            env["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+            env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+            env["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+            env["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+            env["GEMINI_WORKER_IDLE_MS"] = "250"
+            (root / "data" / "brain").mkdir(parents=True)
+
+            # 1) Magpie service: lazy boot (no eager worker spawn) + idle auto-sleep + transparent wake
+            magpie_idle_js = """
+import assert from "node:assert/strict";
+import { startServer } from "./magpie/service.mjs";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const srv = await startServer({ port: 0 });
+try {
+  await sleep(250);
+  const h0 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h0.ok, true);
+  assert.equal(h0.worker_alive, false, "Magpie service must NOT eagerly spawn Python worker at boot");
+
+  const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  assert.equal(r1.status, 200);
+  const h1 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h1.worker_alive, true, "Worker should be alive after first /api/data query");
+
+  let slept = false;
+  for (let i = 0; i < 20; i++) {
+    await sleep(100);
+    const h = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+    if (h.worker_alive === false) {
+      slept = true;
+      break;
+    }
+  }
+  assert.equal(slept, true, "Magpie Gemini worker did not auto-sleep after idle timeout");
+
+  const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  assert.equal(r2.status, 200);
+  const h2 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h2.worker_alive, true, "Worker should transparently respawn after sleep");
+  console.log("GEMINI_MAGPIE_IDLE_OK");
+} finally {
+  await srv.stop();
+}
+"""
+            res_magpie = subprocess.run(
+                ["node", "--input-type=module", "-e", magpie_idle_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                res_magpie.returncode,
+                0,
+                f"Gemini Magpie idle test failed:\nSTDOUT:\n{res_magpie.stdout}\nSTDERR:\n{res_magpie.stderr}",
+            )
+            self.assertIn("GEMINI_MAGPIE_IDLE_OK", res_magpie.stdout)
+
+            # 2) MCP server: initialize + query -> idle sleep -> second query still succeeds cleanly
+            mcp_proc = subprocess.Popen(
+                ["node", str(MCP_SCRIPT)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+            )
+            try:
+                assert mcp_proc.stdin is not None and mcp_proc.stdout is not None
+                mcp_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+                mcp_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
+                mcp_proc.stdin.flush()
+                init_resp = json.loads(mcp_proc.stdout.readline())
+                self.assertEqual(init_resp.get("id"), 1)
+
+                mcp_proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_usage_data", "arguments": {"period": "7d"}},
+                }) + "\n")
+                mcp_proc.stdin.flush()
+                call1 = json.loads(mcp_proc.stdout.readline())
+                self.assertEqual(call1.get("id"), 2)
+                self.assertFalse(call1.get("result", {}).get("isError", False))
+
+                # Sleep past GEMINI_WORKER_IDLE_MS (250ms) so Python worker exits cleanly
+                time.sleep(0.55)
+
+                # Second call transparently respawns worker and returns valid result
+                mcp_proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "get_usage_data", "arguments": {"period": "7d"}},
+                }) + "\n")
+                mcp_proc.stdin.flush()
+                call2 = json.loads(mcp_proc.stdout.readline())
+                self.assertEqual(call2.get("id"), 3)
+                self.assertFalse(call2.get("result", {}).get("isError", False))
+            finally:
+                if mcp_proc.stdin is not None:
+                    mcp_proc.stdin.close()
+                try:
+                    rc = mcp_proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    mcp_proc.kill()
+                    rc = mcp_proc.wait(timeout=3)
+                if mcp_proc.stdout is not None:
+                    mcp_proc.stdout.close()
+                if mcp_proc.stderr is not None:
+                    mcp_proc.stderr.close()
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
