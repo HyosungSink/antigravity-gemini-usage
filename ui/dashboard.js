@@ -6275,6 +6275,7 @@ export function createUsageDashboard(mount, adapter) {
       const p1 = pts[lo];
       if (lo === 0 || Math.abs(Number(p1[0]) - tsMs) < 1) return Number(p1[1]);
       const p0 = pts[lo - 1];
+      if ((p1[3] || "active") === "reset") return Number(p0[1]);
       const dt = Number(p1[0]) - Number(p0[0]);
       if (dt <= 0) return Number(p1[1]);
       const f = Math.max(0, Math.min(1, (tsMs - Number(p0[0])) / dt));
@@ -6454,7 +6455,15 @@ export function createUsageDashboard(mount, adapter) {
       if (pts.length >= 2) {
         bctx.beginPath();
         bctx.moveTo(xOfFull(Number(pts[0][0])), by + bh);
-        for (const p of pts) bctx.lineTo(xOfFull(Number(p[0])), yMini(Number(p[1])));
+        bctx.lineTo(xOfFull(Number(pts[0][0])), yMini(Number(pts[0][1])));
+        for (let i = 1; i < pts.length; i++) {
+          const mx = xOfFull(Number(pts[i][0]));
+          const my = yMini(Number(pts[i][1]));
+          if ((pts[i][3] || "active") === "reset") {
+            bctx.lineTo(mx, yMini(Number(pts[i - 1][1])));
+          }
+          bctx.lineTo(mx, my);
+        }
         bctx.lineTo(xOfFull(Number(pts[pts.length - 1][0])), by + bh);
         bctx.closePath();
         bctx.fillStyle = hexToRgba(lineColor, dark ? 0.14 : 0.10);
@@ -6462,7 +6471,14 @@ export function createUsageDashboard(mount, adapter) {
 
         bctx.beginPath();
         bctx.moveTo(xOfFull(Number(pts[0][0])), yMini(Number(pts[0][1])));
-        for (let i = 1; i < pts.length; i++) bctx.lineTo(xOfFull(Number(pts[i][0])), yMini(Number(pts[i][1])));
+        for (let i = 1; i < pts.length; i++) {
+          const mx = xOfFull(Number(pts[i][0]));
+          const my = yMini(Number(pts[i][1]));
+          if ((pts[i][3] || "active") === "reset") {
+            bctx.lineTo(mx, yMini(Number(pts[i - 1][1])));
+          }
+          bctx.lineTo(mx, my);
+        }
         bctx.strokeStyle = hexToRgba(lineColor, 0.78);
         bctx.lineWidth = 1.4;
         bctx.lineJoin = "round";
@@ -6850,7 +6866,15 @@ export function createUsageDashboard(mount, adapter) {
       if (pxPts.length >= 2) {
         ctx.beginPath();
         ctx.moveTo(pxPts[0].x, pxPts[0].y);
-        for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i].x, pxPts[i].y);
+        for (let i = 1; i < pxPts.length; i++) {
+          const prev = pxPts[i - 1];
+          const curr = pxPts[i];
+          if (curr.anchor === "reset") {
+            // Step-right-angle across window reset: hold prior level horizontally until reset point, then step vertically
+            ctx.lineTo(curr.x, prev.y);
+          }
+          ctx.lineTo(curr.x, curr.y);
+        }
         ctx.strokeStyle = lineColor;
         ctx.lineWidth = 2.2;
         ctx.lineJoin = "round";
