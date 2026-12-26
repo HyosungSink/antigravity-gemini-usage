@@ -645,6 +645,9 @@ const I18N = {
       sampling: "采样中…",
       localTag: "本机",
       recordsShort: (n) => `${n} 次调用`,
+      devicesSummary: (n) => `已合并 ${n} 台设备`,
+      devicesMenuNote: "账号额度由全部同步设备共享，对账自动合并统计；点击设备可查看明细",
+      viewDeviceRequests: "明细",
       kpiTrackedDrop: "已追踪扣减",
       kpiTrackedSub: (matched, unacc, calDrop = 0, calCount = 0) => {
         if (unacc > 0) return `已对账 ${matched}% · 未匹配 ${unacc}%`;
@@ -1072,6 +1075,9 @@ const I18N = {
       sampling: "Sampling…",
       localTag: "This device",
       recordsShort: (n) => `${n} calls`,
+      devicesSummary: (n) => `${n} devices merged`,
+      devicesMenuNote: "Account quota is shared across all synced devices; click a device for requests",
+      viewDeviceRequests: "Details",
       kpiTrackedDrop: "Tracked Consumption",
       kpiTrackedSub: (matched, unacc, calDrop = 0, calCount = 0) => {
         if (unacc > 0) return `${matched}% matched · ${unacc}% unaccounted`;
@@ -5541,19 +5547,54 @@ export function createUsageDashboard(mount, adapter) {
     const ds = state.driveSync || data.drive_sync || {};
     const showSyncAlert = !state.driveSyncLoading && (ds.status === "auth_required" || ds.status === "permission_required" || ds.status === "rate_limited" || ds.status === "cli_missing" || ds.status === "error");
 
-    const devicesChipsHtml = devices
-      .map((d) => {
-        const isLocal = Boolean(d.is_local);
-        const recTxt = rc.recordsShort(d.records || 0);
-        return `
-          <span class="recon-dev-chip${isLocal ? " is-local" : ""}" title="${esc(`${d.device_name} (${d.device_id})${d.platform ? ` · ${d.platform}` : ""}`)}">
+    const totalDeviceRecords = devices.reduce((acc, d) => acc + (Number(d.records) || 0), 0);
+    let devicesControlHtml = "";
+    if (devices.length === 1) {
+      const d = devices[0];
+      const isLocal = Boolean(d.is_local);
+      const recTxt = rc.recordsShort(d.records || 0);
+      devicesControlHtml = `
+        <span class="recon-dev-chip${isLocal ? " is-local" : ""}" title="${esc(`${d.device_name || d.device_id} (${d.device_id})${d.platform ? ` · ${d.platform}` : ""}`)}">
+          ${ICONS.device}
+          <span class="recon-dev-name">${esc(d.device_name || d.device_id)}</span>
+          ${isLocal ? `<span class="recon-local-tag">${esc(rc.localTag)}</span>` : ""}
+          <span class="recon-dev-cnt num">${esc(recTxt)}</span>
+        </span>`;
+    } else if (devices.length > 1) {
+      const itemsHtml = devices
+        .map((d) => {
+          const isLocal = Boolean(d.is_local);
+          const targetDev = isLocal ? "local" : (d.device_id || "all");
+          const recTxt = rc.recordsShort(d.records || 0);
+          const titleTxt = `${d.device_name || d.device_id} (${d.device_id})${d.platform ? ` · ${d.platform}` : ""}`;
+          return `
+            <button class="recon-dev-item${isLocal ? " is-local" : ""}" type="button" role="menuitem" data-recon-jump-dev="${esc(targetDev)}" title="${esc(titleTxt)}">
+              <span class="recon-dev-item-left">
+                ${ICONS.device}
+                <span class="recon-dev-name">${esc(d.device_name || d.device_id)}</span>
+                ${isLocal ? `<span class="recon-local-tag">${esc(rc.localTag)}</span>` : ""}
+              </span>
+              <span class="recon-dev-item-right">
+                <span class="recon-dev-cnt num">${esc(recTxt)}</span>
+                <span class="recon-dev-jump" aria-hidden="true">${esc(rc.viewDeviceRequests)} ›</span>
+              </span>
+            </button>`;
+        })
+        .join("");
+      devicesControlHtml = `
+        <details class="recon-dev-dropdown">
+          <summary class="recon-dev-trigger">
             ${ICONS.device}
-            <span class="recon-dev-name">${esc(d.device_name || d.device_id)}</span>
-            ${isLocal ? `<span class="recon-local-tag">${esc(rc.localTag)}</span>` : ""}
-            <span class="recon-dev-cnt num">${esc(recTxt)}</span>
-          </span>`;
-      })
-      .join("");
+            <span class="recon-dev-name">${esc(rc.devicesSummary(devices.length))}</span>
+            <span class="recon-dev-cnt num">${esc(rc.recordsShort(totalDeviceRecords))}</span>
+            <svg class="recon-dev-caret" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5l3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </summary>
+          <div class="recon-dev-menu" role="menu">
+            <div class="recon-dev-menu-note">${esc(rc.devicesMenuNote)}</div>
+            ${itemsHtml}
+          </div>
+        </details>`;
+    }
 
     const canSyncNow = Boolean(state.settings.drive_sync_enabled && ds.cli_available);
     const syncBtnHtml = adapter.syncDrive
@@ -5916,7 +5957,7 @@ export function createUsageDashboard(mount, adapter) {
             </div>
           </div>
           <div class="recon-top-foot">
-            <div class="recon-devices-row">${devicesChipsHtml}</div>
+            ${devicesControlHtml ? `<div class="recon-devices-row">${devicesControlHtml}</div>` : ""}
             ${seriesSegHtml}
           </div>
           ${alertHtml}
@@ -9238,6 +9279,23 @@ export function createUsageDashboard(mount, adapter) {
       });
     });
 
+    mount.querySelectorAll("[data-recon-jump-dev]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetDev = btn.getAttribute("data-recon-jump-dev") || "all";
+        const dd = btn.closest(".recon-dev-dropdown");
+        if (dd) dd.open = false;
+        cancelPendingChartWork({ abortDrag: true });
+        hideTooltip();
+        state.device = targetDev;
+        state.activeTab = "requests";
+        state.page = 1;
+        state.fetchOffset = 0;
+        state.fetchLimit = defaultFetchLimit;
+        state.expandedKey = null;
+        void refresh({ keepScroll: false });
+      });
+    });
+
     mount.querySelectorAll("[data-recon-series]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-recon-series");
@@ -9438,6 +9496,10 @@ export function createUsageDashboard(mount, adapter) {
   // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
   const onMountPointerDown = (ev) => {
     if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    const openDevDd = mount.querySelector(".recon-dev-dropdown[open]");
+    if (openDevDd && (!ev.target || !openDevDd.contains(ev.target))) {
+      openDevDd.open = false;
+    }
     isPointerDown = true;
     if (!windowFocused && typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus()) {
       windowFocused = true;
@@ -9516,6 +9578,13 @@ export function createUsageDashboard(mount, adapter) {
 
   // Global Left/Right arrow-key pagination on the Requests page (registered once)
   const onWindowKeyDown = (ev) => {
+    if (ev.key === "Escape") {
+      const openDevDd = mount.querySelector(".recon-dev-dropdown[open]");
+      if (openDevDd) {
+        openDevDd.open = false;
+        return;
+      }
+    }
     if (state.activeTab !== "requests" || !state.data) return;
     if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
     const target = ev.target;

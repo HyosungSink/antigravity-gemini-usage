@@ -3012,6 +3012,140 @@ table.req-table tr.detail-row td {
   color: var(--text-muted);
 }
 
+.recon-dev-dropdown {
+  position: relative;
+  display: inline-block;
+}
+
+.recon-dev-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.recon-dev-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.recon-dev-trigger:hover {
+  border-color: rgba(79, 70, 229, 0.34);
+  background: var(--surface);
+}
+
+.recon-dev-dropdown[open] > .recon-dev-trigger {
+  border-color: rgba(79, 70, 229, 0.42);
+  background: var(--surface);
+}
+
+.recon-dev-caret {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
+  flex: none;
+  transition: transform 0.16s ease;
+}
+
+.recon-dev-dropdown[open] > .recon-dev-trigger .recon-dev-caret {
+  transform: rotate(180deg);
+}
+
+.recon-dev-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 280px;
+  max-width: min(390px, calc(100vw - 36px));
+  z-index: 40;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.recon-dev-menu-note {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 2px;
+}
+
+.recon-dev-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.recon-dev-item:hover {
+  background: var(--surface-subtle);
+}
+
+.recon-dev-item.is-local {
+  background: var(--accent-soft);
+}
+
+.recon-dev-item.is-local:hover {
+  filter: brightness(0.98);
+}
+
+.recon-dev-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.recon-dev-item-left .recon-dev-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recon-dev-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.recon-dev-jump {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  opacity: 0.78;
+}
+
+.recon-dev-item:hover .recon-dev-jump {
+  opacity: 1;
+}
+
 .recon-sync-callout {
   padding: 8px 12px;
   border-radius: 8px;
