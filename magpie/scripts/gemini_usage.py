@@ -430,8 +430,13 @@ def _extract_effort_str(text: str) -> str:
     if not text:
         return ""
     match = EFFORT_SUFFIX.search(text)
-    if not match and text.startswith("claude") and ("-thinking" in text or "(thinking)" in text):
-        stripped = CLAUDE_VARIANT_SUFFIX.sub("", text).strip()
+    if not match and text.startswith("claude") and "/" not in text:
+        stripped = text
+        while True:
+            next_s = CLAUDE_VARIANT_SUFFIX.sub("", stripped).strip()
+            if next_s == stripped:
+                break
+            stripped = next_s
         match = EFFORT_SUFFIX.search(stripped)
     return re.sub(r"\s+", "-", match.group(1)) if match else ""
 
@@ -6734,7 +6739,12 @@ def _deserialize_entry_compact(entry: dict[str, Any]) -> tuple[list[int], list[d
             # Use OS historical DST rules for each timestamp rather than a single fixed offset.
             at = fromtimestamp(ts).astimezone()
             day_s = intern(at.date().isoformat())
-        model = intern(row[2]) if type(row[2]) is str else row[2]
+        raw_m2 = row[2]
+        if type(raw_m2) is str:
+            norm_m2 = normalize_model(raw_m2) if is_antigravity_builtin_model(raw_m2) else raw_m2
+            model = intern(norm_m2) if type(norm_m2) is str else norm_m2
+        else:
+            model = raw_m2
         raw_model = intern(row[3]) if type(row[3]) is str else row[3]
         if type(row) is list:
             row[2] = model
@@ -7055,13 +7065,18 @@ class UsageStore:
             use_incremental = _parse_file_checked is _DEFAULT_PARSE_FILE_CHECKED
             if len(dirty) >= 6:
                 workers = min(8, len(dirty), (os.cpu_count() or 4))
+                # Snapshot _tail_state per job BEFORE spawning worker threads so main-thread LRU eviction cannot race
+                dirty_jobs = [
+                    (key, sig, fpath, conv, ag, kd, self._tail_state.get(key) if use_incremental else None)
+                    for key, sig, fpath, conv, ag, kd in dirty
+                ]
 
-                def _parse_job(item: tuple[str, list[int], Path, str, str, str]):
-                    key, sig, fpath, conv, ag, kd = item
+                def _parse_job(item: tuple[str, list[int], Path, str, str, str, Any]):
+                    key, sig, fpath, conv, ag, kd, prev_tail = item
                     try:
                         if use_incremental:
                             parsed_recs, cacheable, unchanged, new_tail = _parse_file_incremental(
-                                fpath, conv, ag, kd, self._tail_state.get(key), tuple(sig[2:])
+                                fpath, conv, ag, kd, prev_tail, tuple(sig[2:])
                             )
                         else:
                             parsed_recs, cacheable = _parse_file_checked(fpath, conv, ag, kd)
@@ -7072,8 +7087,9 @@ class UsageStore:
                         return key, sig, conv, ag, kd, [], False, False, None, True
 
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for key, sig, conv, ag, kd, parsed, cacheable, unchanged, new_tail, failed in pool.map(_parse_job, dirty):
+                    for key, sig, conv, ag, kd, parsed, cacheable, unchanged, new_tail, failed in pool.map(_parse_job, dirty_jobs):
                         if failed:
+                            self._tail_state.pop(key, None)
                             errors += 1
                             records_changed = True
                             continue
@@ -7109,6 +7125,7 @@ class UsageStore:
                             unchanged = False
                             new_tail = None
                     except Exception:
+                        self._tail_state.pop(key, None)
                         errors += 1
                         records_changed = True
                         continue
@@ -7146,6 +7163,7 @@ class UsageStore:
             and self._dedup_cache is not None
             and self._dedup_links_sig == self._links_sig
             and self._dedup_cache[1] == len(files)
+            and self._dedup_cache[2] == errors
         ):
             if need_save_now:
                 self._save_disk_cache()

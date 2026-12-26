@@ -6,6 +6,15 @@
 
 ## [1.1.0] - 2026-12-20 ~ 2026-12-27
 
+### 2026-12-27（二轮加固）· 智能 iframe 可见暂停、Buffer 逐帧解析与全栈 13 项边界修复
+- **嵌入 iframe 智能可见 + 活跃感知暂停策略（`ui/dashboard.js`）**
+  - 修复 Antigravity `aux_pane` 边聊边看与 Magpie 侧边栏切回标签时因 `windowFocused=false` 导致看板冻结的问题：切回可见（`mountVisible: false → true`）立即恢复并触发静默刷新，可见但失焦期间有新请求到达或面板交互自动续期 60 秒宽限，静默满 60 秒再停轮询让后端休眠至 `0 MB`；修复右键误锁焦点、恢复瞬间提前清 `pendingBgReload` 导致补刷丢失；
+- **单帧 `Buffer.indexOf(0x0a)` 精确分帧与 MCP 生命周期加固（`scripts/gemini_usage_mcp.mjs` / `magpie/service.mjs` / `ui/mcp-entry.js`）**
+  - 彻底替换预累加 `StringDecoder` 分帧：修复超长行丢弃后跨块 UTF-8 状态污染下一条合法 JSON-RPC 请求，以及多帧合并 chunk 误判超限强杀健康 Worker 的问题；
+  - `saveSettings` / `save_settings` 改为同步拉起 `settingsWritesInFlight` 围栏并在查询入口等待在途写完成；MCP `ui/mcp-entry.js` 透传 `bypassCache -> args.fresh` 并在 `get_usage_data` schema 中声明 `fresh`；`stdin.on("end")` 等待在途异步请求完成后再关闭；重拉等待窗口扩至 `3100ms` 对齐强杀计时，`proc.stdin` 报错主动终止异常子进程；
+- **后端增量解析与图表口径修正（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `ui/dashboard.js`）**
+  - 瞬态解析异常时主动弹出 `_tail_state[key]` 并在快返守卫校验 `errors` 防止活跃会话永久丢失；`ThreadPoolExecutor` 启动前快照 `_tail_state` 消除与主线程 LRU 淘汰的并发竞态；`_deserialize_entry_compact` 对内置模型名执行归一化统一 `records-cache-v15.json` 老 Claude 名称；`extract_effort` 支持日期后缀前的 Claude 强度提取；分桶模式折线/面积图「单次」模式按 `s.rcs` 取均值并在悬浮窗显示桶内请求数。
+
 ### 2026-12-27 · 全栈深度审计 11 项问题修复与失焦 60 秒后台暂停轮询
 - **失焦窗口 / CSS 隐藏 iframe 60 秒自动停轮询（`ui/dashboard.js`）**
   - 新增 `window` focus/blur 与 `IntersectionObserver` 可见性追踪：当窗口失焦或宿主 iframe 不可见满 60 秒时自动暂停 10 秒轮询与多设备定时器（且隐藏/暂停期间异步额度与同步完成不再绕过后台态强刷，改为标记 `pendingBgReload`），确保后端 3 分钟空闲休眠真正落地至 `0 MB`；重新聚焦/切回时 0ms 立即恢复并补拉最新数据；

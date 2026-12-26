@@ -1776,29 +1776,97 @@ export function createUsageDashboard(mount, adapter) {
   let mountVisible = true;
   let bgPaused = typeof document !== "undefined" && Boolean(document.hidden);
   let bgPauseTimer = null;
+  let bgGraceUntil = (typeof document !== "undefined" && document.hidden) ? 0 : Date.now() + BG_POLL_PAUSE_MS;
   let pendingBgReload = false;
+  let pendingPointerResume = false;
+  let lastActivityGraceBumpAt = 0;
   let mountVisibilityObserver = null;
 
   function isForegroundActive() {
     if (typeof document !== "undefined" && document.hidden) return false;
-    return windowFocused && mountVisible;
+    return mountVisible && (windowFocused || Date.now() < bgGraceUntil);
   }
 
-  function syncBackgroundPollState({ fromResume = false } = {}) {
+  function armBgPauseTimer(delayMs = BG_POLL_PAUSE_MS) {
+    if (bgPauseTimer) {
+      clearTimeout(bgPauseTimer);
+      bgPauseTimer = null;
+    }
+    const waitMs = Math.max(500, Number(delayMs) || BG_POLL_PAUSE_MS);
+    bgPauseTimer = setTimeout(() => {
+      bgPauseTimer = null;
+      if (destroyed) return;
+      if (!isForegroundActive()) {
+        bgPaused = true;
+        clearTimeout(autoRefreshTimer);
+        autoRefreshTimer = null;
+        clearTimeout(multiDeviceTimer);
+        multiDeviceTimer = null;
+      } else if (!windowFocused && !(typeof document !== "undefined" && document.hidden)) {
+        armBgPauseTimer(Math.max(500, bgGraceUntil - Date.now()));
+      }
+    }, waitMs);
+  }
+
+  function extendVisibleGrace({ allowResume = false } = {}) {
+    if (destroyed || (typeof document !== "undefined" && document.hidden) || !mountVisible) return;
+    bgGraceUntil = Date.now() + BG_POLL_PAUSE_MS;
+    if (allowResume && bgPaused) {
+      syncBackgroundPollState({ fromResume: true });
+    } else if (!windowFocused && !bgPaused) {
+      armBgPauseTimer(BG_POLL_PAUSE_MS);
+    }
+  }
+
+  function syncBackgroundPollState({ fromResume = false, deferSilentRefresh = false } = {}) {
     if (destroyed) return;
-    if (isForegroundActive()) {
+    if (typeof document !== "undefined" && document.hidden) {
       if (bgPauseTimer) {
         clearTimeout(bgPauseTimer);
         bgPauseTimer = null;
       }
+      bgGraceUntil = 0;
+      bgPaused = true;
+      pendingPointerResume = false;
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+      clearTimeout(multiDeviceTimer);
+      multiDeviceTimer = null;
+      return;
+    }
+    if (!mountVisible) {
+      bgGraceUntil = 0;
+      if (!bgPaused && !bgPauseTimer) {
+        armBgPauseTimer(BG_POLL_PAUSE_MS);
+      }
+      return;
+    }
+    // Visible panel (!document.hidden && mountVisible):
+    // Grant fresh 60s grace whenever resuming (e.g. switching back via Magpie sidebar or Antigravity aux_pane without iframe focus)
+    if (fromResume && !windowFocused) {
+      bgGraceUntil = Date.now() + BG_POLL_PAUSE_MS;
+    }
+    if (windowFocused || Date.now() < bgGraceUntil) {
       const wasPaused = bgPaused;
-      const hadPendingReload = pendingBgReload;
       bgPaused = false;
-      pendingBgReload = false;
-      if (fromResume && (wasPaused || hadPendingReload) && state.data) {
-        const started = hadPendingReload
-          ? (canRunSilentRefresh({ forceReload: true }) ? (void refresh({ keepScroll: true, silent: true, forceReload: true }), true) : false)
-          : triggerForegroundRefresh();
+      if (windowFocused) {
+        if (bgPauseTimer) {
+          clearTimeout(bgPauseTimer);
+          bgPauseTimer = null;
+        }
+      } else {
+        armBgPauseTimer(Math.max(500, bgGraceUntil - Date.now()));
+      }
+      if (fromResume && (wasPaused || pendingBgReload) && !deferSilentRefresh && state.data) {
+        let started = false;
+        if (pendingBgReload) {
+          pendingBgReload = false;
+          // Call refresh() directly so if temporarily blocked (e.g. search input focused), refresh() queues pendingForceReload instead of dropping it
+          void refresh({ keepScroll: true, silent: true, forceReload: true });
+          started = true;
+        } else {
+          started = triggerForegroundRefresh();
+        }
         maybeRefreshQuota();
         maybeAutoSyncDrive();
         if (!started) scheduleAutoRefresh();
@@ -1809,30 +1877,9 @@ export function createUsageDashboard(mount, adapter) {
       }
       return;
     }
-    if (typeof document !== "undefined" && document.hidden) {
-      if (bgPauseTimer) {
-        clearTimeout(bgPauseTimer);
-        bgPauseTimer = null;
-      }
-      bgPaused = true;
-      clearTimeout(autoRefreshTimer);
-      autoRefreshTimer = null;
-      clearTimeout(multiDeviceTimer);
-      multiDeviceTimer = null;
-      return;
-    }
-    // Unfocused desktop window or CSS-hidden iframe: pause background polling after 60s so backend idle auto-sleep can reclaim RAM
+    // Visible but unfocused window/iframe past grace window: pause after 60s of inactivity & zero new requests
     if (!bgPaused && !bgPauseTimer) {
-      bgPauseTimer = setTimeout(() => {
-        bgPauseTimer = null;
-        if (!destroyed && !isForegroundActive()) {
-          bgPaused = true;
-          clearTimeout(autoRefreshTimer);
-          autoRefreshTimer = null;
-          clearTimeout(multiDeviceTimer);
-          multiDeviceTimer = null;
-        }
-      }, BG_POLL_PAUSE_MS);
+      armBgPauseTimer(BG_POLL_PAUSE_MS);
     }
   }
 
@@ -2803,6 +2850,10 @@ export function createUsageDashboard(mount, adapter) {
         state.loading = false;
       }
       state.error = null;
+      if (!unchanged && !(typeof document !== "undefined" && document.hidden) && mountVisible && !windowFocused) {
+        // Live requests arrived while visible side panel is unfocused -> keep 60s grace window alive!
+        extendVisibleGrace();
+      }
       if (unchanged) {
         if (data.quota && adoptCachedQuota(data.quota)) {
           updateQuotaViewsInPlace("quota");
@@ -4024,6 +4075,11 @@ export function createUsageDashboard(mount, adapter) {
           sum += incs[j];
           ys[j] = sum;
         }
+      } else if (decoded.bucketed && (metric === "tokens" || metric === "cost")) {
+        for (let j = 0; j < len; j++) {
+          const rc = rcs[j] > 0 ? rcs[j] : 1;
+          ys[j] = incs[j] / rc;
+        }
       } else {
         for (let j = 0; j < len; j++) ys[j] = incs[j];
       }
@@ -5017,6 +5073,10 @@ export function createUsageDashboard(mount, adapter) {
       octx.restore();
 
       const timeStr = formatFullTipTime(s.xs[idx]);
+      const bucketRc = decoded.bucketed ? Math.max(1, Math.round(s.rcs[idx] || 1)) : 1;
+      const bucketCallsRow = bucketRc > 1
+        ? `<div class="tip-row"><span class="tip-name">${esc(tr.tipCalls)}</span><span class="tip-val">${esc(String(bucketRc))}</span></div>`
+        : "";
       let detailRows = "";
       if (isDualLatency) {
         const tfMs = s.ys[idx];
@@ -5030,6 +5090,7 @@ export function createUsageDashboard(mount, adapter) {
           `<div class="tip-row"><span class="tip-name">${esc(tr.tipTtft)}</span><span class="tip-val">${esc(tfStr)}</span></div>` +
           `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${durCol};opacity:0.8"></span>${esc(tr.tipDuration)}</span><span class="tip-val">${esc(durStr)}</span></div>` +
           (decMs > 0 ? `<div class="tip-row"><span class="tip-name">${esc(tr.tipDecode)}</span><span class="tip-val">${esc(fmtSec(decMs, state.lang))}</span></div>` : "") +
+          bucketCallsRow +
           `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
       } else if (isInstant) {
         const mainVal = metric === "speed"
@@ -5039,21 +5100,24 @@ export function createUsageDashboard(mount, adapter) {
             : fmtSec(s.ys[idx], state.lang);
         detailRows =
           `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(mainVal)}</span></div>` +
+          bucketCallsRow +
           `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
       } else if (metric === "requests") {
         detailRows =
           `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(tr.tipCallIndex(Math.round(s.ys[idx])))}</span></div>` +
+          bucketCallsRow +
           `<div class="tip-row"><span class="tip-name">${esc(tr.tipTokens)}</span><span class="tip-val">${esc(compact(s.toks[idx]))}</span></div>`;
       } else if (isCumulative) {
         const cumText = formatMetricVal(metric, s.ys[idx], state.lang);
         const incText = `+${formatMetricVal(metric, s.incs[idx], state.lang)}`;
         detailRows =
           `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(cumText)}</span></div>` +
-          `<div class="tip-row"><span class="tip-name">${esc(tr.tipThisCall)}</span><span class="tip-val">${esc(incText)}</span></div>`;
+          `<div class="tip-row"><span class="tip-name">${esc(bucketRc > 1 ? tr.tipCalls : tr.tipThisCall)}</span><span class="tip-val">${esc(bucketRc > 1 ? `${bucketRc} · ${incText}` : incText)}</span></div>`;
       } else {
         const singleText = formatMetricVal(metric, s.ys[idx], state.lang);
         detailRows =
-          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(singleText)}</span></div>`;
+          `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val">${esc(singleText)}</span></div>` +
+          bucketCallsRow;
       }
 
       showTooltip(`<div class="tip-title"><span>${esc(timeStr)}</span></div>${detailRows}`, clientX, clientY);
@@ -9373,11 +9437,28 @@ export function createUsageDashboard(mount, adapter) {
 
   // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
   const onMountPointerDown = (ev) => {
-    if (!windowFocused) {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    isPointerDown = true;
+    if (!windowFocused && typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus()) {
       windowFocused = true;
-      syncBackgroundPollState({ fromResume: true });
     }
-    if (ev.button === 0) isPointerDown = true;
+    if (bgPaused || pendingBgReload) {
+      pendingPointerResume = true;
+      syncBackgroundPollState({ fromResume: true, deferSilentRefresh: true });
+    } else if (!windowFocused) {
+      extendVisibleGrace();
+    }
+  };
+  const onMountPassiveActivity = () => {
+    if (destroyed || (typeof document !== "undefined" && document.hidden) || !mountVisible) return;
+    const now = Date.now();
+    if (bgPaused || pendingBgReload) {
+      lastActivityGraceBumpAt = now;
+      extendVisibleGrace({ allowResume: true });
+    } else if (!windowFocused && now - lastActivityGraceBumpAt >= 5000) {
+      lastActivityGraceBumpAt = now;
+      extendVisibleGrace();
+    }
   };
   const onWindowContextMenu = () => {
     isPointerDown = false;
@@ -9386,16 +9467,32 @@ export function createUsageDashboard(mount, adapter) {
     hideTooltip();
   };
   const onWindowPointerUp = () => {
-    if (!isPointerDown) return;
+    const hadPointerResume = pendingPointerResume;
+    pendingPointerResume = false;
+    if (!isPointerDown && !hadPointerResume) return;
     isPointerDown = false;
     if (pendingBlurCommit) {
       setTimeout(() => { if (!destroyed) void flushPendingBlurCommit(); }, 0);
     }
-    setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
+    setTimeout(() => {
+      if (destroyed) return;
+      drainDeferredUpdates();
+      if (hadPointerResume && state.data) {
+        if (pendingBgReload) {
+          pendingBgReload = false;
+          void refresh({ keepScroll: true, silent: true, forceReload: true });
+        } else if (!state.loading && !silentRefreshInFlight) {
+          triggerForegroundRefresh();
+        }
+        maybeRefreshQuota();
+        maybeAutoSyncDrive();
+      }
+    }, 0);
   };
   const onWindowBlur = () => {
     const wasDown = isPointerDown;
     isPointerDown = false;
+    pendingPointerResume = false;
     if (reconActiveDragCleanup) {
       const fn = reconActiveDragCleanup;
       reconActiveDragCleanup = null;
@@ -9406,6 +9503,7 @@ export function createUsageDashboard(mount, adapter) {
     }
     setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
     windowFocused = false;
+    bgGraceUntil = (typeof document !== "undefined" && !document.hidden && mountVisible) ? Date.now() + BG_POLL_PAUSE_MS : 0;
     syncBackgroundPollState();
   };
   const onMountFocusOut = () => {
@@ -9413,6 +9511,8 @@ export function createUsageDashboard(mount, adapter) {
   };
   mount.addEventListener("pointerdown", onMountPointerDown, true);
   mount.addEventListener("focusout", onMountFocusOut, true);
+  mount.addEventListener("wheel", onMountPassiveActivity, { passive: true });
+  mount.addEventListener("pointermove", onMountPassiveActivity, { passive: true });
 
   // Global Left/Right arrow-key pagination on the Requests page (registered once)
   const onWindowKeyDown = (ev) => {
@@ -9472,7 +9572,7 @@ export function createUsageDashboard(mount, adapter) {
       mountVisibilityObserver.observe(mount);
     } catch {}
   }
-  if (!isForegroundActive()) {
+  if (!windowFocused || !mountVisible || (typeof document !== "undefined" && document.hidden)) {
     syncBackgroundPollState();
   }
   if (typeof document !== "undefined") {
@@ -9517,6 +9617,8 @@ export function createUsageDashboard(mount, adapter) {
     }
     mount.removeEventListener("pointerdown", onMountPointerDown, true);
     mount.removeEventListener("focusout", onMountFocusOut, true);
+    mount.removeEventListener("wheel", onMountPassiveActivity);
+    mount.removeEventListener("pointermove", onMountPassiveActivity);
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }

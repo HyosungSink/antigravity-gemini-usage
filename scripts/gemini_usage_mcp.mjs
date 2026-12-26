@@ -298,9 +298,9 @@ function ensureWorker() {
   });
   workerProc = proc;
 
-  const stdoutDecoder = new StringDecoder("utf8");
-  let stdoutLineBuf = "";
-  let stdoutLineBytes = 0;
+  // Per-frame bounded Buffer 0x0a scanner (safe UTF-8 across chunks, zero multi-frame chunk false positives)
+  let stdoutFrameChunks = [];
+  let stdoutFrameBytes = 0;
 
   const handleStdoutFrame = (line) => {
     const trimmed = line.trim();
@@ -328,22 +328,41 @@ function ensureWorker() {
 
   proc.stdout.on("data", (chunk) => {
     if (workerProc !== proc && !hasPendingFor(proc)) return;
-    stdoutLineBytes += chunk.length;
-    if (stdoutLineBytes > MAX_WORKER_LINE_BYTES) {
-      stdoutLineBuf = "";
-      stdoutLineBytes = 0;
-      stopWorker(proc, { reason: "usage worker response exceeded size limit" });
-      return;
-    }
-    stdoutLineBuf += stdoutDecoder.write(chunk);
-    let nl = stdoutLineBuf.indexOf("\n");
-    while (nl !== -1) {
-      const frame = stdoutLineBuf.slice(0, nl);
-      stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
-      stdoutLineBytes = Buffer.byteLength(stdoutLineBuf, "utf8");
-      handleStdoutFrame(frame);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    let pos = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl === -1) {
+        const tail = pos === 0 ? buf : buf.subarray(pos);
+        stdoutFrameBytes += tail.length;
+        if (stdoutFrameBytes > MAX_WORKER_LINE_BYTES) {
+          stdoutFrameChunks = [];
+          stdoutFrameBytes = 0;
+          stopWorker(proc, { reason: "usage worker response exceeded size limit" });
+          return;
+        }
+        stdoutFrameChunks.push(tail);
+        break;
+      }
+      const segLen = nl - pos;
+      if (stdoutFrameBytes + segLen > MAX_WORKER_LINE_BYTES) {
+        stdoutFrameChunks = [];
+        stdoutFrameBytes = 0;
+        stopWorker(proc, { reason: "usage worker response exceeded size limit" });
+        return;
+      }
+      let frameStr;
+      if (stdoutFrameChunks.length === 0) {
+        frameStr = buf.toString("utf8", pos, nl);
+      } else {
+        if (segLen > 0) stdoutFrameChunks.push(buf.subarray(pos, nl));
+        frameStr = Buffer.concat(stdoutFrameChunks, stdoutFrameBytes + segLen).toString("utf8");
+      }
+      stdoutFrameChunks = [];
+      stdoutFrameBytes = 0;
+      pos = nl + 1;
+      handleStdoutFrame(frameStr);
       if (workerProc !== proc && !hasPendingFor(proc)) return;
-      nl = stdoutLineBuf.indexOf("\n");
     }
   });
 
@@ -356,12 +375,7 @@ function ensureWorker() {
   proc.stdin.on("error", (err) => {
     err.workerProc = proc;
     if (shuttingDown) return;
-    if (workerProc === proc) {
-      clearWorkerIdleTimer();
-      workerProc = null;
-    }
-    trackExitingWorker(proc);
-    rejectPendingFor(proc, err);
+    stopWorker(proc, { reason: err?.message || "usage worker stdin error" });
   });
 
   proc.on("error", (err) => {
@@ -375,9 +389,11 @@ function ensureWorker() {
 
   proc.on("close", (code) => {
     stderrBuf = (stderrBuf + stderrDecoder.end()).slice(-2048);
-    const tailOut = stdoutLineBuf + stdoutDecoder.end();
-    stdoutLineBuf = "";
-    stdoutLineBytes = 0;
+    const tailOut = stdoutFrameBytes > 0
+      ? Buffer.concat(stdoutFrameChunks, stdoutFrameBytes).toString("utf8")
+      : "";
+    stdoutFrameChunks = [];
+    stdoutFrameBytes = 0;
     if (tailOut.trim()) handleStdoutFrame(tailOut);
     if (workerProc === proc) {
       clearWorkerIdleTimer();
@@ -391,7 +407,7 @@ function ensureWorker() {
 
 async function sendWorkerRequest(payload, timeoutMs = 30000) {
   if (!isWorkerAlive(workerProc) && exitingWorkers.size > 0 && !shuttingDown) {
-    await Promise.all([...exitingWorkers].map((p) => waitForProcExit(p, 1800)));
+    await Promise.all([...exitingWorkers].map((p) => waitForProcExit(p, 3100)));
   }
   return new Promise((resolve, reject) => {
     let proc;
@@ -457,6 +473,9 @@ async function sendWorkerWithRetry(req) {
 }
 
 async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, includeTraffic = false, bypassCache = false } = {}) {
+  if (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -986,6 +1005,7 @@ const appDataTool = {
       offset: { type: "integer", minimum: 0, default: 0 },
       include_reconcile: { type: "boolean", default: false, description: "Include multi-device quota reconciliation payload (needed only on the Reconcile tab)" },
       include_traffic: { type: "boolean", default: false, description: "Include full Google Drive sync traffic history (needed only on Settings -> Sync Traffic)" },
+      fresh: { type: "boolean", default: false, description: "Bypass short-lived microCache and force a fresh read" },
     },
   },
   _meta: {
@@ -1313,12 +1333,13 @@ async function handle(message) {
         return;
       }
       if (name === appSettingsTool.name) {
+        // Increment fence synchronously BEFORE microtask queue so same-chunk reads cannot hit stale cache or overtake write
+        settingsWritesInFlight += 1;
+        settingsEpoch += 1;
+        invalidateQueryCache();
         const runSave = settingsWriteChain
           .catch(() => {})
           .then(async () => {
-            settingsWritesInFlight += 1;
-            settingsEpoch += 1;
-            invalidateQueryCache();
             try {
               return await sendWorkerWithRetry({
                 cmd: "save_settings",
@@ -1380,56 +1401,79 @@ async function handle(message) {
   }
 }
 
-// Bounded manual '\n' stdin framing (prevents readline OOM on oversized MCP lines)
-const stdinDecoder = new StringDecoder("utf8");
-let stdinLineBuf = "";
-let stdinLineBytes = 0;
+// Per-frame bounded Buffer 0x0a stdin framing (zero UTF-8 corruption on drop, zero multi-frame chunk false positives)
+let stdinFrameChunks = [];
+let stdinFrameBytes = 0;
 let stdinSkippingLine = false;
+const activeHandlers = new Set();
 
 const dispatchMcpLine = (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
+  let parsed;
   try {
-    void handle(JSON.parse(trimmed));
+    parsed = JSON.parse(trimmed);
   } catch (e) {
     process.stderr.write(`${e?.stack || e}\n`);
+    return;
   }
+  const p = Promise.resolve()
+    .then(() => handle(parsed))
+    .catch((e) => {
+      process.stderr.write(`${e?.stack || e}\n`);
+    })
+    .finally(() => {
+      activeHandlers.delete(p);
+    });
+  activeHandlers.add(p);
 };
 
 process.stdin.on("data", (chunk) => {
-  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-  if (stdinSkippingLine) {
-    const nlIdx = buf.indexOf(0x0a);
-    if (nlIdx === -1) return;
-    stdinSkippingLine = false;
-    stdinLineBuf = "";
-    stdinLineBytes = 0;
-    const rest = buf.subarray(nlIdx + 1);
-    if (rest.length) process.stdin.emit("data", rest);
-    return;
-  }
-  stdinLineBytes += buf.length;
-  if (stdinLineBytes > MAX_MCP_STDIN_LINE_BYTES) {
-    const nlIdx = buf.indexOf(0x0a);
-    stdinLineBuf = "";
-    stdinLineBytes = 0;
-    process.stderr.write("MCP stdin line exceeded size limit; dropped\n");
-    if (nlIdx === -1) {
-      stdinSkippingLine = true;
-    } else {
-      const rest = buf.subarray(nlIdx + 1);
-      if (rest.length) process.stdin.emit("data", rest);
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+  let pos = 0;
+  while (pos < buf.length) {
+    if (stdinSkippingLine) {
+      const nlIdx = buf.indexOf(0x0a, pos);
+      if (nlIdx === -1) return;
+      stdinSkippingLine = false;
+      stdinFrameChunks = [];
+      stdinFrameBytes = 0;
+      pos = nlIdx + 1;
+      continue;
     }
-    return;
-  }
-  stdinLineBuf += stdinDecoder.write(buf);
-  let nl = stdinLineBuf.indexOf("\n");
-  while (nl !== -1) {
-    const frame = stdinLineBuf.slice(0, nl);
-    stdinLineBuf = stdinLineBuf.slice(nl + 1);
-    stdinLineBytes = Buffer.byteLength(stdinLineBuf, "utf8");
-    dispatchMcpLine(frame);
-    nl = stdinLineBuf.indexOf("\n");
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl === -1) {
+      const tail = pos === 0 ? buf : buf.subarray(pos);
+      stdinFrameBytes += tail.length;
+      if (stdinFrameBytes > MAX_MCP_STDIN_LINE_BYTES) {
+        stdinFrameChunks = [];
+        stdinFrameBytes = 0;
+        stdinSkippingLine = true;
+        process.stderr.write("MCP stdin line exceeded size limit; dropped\n");
+        break;
+      }
+      stdinFrameChunks.push(tail);
+      break;
+    }
+    const segLen = nl - pos;
+    if (stdinFrameBytes + segLen > MAX_MCP_STDIN_LINE_BYTES) {
+      stdinFrameChunks = [];
+      stdinFrameBytes = 0;
+      process.stderr.write("MCP stdin line exceeded size limit; dropped\n");
+      pos = nl + 1;
+      continue;
+    }
+    let frameStr;
+    if (stdinFrameChunks.length === 0) {
+      frameStr = buf.toString("utf8", pos, nl);
+    } else {
+      if (segLen > 0) stdinFrameChunks.push(buf.subarray(pos, nl));
+      frameStr = Buffer.concat(stdinFrameChunks, stdinFrameBytes + segLen).toString("utf8");
+    }
+    stdinFrameChunks = [];
+    stdinFrameBytes = 0;
+    pos = nl + 1;
+    dispatchMcpLine(frameStr);
   }
 });
 
@@ -1445,14 +1489,34 @@ function shutdownAll({ immediate = false } = {}) {
   stopSyncProc(syncProc, shutdownErr);
 }
 
+let stdinEnded = false;
 process.stdin.on("end", () => {
-  const tail = stdinLineBuf + stdinDecoder.end();
-  stdinLineBuf = "";
-  stdinLineBytes = 0;
-  if (!stdinSkippingLine && tail.trim()) dispatchMcpLine(tail);
-  shutdownAll();
+  stdinEnded = true;
+  const tail = !stdinSkippingLine && stdinFrameBytes > 0
+    ? Buffer.concat(stdinFrameChunks, stdinFrameBytes).toString("utf8")
+    : "";
+  stdinFrameChunks = [];
+  stdinFrameBytes = 0;
+  if (tail.trim()) dispatchMcpLine(tail);
+  if (activeHandlers.size > 0) {
+    let drainTimer = null;
+    Promise.race([
+      Promise.allSettled([...activeHandlers]),
+      new Promise((resolve) => {
+        drainTimer = setTimeout(resolve, 5000);
+        if (typeof drainTimer.unref === "function") drainTimer.unref();
+      }),
+    ]).finally(() => {
+      if (drainTimer) clearTimeout(drainTimer);
+      shutdownAll();
+    });
+  } else {
+    shutdownAll();
+  }
 });
-process.stdin.on("close", () => shutdownAll());
+process.stdin.on("close", () => {
+  if (!stdinEnded) shutdownAll();
+});
 process.stdout.on("error", (err) => {
   if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) {
     shutdownAll();

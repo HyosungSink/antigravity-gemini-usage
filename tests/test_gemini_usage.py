@@ -5431,11 +5431,21 @@ try {
                 store.flush_disk_cache()
                 self.assertFalse(store._disk_dirty)
             finally:
+                try:
+                    store.flush_disk_cache()
+                except Exception:
+                    pass
                 for k, v in old_env.items():
                     if v is None:
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                module._DEVICE_ID_MEM_CACHE = (None, "")
+                module._QUOTA_MEM_CACHE = (None, None)
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._DRIVE_TRAFFIC_MEM_CACHE = (None, None)
+                module._PEER_DISK_STORAGE_CACHE = (None, None)
 
         # 4) G-P1-4: HEAD / on magpie/service.mjs must NOT wake a sleeping Python worker
         with tempfile.TemporaryDirectory() as tmp:
@@ -5472,6 +5482,159 @@ try {
             )
             self.assertEqual(res_head.returncode, 0, f"HEAD no-wake test failed:\n{res_head.stdout}\n{res_head.stderr}")
             self.assertIn("GEMINI_HEAD_NO_WAKE_OK", res_head.stdout)
+
+    def test_v20261227_round2_audit_regressions(self) -> None:
+        """Regression suite for 2026-12-27 round-2 audit: UTF-8/multi-frame stdin framing, settings fence, volatile error recovery, legacy Claude cache normalization, extract_effort date suffix, mcp fresh/bypassCache, iframe grace."""
+        # 1) G-P3-5: extract_effort handles effort token before Claude date/latest suffix
+        self.assertEqual(module.extract_effort("claude-sonnet-4-5-high-20250929"), "high")
+        self.assertEqual(module.extract_effort("claude-opus-4-6-xhigh-latest"), "xhigh")
+
+        # 2) G-P2-5: _deserialize_entry_compact re-normalizes legacy cached Claude model names
+        legacy_ent = {
+            "s": [1, 2, 0, 0, 0, 0],
+            "a": "Antigravity",
+            "k": "app",
+            "c": "conv-legacy-claude",
+            "r": [
+                [1_760_000_000.0, 1, "claude-sonnet-4-6-(thinking)", "Claude Sonnet 4.6 (Thinking)", 1000, 100, 0, 0, 500, 1200, 50.0, "r1", False, 10, 90, 90, "decode"],
+                [1_760_000_010.0, 2, "claude-4-sonnet", "claude-4-sonnet-high", 1000, 100, 0, 0, 500, 1200, 50.0, "r2", False, 10, 90, 90, "decode"],
+            ],
+        }
+        dec = module._deserialize_entry_compact(legacy_ent)
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual([r["model"] for r in dec[1]], ["claude-sonnet-4-6", "claude-sonnet-4"])
+
+        # 3) G-P2-4: Transient parse exception on volatile file must NOT permanently drop records on next unchanged poll
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            cdir = brain / "conv-vol-err" / ".system_generated" / "logs"
+            cdir.mkdir(parents=True)
+            tfile = cdir / "transcript_full.jsonl"
+            now_iso = (datetime.now().astimezone().replace(microsecond=0) - timedelta(seconds=30)).isoformat()
+            tfile.write_text(json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 500,
+                "output_tokens": 25,
+                "cache_read_tokens": 100,
+            }) + "\n", encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in ("HOME", "ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_USAGE_SETTINGS_PATH", "ANTIGRAVITY_BRAIN_ROOT")}
+            orig_inc = module._parse_file_incremental
+            try:
+                os.environ["HOME"] = str(root / "home")
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+                os.environ["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(brain)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+                store = module.UsageStore(async_save=False)
+                # Poll 1: volatile file parsed cleanly
+                recs1, _, err1, _ = store.load()
+                self.assertEqual((len(recs1), err1), (1, 0))
+                # Poll 2: transient exception during incremental parse
+                def fail_inc(*a, **kw):
+                    raise OSError("transient read fault")
+                module._parse_file_incremental = fail_inc  # type: ignore[assignment]
+                recs2, _, err2, _ = store.load()
+                self.assertEqual((len(recs2), err2), (0, 1))
+                # Poll 3: fault clears with file unchanged on disk -> MUST recover full record and err=0
+                module._parse_file_incremental = orig_inc  # type: ignore[assignment]
+                recs3, _, err3, _ = store.load()
+                self.assertEqual((len(recs3), err3), (1, 0), "Volatile file must recover cleanly after transient parse error")
+            finally:
+                module._parse_file_incremental = orig_inc  # type: ignore[assignment]
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+
+        # 4) BOTH-P1-2, G-P2-2, G-P2-3, G-P3-1: MCP stdin UTF-8 drop recovery, multi-frame chunk, fresh schema, EOF drain
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ)
+            env["HOME"] = str(root / "home")
+            env["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(root / "cache")
+            env["ANTIGRAVITY_USAGE_SETTINGS_PATH"] = str(root / "settings.json")
+            env["ANTIGRAVITY_DATA_ROOT"] = str(root / "data")
+            env["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "data" / "brain")
+            (root / "data" / "brain").mkdir(parents=True)
+
+            mcp_test_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+
+// Verify ui/mcp-entry.js forwards bypassCache -> args.fresh & ui/dashboard.js has smart iframe grace + bucketed per_call average
+const entrySrc = fs.readFileSync("./ui/mcp-entry.js", "utf8");
+assert.ok(entrySrc.includes("bypassCache = false") && entrySrc.includes("if (bypassCache) args.fresh = true"), "mcp-entry.js must forward bypassCache as fresh");
+const dashSrc = fs.readFileSync("./ui/dashboard.js", "utf8");
+assert.ok(dashSrc.includes("extendVisibleGrace") && dashSrc.includes("bgGraceUntil") && dashSrc.includes("pendingPointerResume"), "dashboard.js missing smart iframe grace");
+assert.ok(dashSrc.includes("ys[j] = incs[j] / rc"), "dashboard.js bucketed per_call must divide by rc");
+
+const child = spawn(process.execPath, ["./scripts/gemini_usage_mcp.mjs"], {
+  stdio: ["pipe", "pipe", "pipe"],
+  env: process.env,
+});
+
+const outLines = [];
+let outBuf = "";
+child.stdout.on("data", (d) => {
+  outBuf += d.toString("utf8");
+  let idx;
+  while ((idx = outBuf.indexOf("\n")) !== -1) {
+    const line = outBuf.slice(0, idx).trim();
+    outBuf = outBuf.slice(idx + 1);
+    if (line) outLines.push(JSON.parse(line));
+  }
+});
+
+// Send oversized (>4 MiB) frame ending mid-UTF-8 multibyte sequence in chunk 1, then rest + newline + valid JSON-RPC initialize + tools/list + trailing ping on EOF!
+const zhChar = Buffer.from("中", "utf8"); // 3 bytes: e4 b8 ad
+const chunk1 = Buffer.concat([Buffer.from('{"bad":"'), Buffer.alloc(4 * 1024 * 1024 - 10, 0x61), zhChar.subarray(0, 2)]);
+const validInit = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 101, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } } }) + "\n", "utf8");
+const validList = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 102, method: "tools/list", params: {} }) + "\n", "utf8");
+const validData = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 103, method: "tools/call", params: { name: "get_usage_data", arguments: { period: "7d", fresh: true } } }), "utf8"); // no trailing newline -> tests EOF drain!
+const chunk2 = Buffer.concat([zhChar.subarray(2), Buffer.from('xxxxxxxxxxxxxxxxxxxxxxxx"}\n'), validInit, validList, validData]);
+
+child.stdin.write(chunk1);
+setTimeout(() => {
+  child.stdin.write(chunk2);
+  child.stdin.end();
+}, 40);
+
+await new Promise((resolve, reject) => {
+  const t = setTimeout(() => reject(new Error("MCP stdin test timed out")), 15000);
+  child.once("close", () => { clearTimeout(t); resolve(); });
+});
+
+const byId = new Map(outLines.map((m) => [m.id, m]));
+assert.ok(byId.has(101), `initialize after oversized UTF-8 drop must parse cleanly, got ids=${[...byId.keys()]}`);
+assert.ok(byId.has(102), "tools/list in same coalesced chunk must succeed");
+const tools = byId.get(102)?.result?.tools || [];
+const dataTool = tools.find((t) => t.name === "get_usage_data");
+assert.ok(dataTool?.inputSchema?.properties?.fresh, "get_usage_data inputSchema must declare fresh");
+assert.ok(byId.has(103), "trailing tools/call without newline before stdin EOF must finish before shutdownAll()");
+assert.equal(byId.get(103)?.result?.isError, undefined);
+console.log("GEMINI_R2_MCP_OK");
+"""
+            res_mcp = subprocess.run(
+                ["node", "--input-type=module", "-e", mcp_test_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res_mcp.returncode, 0, f"Gemini R2 MCP test failed:\n{res_mcp.stdout}\n{res_mcp.stderr}")
+            self.assertIn("GEMINI_R2_MCP_OK", res_mcp.stdout)
 
 
 if __name__ == "__main__":

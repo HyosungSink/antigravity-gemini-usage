@@ -48,7 +48,7 @@ async function boot() {
     initialPeriod: "default",
     defaultLimit: 250,
     showThemeToggle: false,
-    fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false, includeTraffic = false }) => {
+    fetchData: async ({ period, start, end, source, device, limit, offset, model, q, includeReconcile = false, includeTraffic = false, bypassCache = false }) => {
       const args = { period, limit };
       if (offset && offset > 0) args.offset = offset;
       if (start) args.start = start;
@@ -59,6 +59,7 @@ async function boot() {
       if (q) args.q = q;
       if (includeReconcile) args.include_reconcile = true;
       if (includeTraffic) args.include_traffic = true;
+      if (bypassCache) args.fresh = true;
       const res = await app.callServerTool({
         name: "get_usage_data",
         arguments: args,

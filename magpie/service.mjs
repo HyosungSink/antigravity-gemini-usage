@@ -293,10 +293,9 @@ function ensureWorker() {
   });
   workerProc = proc;
 
-  // Bounded manual '\n' line framing (prevents readline OOM on oversized/malformed lines)
-  const stdoutDecoder = new StringDecoder("utf8");
-  let stdoutLineBuf = "";
-  let stdoutLineBytes = 0;
+  // Per-frame bounded Buffer 0x0a scanner (safe UTF-8 across chunks, zero multi-frame chunk false positives)
+  let stdoutFrameChunks = [];
+  let stdoutFrameBytes = 0;
 
   const handleStdoutFrame = (line) => {
     const trimmed = line.trim();
@@ -324,22 +323,41 @@ function ensureWorker() {
 
   proc.stdout.on("data", (chunk) => {
     if (workerProc !== proc && !hasPendingFor(proc)) return;
-    stdoutLineBytes += chunk.length;
-    if (stdoutLineBytes > MAX_WORKER_LINE_BYTES) {
-      stdoutLineBuf = "";
-      stdoutLineBytes = 0;
-      stopWorker(proc, { reason: "usage worker response exceeded size limit" });
-      return;
-    }
-    stdoutLineBuf += stdoutDecoder.write(chunk);
-    let nl = stdoutLineBuf.indexOf("\n");
-    while (nl !== -1) {
-      const frame = stdoutLineBuf.slice(0, nl);
-      stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
-      stdoutLineBytes = Buffer.byteLength(stdoutLineBuf, "utf8");
-      handleStdoutFrame(frame);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    let pos = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl === -1) {
+        const tail = pos === 0 ? buf : buf.subarray(pos);
+        stdoutFrameBytes += tail.length;
+        if (stdoutFrameBytes > MAX_WORKER_LINE_BYTES) {
+          stdoutFrameChunks = [];
+          stdoutFrameBytes = 0;
+          stopWorker(proc, { reason: "usage worker response exceeded size limit" });
+          return;
+        }
+        stdoutFrameChunks.push(tail);
+        break;
+      }
+      const segLen = nl - pos;
+      if (stdoutFrameBytes + segLen > MAX_WORKER_LINE_BYTES) {
+        stdoutFrameChunks = [];
+        stdoutFrameBytes = 0;
+        stopWorker(proc, { reason: "usage worker response exceeded size limit" });
+        return;
+      }
+      let frameStr;
+      if (stdoutFrameChunks.length === 0) {
+        frameStr = buf.toString("utf8", pos, nl);
+      } else {
+        if (segLen > 0) stdoutFrameChunks.push(buf.subarray(pos, nl));
+        frameStr = Buffer.concat(stdoutFrameChunks, stdoutFrameBytes + segLen).toString("utf8");
+      }
+      stdoutFrameChunks = [];
+      stdoutFrameBytes = 0;
+      pos = nl + 1;
+      handleStdoutFrame(frameStr);
       if (workerProc !== proc && !hasPendingFor(proc)) return;
-      nl = stdoutLineBuf.indexOf("\n");
     }
   });
 
@@ -352,12 +370,7 @@ function ensureWorker() {
   proc.stdin.on("error", (err) => {
     err.workerProc = proc;
     if (shuttingDown) return;
-    if (workerProc === proc) {
-      clearWorkerIdleTimer();
-      workerProc = null;
-    }
-    trackExitingWorker(proc);
-    rejectPendingFor(proc, err);
+    stopWorker(proc, { reason: err?.message || "usage worker stdin error" });
   });
 
   proc.on("error", (err) => {
@@ -371,9 +384,11 @@ function ensureWorker() {
 
   proc.on("close", (code) => {
     stderrBuf = (stderrBuf + stderrDecoder.end()).slice(-2048);
-    const tailOut = stdoutLineBuf + stdoutDecoder.end();
-    stdoutLineBuf = "";
-    stdoutLineBytes = 0;
+    const tailOut = stdoutFrameBytes > 0
+      ? Buffer.concat(stdoutFrameChunks, stdoutFrameBytes).toString("utf8")
+      : "";
+    stdoutFrameChunks = [];
+    stdoutFrameBytes = 0;
     if (tailOut.trim()) handleStdoutFrame(tailOut);
     if (workerProc === proc) {
       clearWorkerIdleTimer();
@@ -388,7 +403,7 @@ function ensureWorker() {
 async function sendWorkerRequest(payload, timeoutMs = 30000) {
   // If a prior worker is draining its graceful disk-cache flush on idle sleep, await its exit before spawning a new one
   if (!isWorkerAlive(workerProc) && exitingWorkers.size > 0 && !shuttingDown) {
-    await Promise.all([...exitingWorkers].map((p) => waitForProcExit(p, 1800)));
+    await Promise.all([...exitingWorkers].map((p) => waitForProcExit(p, 3100)));
   }
   return new Promise((resolve, reject) => {
     let proc;
@@ -454,6 +469,9 @@ async function sendWorkerWithRetry(req) {
 }
 
 async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, includeTraffic = false, bypassCache = false } = {}) {
+  if (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -1026,12 +1044,13 @@ async function getSettings() {
 }
 
 async function saveSettings(patch, reset = false) {
+  // Increment fence synchronously BEFORE microtask queue so concurrent reads cannot hit stale cache or overtake write
+  settingsWritesInFlight += 1;
+  settingsEpoch += 1;
+  invalidateQueryCache();
   const run = settingsWriteChain
     .catch(() => {})
     .then(async () => {
-      settingsWritesInFlight += 1;
-      settingsEpoch += 1;
-      invalidateQueryCache();
       try {
         return await sendWorkerWithRetry({ cmd: "save_settings", settings: patch, reset: Boolean(reset) });
       } finally {
