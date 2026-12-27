@@ -1639,6 +1639,9 @@ export function createUsageDashboard(mount, adapter) {
   let activeFetchController = null;
   let silentRefreshInFlight = false;
   let pendingForceReload = false;
+  let pendingHydration = false;
+  let pendingDeferredRender = false;
+  let pendingDeferredKeepScroll = true;
   let lastDataFingerprint = "";
   let lastFetchCompletedAt = 0;
   let tooltipEl = null;
@@ -1692,10 +1695,23 @@ export function createUsageDashboard(mount, adapter) {
 
   function drainDeferredUpdates() {
     if (destroyed || isPointerDown || reconDragActive || isEditableFocused() || hasOpenDevDropdown()) return;
+    if (pendingDeferredRender && state.data) {
+      pendingDeferredRender = false;
+      const keepScr = pendingDeferredKeepScroll;
+      const scrollY = keepScr ? window.scrollY : 0;
+      render();
+      if (keepScr && scrollY > 0) window.scrollTo(0, scrollY);
+    }
     if (pendingForceReload && !state.loading && !silentRefreshInFlight && state.settingsSaveState !== "saving") {
       pendingForceReload = false;
+      pendingHydration = false;
       pendingQuotaViewUpdate = false;
       void refresh({ keepScroll: true, silent: true, forceReload: true });
+      return;
+    }
+    if (pendingHydration && !state.loading && !silentRefreshInFlight && state.settingsSaveState !== "saving") {
+      pendingHydration = false;
+      void refresh({ keepScroll: true, silent: true, ignoreAutoOff: true, retryWhenReady: true });
       return;
     }
     if (pendingQuotaViewUpdate) {
@@ -1865,12 +1881,17 @@ export function createUsageDashboard(mount, adapter) {
       } else {
         armBgPauseTimer(Math.max(500, bgGraceUntil - Date.now()));
       }
-      if (fromResume && (wasPaused || pendingBgReload) && !deferSilentRefresh && state.data) {
+      if (fromResume && (wasPaused || pendingBgReload || pendingHydration) && !deferSilentRefresh && state.data) {
         let started = false;
         if (pendingBgReload) {
           pendingBgReload = false;
+          pendingHydration = false;
           // Call refresh() directly so if temporarily blocked (e.g. search input focused), refresh() queues pendingForceReload instead of dropping it
           void refresh({ keepScroll: true, silent: true, forceReload: true });
+          started = true;
+        } else if (pendingHydration) {
+          pendingHydration = false;
+          void refresh({ keepScroll: true, silent: true, ignoreAutoOff: true, retryWhenReady: true });
           started = true;
         } else {
           started = triggerForegroundRefresh();
@@ -1880,6 +1901,7 @@ export function createUsageDashboard(mount, adapter) {
         if (!started) scheduleAutoRefresh();
         scheduleMultiDeviceTimer();
       } else if (fromResume) {
+        if (pendingDeferredRender) drainDeferredUpdates();
         if (!autoRefreshTimer) scheduleAutoRefresh();
         if (!multiDeviceTimer) scheduleMultiDeviceTimer();
       }
@@ -2334,7 +2356,7 @@ export function createUsageDashboard(mount, adapter) {
     }, Math.round(nextDelaySec * 1000));
   }
 
-  function applySettingsToRuntime(nextSettings, { isHydration = false } = {}) {
+  function applySettingsToRuntime(nextSettings, { isHydration = false, deferQuotaRefresh = false } = {}) {
     const prevRefreshSec = state.settings ? state.settings.auto_refresh_sec : null;
     const prevShowQuota = state.settings ? state.settings.show_server_quota : null;
     state.settings = sanitizeSettings(nextSettings);
@@ -2347,7 +2369,7 @@ export function createUsageDashboard(mount, adapter) {
     if (prevRefreshSec !== state.settings.auto_refresh_sec) {
       scheduleAutoRefresh();
     }
-    if (state.settings.show_server_quota && prevShowQuota === false) {
+    if (!deferQuotaRefresh && state.settings.show_server_quota && prevShowQuota === false) {
       maybeRefreshQuota();
     }
     scheduleMultiDeviceTimer();
@@ -2408,7 +2430,7 @@ export function createUsageDashboard(mount, adapter) {
     if (needsDataReload) {
       pendingSettingsReload = true;
     }
-    applySettingsToRuntime(optimistic, { isHydration: false });
+    applySettingsToRuntime(optimistic, { isHydration: false, deferQuotaRefresh: Boolean(adapter.saveSettings) });
     if (rowsChanged) {
       state.page = 1;
       state.expandedKey = null;
@@ -2469,6 +2491,9 @@ export function createUsageDashboard(mount, adapter) {
         void refresh({ keepScroll: true, silent: true, forceReload: true });
       } else {
         drainDeferredUpdates();
+      }
+      if (state.settings.show_server_quota && prev.show_server_quota === false) {
+        maybeRefreshQuota();
       }
       savedBadgeTimer = setTimeout(() => {
         if (destroyed) return;
@@ -2595,6 +2620,9 @@ export function createUsageDashboard(mount, adapter) {
 
   function isServerFilterSynced(data) {
     if (!data) return false;
+    if ((data.device || "all") !== (state.device || "all")) {
+      return false;
+    }
     if (state.selectedDay) {
       if (data.period !== "custom" || data.start_date !== state.selectedDay || data.end_date !== state.selectedDay) {
         return false;
@@ -2607,6 +2635,9 @@ export function createUsageDashboard(mount, adapter) {
 
   function needsServerRefetch(data) {
     if (!data) return true;
+    if ((data.device || "all") !== (state.device || "all")) {
+      return true;
+    }
     if (state.selectedDay) {
       if (data.period !== "custom" || data.start_date !== state.selectedDay || data.end_date !== state.selectedDay) {
         return true;
@@ -2781,12 +2812,14 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  async function refresh({ keepScroll = true, silent = false, forceReload = false, ignoreAutoOff = false } = {}) {
+  async function refresh({ keepScroll = true, silent = false, forceReload = false, ignoreAutoOff = false, retryWhenReady = false } = {}) {
     if (destroyed) return;
     if (silent) {
       if (!canRunSilentRefresh({ forceReload, ignoreAutoOff })) {
         if (forceReload) {
           pendingForceReload = true;
+        } else if (retryWhenReady) {
+          pendingHydration = true;
         } else {
           scheduleAutoRefresh();
         }
@@ -2800,6 +2833,7 @@ export function createUsageDashboard(mount, adapter) {
       pageFetchTimer = null;
       silentRefreshInFlight = false;
       pendingForceReload = false;
+      pendingHydration = false;
       state.loading = true;
       state.error = null;
       updateLoadingIndicator();
@@ -2916,7 +2950,11 @@ export function createUsageDashboard(mount, adapter) {
       }
       if (searchComposing && state.activeTab === "requests") {
         pendingSearchRender = true;
+      } else if (silent && (isPointerDown || reconDragActive || isEditableFocused() || hasOpenDevDropdown())) {
+        pendingDeferredRender = true;
+        pendingDeferredKeepScroll = Boolean(keepScroll);
       } else {
+        pendingDeferredRender = false;
         const scrollY = keepScroll ? window.scrollY : 0;
         render();
         if (keepScroll && scrollY > 0) window.scrollTo(0, scrollY);
@@ -2947,7 +2985,10 @@ export function createUsageDashboard(mount, adapter) {
       }
       if (!destroyed && pendingForceReload && !state.loading && !silentRefreshInFlight && seq === fetchSeq) {
         pendingForceReload = false;
+        pendingHydration = false;
         void refresh({ keepScroll: true, silent: true, forceReload: true });
+      } else if (!destroyed && pendingHydration && !state.loading && !silentRefreshInFlight && seq === fetchSeq) {
+        drainDeferredUpdates();
       }
     }
   }
@@ -3528,13 +3569,14 @@ export function createUsageDashboard(mount, adapter) {
     const tot = data.totals || {};
     const inp = tot.input || 0;
     const cr = tot.cache_read || 0;
-    const hitDen = inp + cr;
+    const cw = tot.cache_write || 0;
+    const hitDen = inp + cr + cw;
     const useColors = state.settings.semantic_colors !== false;
     const mode = state.settings.model_display || "element";
 
     const activeModels = (data.models || [])
-      .filter((m) => (m.input || 0) + (m.cache_read || 0) > 0 || (m.speed_count || 0) > 0)
-      .sort((a, b) => ((b.input || 0) + (b.cache_read || 0)) - ((a.input || 0) + (a.cache_read || 0)) || (b.tokens || 0) - (a.tokens || 0));
+      .filter((m) => (m.input || 0) + (m.cache_read || 0) + (m.cache_write || 0) > 0 || (m.speed_count || 0) > 0)
+      .sort((a, b) => ((b.input || 0) + (b.cache_read || 0) + (b.cache_write || 0)) - ((a.input || 0) + (a.cache_read || 0) + (a.cache_write || 0)) || (b.tokens || 0) - (a.tokens || 0));
 
     const renderLead = (m, tileSize = "sm") => {
       const el = parseModelElement(m.model);
@@ -3552,7 +3594,7 @@ export function createUsageDashboard(mount, adapter) {
     };
 
     const buildModelEntry = (m, tileSize) => {
-      const mDen = (m.input || 0) + (m.cache_read || 0);
+      const mDen = (m.input || 0) + (m.cache_read || 0) + (m.cache_write || 0);
       const mHit = m.cache_hit ?? (mDen ? (m.cache_read || 0) / mDen : 0);
       const tier = !useColors || !mDen ? "" : mHit >= 0.9 ? " lat-fast" : mHit >= 0.5 ? " lat-med" : " lat-slow";
       const hasSpeed = m.avg_speed > 0 && (m.speed_count || 0) > 0;
@@ -5210,7 +5252,7 @@ export function createUsageDashboard(mount, adapter) {
             const rowKey = `${r.conversation}:${r.step ?? (pg.sliceStart + idx)}:${r.time}`;
             const isExpanded = state.expandedKey === rowKey;
             const inputAll = (r.input || 0) + (r.cache_read || 0) + (r.cache_write || 0);
-            const den = (r.input || 0) + (r.cache_read || 0);
+            const den = inputAll;
             const hit = den ? (r.cache_read || 0) / den : 0;
             const hitClass = !den ? "muted-cell" : !useColors ? "" : hit >= 0.9 ? "lat-fast" : hit >= 0.5 ? "lat-med" : "lat-slow";
             const ttftMs = r.ttft_ms || 0;
@@ -6891,13 +6933,13 @@ export function createUsageDashboard(mount, adapter) {
       }
       ctx.restore();
 
-      // Upper Panel anchor dots (only visible points)
+      // Upper Panel anchor dots (only points inside both horizontal and vertical plot bounds)
       let visibleDotCount = 0;
       for (const p of pxPts) {
-        if (p.x >= padL - 2 && p.x <= W - padR + 2) visibleDotCount++;
+        if (p.x >= padL - 2 && p.x <= W - padR + 2 && p.y >= topY - 2 && p.y <= topBaseY + 2) visibleDotCount++;
       }
       for (const p of pxPts) {
-        if (p.x < padL - 2 || p.x > W - padR + 2) continue;
+        if (p.x < padL - 2 || p.x > W - padR + 2 || p.y < topY - 2 || p.y > topBaseY + 2) continue;
         const isCleanAnchor = p.anchor === "confirmed" || p.anchor === "quiet" || p.anchor === "reset";
         if (isCleanAnchor) {
           ctx.beginPath();
@@ -7379,12 +7421,8 @@ export function createUsageDashboard(mount, adapter) {
       // Never snap across a vertical reset wall when cursor is strictly to the left of the reset timestamp
       if (nearest && nearest.isResetStep && mx < nearest.x - 0.5) {
         const prevPt = nearestIdx > 0 ? pxPts[nearestIdx - 1] : null;
-        if (prevPt && Math.abs(prevPt.x - mx) <= 18 && prevPt.x >= padL - 2 && prevPt.x <= W - padR + 2) {
-          nearest = prevPt;
-          bestDist = Math.abs(prevPt.x - mx);
-        } else {
-          bestDist = Infinity;
-        }
+        nearest = prevPt;
+        bestDist = (prevPt && prevPt.x >= padL - 2 && prevPt.x <= W - padR + 2) ? Math.abs(prevPt.x - mx) : Infinity;
       }
       const inViewSnap = Boolean(nearest) && nearest.x >= padL - 2 && nearest.x <= W - padR + 2 && bestDist <= 18;
       const snapToPoint = inViewSnap && !outsideSnapRange;
@@ -9351,6 +9389,7 @@ export function createUsageDashboard(mount, adapter) {
         state.fetchOffset = 0;
         state.fetchLimit = defaultFetchLimit;
         state.expandedKey = null;
+        state.loading = true;
         render();
         if (typeof window !== "undefined") window.scrollTo(0, 0);
         void refresh({ keepScroll: false });

@@ -419,7 +419,7 @@ def _run_subprocess_managed(
 
 @lru_cache(maxsize=2048)
 def _is_antigravity_builtin_str(low: str) -> bool:
-    if not low or "/" in low:
+    if not low or "/" in low or "byom" in low:
         return False
     return low.startswith(ANTIGRAVITY_BUILTIN_PREFIXES)
 
@@ -1356,7 +1356,7 @@ def _build_records_from_candidates(
             base_rm = EFFORT_SUFFIX.sub("", rm_raw.strip().lower()).strip() if rm_raw and rm_raw != "checkpoint" else ""
             if (
                 not r.get("_db_model_set")
-                and "/" not in rm_raw
+                and not _is_byom_raw_model(rm_raw)
                 and base_rm in raw_to_served
             ):
                 mapped = raw_to_served[base_rm]
@@ -1447,6 +1447,7 @@ def _parse_file_incremental(
             new_steps: set[int] = set()
             consumed_off = start_off
             has_unparsed_tail = False
+            extra_tail_cands: list[tuple[Any, ...]] = []
 
             if file_size > start_off:
                 fh.seek(start_off)
@@ -1465,7 +1466,23 @@ def _parse_file_incremental(
                                 st_idx = cand[9]
                                 if isinstance(st_idx, int):
                                     new_steps.add(st_idx)
-                    has_unparsed_tail = consumed_off < file_size
+                    tail_rem = delta[last_nl + 1 :] if last_nl >= 0 else delta
+                    stripped_tail = tail_rem.strip()
+                    if stripped_tail:
+                        try:
+                            json.loads(stripped_tail)
+                        except (ValueError, UnicodeDecodeError):
+                            has_unparsed_tail = True
+                        else:
+                            cand_tail = _extract_compact_candidate(stripped_tail)
+                            if cand_tail is not None:
+                                extra_tail_cands.append(cand_tail)
+                                new_cands_count += 1
+                                st_idx = cand_tail[9]
+                                if isinstance(st_idx, int):
+                                    new_steps.add(st_idx)
+                    else:
+                        has_unparsed_tail = False
                 else:
                     raw_all_len = 0
                     last_tail = bytearray()
@@ -1501,21 +1518,22 @@ def _parse_file_incremental(
     except OSError:
         return [], False, False, None
 
+    effective_cands = (cands + extra_tail_cands) if extra_tail_cands else cands
     fully_consumed = not has_unparsed_tail
-    if not cands:
+    if not effective_cands:
         new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, []) if consumed_off > 0 else None
         return [], fully_consumed, (resumed and not prev_parsed), new_tail
 
     steps_to_query: set[int] = set(new_steps)
     if not resumed:
-        for c in cands:
+        for c in effective_cands:
             if isinstance(c[9], int):
                 steps_to_query.add(c[9])
     elif db_sig != prev_db_sig or unmatched_steps:
         steps_to_query.update(unmatched_steps)
         if db_sig != prev_db_sig:
             recent_tail_steps: list[int] = []
-            for c in reversed(cands):
+            for c in reversed(effective_cands):
                 st_idx = c[9]
                 if isinstance(st_idx, int) and st_idx not in recent_tail_steps:
                     recent_tail_steps.append(st_idx)
@@ -1544,7 +1562,7 @@ def _parse_file_incremental(
                     unmatched_steps.add(st_idx)
         else:
             unmatched_steps.update(steps_to_query)
-            parsed_fallback = _build_records_from_candidates(cands, db_map, conversation, agent, kind)
+            parsed_fallback = _build_records_from_candidates(effective_cands, db_map, conversation, agent, kind)
             unchanged_fb = resumed and parsed_fallback == prev_parsed
             eff_recs = prev_parsed if unchanged_fb else parsed_fallback
             new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, prev_db_sig, unmatched_steps, eff_recs) if consumed_off > 0 else None
@@ -1557,7 +1575,7 @@ def _parse_file_incremental(
         new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, prev_parsed) if consumed_off > 0 else None
         return prev_parsed, cacheable, True, new_tail
 
-    parsed_list = _build_records_from_candidates(cands, db_map, conversation, agent, kind)
+    parsed_list = _build_records_from_candidates(effective_cands, db_map, conversation, agent, kind)
     cacheable = fully_consumed and _compute_cacheable(file, conversation, kind, parsed_list, db_ok)
     unchanged = resumed and parsed_list == prev_parsed
     eff_recs = prev_parsed if unchanged else parsed_list
@@ -1721,7 +1739,7 @@ def _append_private_line(path: Path, line: str) -> None:
     _ensure_private_file(path)
 
 
-def _read_bounded_gzip_text(path: Path, max_bytes: int = MAX_PEER_GZIP_BYTES) -> str:
+def _read_bounded_gzip_text(path: Path, max_bytes: int = MAX_PEER_GZIP_BYTES, *, strict: bool = False) -> str:
     chunks: list[bytes] = []
     total = 0
     with gzip.open(path, "rb") as gz:
@@ -1734,7 +1752,7 @@ def _read_bounded_gzip_text(path: Path, max_bytes: int = MAX_PEER_GZIP_BYTES) ->
                 raise ValueError("gzip peer shard exceeds size limit")
             chunks.append(chunk)
     raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
-    return raw.decode("utf-8", errors="ignore")
+    return raw.decode("utf-8", errors="strict" if strict else "ignore")
 
 
 def _relative_transcript_cache_key(file: Path) -> str:
@@ -2303,8 +2321,14 @@ def _extract_quota_buckets(quota_result: dict[str, Any]) -> dict[str, dict[str, 
     return buckets
 
 
-def _parse_quota_history_lines(lines: list[str], fallback_device_id: str = "") -> list[dict[str, Any]]:
+def _parse_quota_history_lines(
+    lines: list[str],
+    fallback_device_id: str = "",
+    *,
+    pin_device_id: bool = False,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    pinned_did = _sanitize_sync_ident(fallback_device_id, 48, "device").lower() if (pin_device_id and fallback_device_id) else ""
     for raw_line in lines:
         s = raw_line.strip()
         if not s:
@@ -2340,7 +2364,7 @@ def _parse_quota_history_lines(lines: list[str], fallback_device_id: str = "") -
             }
         if not clean_buckets:
             continue
-        dev_id = str(item.get("device_id") or fallback_device_id or "").strip().lower()
+        dev_id = pinned_did or str(item.get("device_id") or fallback_device_id or "").strip().lower()
         dev_name = str(item.get("device_name") or dev_id or "device").strip()[:48]
         iso = str(item.get("iso") or "").strip()
         if not iso:
@@ -3960,18 +3984,35 @@ def _call_dedup_fingerprint(r: dict[str, Any]) -> tuple[int, str, int, int, int,
 
 
 def _reconstruct_speed_fields(out: int, ttft: int, dur: int, th: int, an: int, spk: str) -> tuple[float, int, bool]:
+    if not spk or dur < 100 or out <= 0:
+        return 0.0, 0, False
     is_e2e = spk.endswith("_e2e")
     if is_e2e:
-        sp = round(out / (dur / 1000.0), 2) if dur > 0 and out > 0 else 0.0
-        return (sp, out, True) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, True)
+        sp = round(out / (dur / 1000.0), 2)
+        return (sp, out, True) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, False)
     dec = dur - ttft
-    if spk == "decode_answer" and an > 0:
-        sp = round(an / (dec / 1000.0), 2) if dec >= 100 else 0.0
-        return (sp, an, False) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, False)
-    if dec >= 100 and out > 0 and dur > 0 and ttft > 0:
-        sp = round(out / (dec / 1000.0), 2)
-        return (sp, out, False) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, False)
-    return 0.0, 0, False
+    ttft_ratio = (ttft / dur) if (dur > 0 and ttft > 0) else 0.0
+    decode_num = an if spk == "decode_answer" else out
+    is_buffered_thinking = bool(
+        ttft > 0
+        and th > an
+        and dec < BUFFERED_THINKING_DECODE_MS
+        and ttft_ratio >= BUFFERED_THINKING_TTFT_RATIO
+    )
+    is_short_tail = (
+        ttft <= 0
+        or dec < SHORT_DECODE_MS
+        or ttft_ratio > MAX_TTFT_RATIO
+        or is_buffered_thinking
+        or decode_num < MIN_STEADY_DECODE_TOKENS
+        or (spk == "decode_answer" and an <= 0)
+    )
+    if not is_short_tail:
+        sp = round(decode_num / (dec / 1000.0), 2)
+        if sp <= MAX_DECODE_SPEED_TPS:
+            return sp, decode_num, False
+    e2e_sp = round(out / (dur / 1000.0), 2)
+    return (e2e_sp, out, True) if e2e_sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, False)
 
 
 def _record_to_sync_row(r: dict[str, Any], device_id: str, device_name: str) -> dict[str, Any]:
@@ -4012,7 +4053,13 @@ def _resolve_synced_model(raw_m: str, raw_model: str) -> str:
     return normalize_model(m_clean)
 
 
-def _sync_row_to_record(row: dict[str, Any], fallback_device_id: str, fallback_device_name: str = "") -> dict[str, Any] | None:
+def _sync_row_to_record(
+    row: dict[str, Any],
+    fallback_device_id: str,
+    fallback_device_name: str = "",
+    *,
+    pin_device_id: bool = False,
+) -> dict[str, Any] | None:
     ts = _safe_float(row.get("ts"), 0.0)
     if ts <= 0:
         return None
@@ -4035,9 +4082,19 @@ def _sync_row_to_record(row: dict[str, Any], fallback_device_id: str, fallback_d
         sp = max(0.0, _safe_float(row.get("sp"), 0.0))
         spo = max(0, _safe_int(row.get("spo")))
         is_e2e = bool(row.get("e2e")) or spk.endswith("_e2e")
+        if sp > MAX_DECODE_SPEED_TPS:
+            sp, spo, is_e2e = 0.0, 0, False
+            spk = ""
     else:
         sp, spo, is_e2e = _reconstruct_speed_fields(out, ttft, dur, th, an, spk)
-    dev_id = str(row.get("dev") or fallback_device_id or "").strip().lower()
+        if is_e2e and sp > 0 and not spk.endswith("_e2e"):
+            spk = "short_e2e"
+        elif sp <= 0:
+            spk = ""
+    if pin_device_id and fallback_device_id:
+        dev_id = _sanitize_sync_ident(fallback_device_id, 48, "device").lower()
+    else:
+        dev_id = str(row.get("dev") or fallback_device_id or "").strip().lower()
     dev_name = str(row.get("devn") or fallback_device_name or dev_id or "peer").strip()[:48]
     return {
         "time": at,
@@ -4193,20 +4250,26 @@ def _decode_usage_shard_v2(
     fallback_device_id: str,
     fallback_device_name: str = "",
     prefer_device_name: str = "",
+    *,
+    pin_device_id: bool = False,
 ) -> list[dict[str, Any]]:
     dicts = payload.get("d")
     groups = payload.get("g")
     cols = payload.get("c")
     if not isinstance(dicts, dict) or not isinstance(groups, list) or not isinstance(cols, list) or len(cols) < 12:
         return []
-    ags = dicts.get("ag") or ["Antigravity"]
-    ks = dicts.get("k") or ["app"]
-    ms = dicts.get("m") or ["unknown"]
-    rms = dicts.get("rm") or [""]
-    spks = dicts.get("spk") or [""]
+    ags = dicts.get("ag") if isinstance(dicts.get("ag"), list) and dicts.get("ag") else ["Antigravity"]
+    ks = dicts.get("k") if isinstance(dicts.get("k"), list) and dicts.get("k") else ["app"]
+    ms = dicts.get("m") if isinstance(dicts.get("m"), list) and dicts.get("m") else ["unknown"]
+    rms = dicts.get("rm") if isinstance(dicts.get("rm"), list) and dicts.get("rm") else [""]
+    spks = dicts.get("spk") if isinstance(dicts.get("spk"), list) and dicts.get("spk") else [""]
     intern = sys.intern
     ts_div = 1000.0 if payload.get("u") == "ms" else 1.0
-    dev_id = intern(str(payload.get("dev") or fallback_device_id or "").strip().lower())
+    if pin_device_id and fallback_device_id:
+        raw_dev = _sanitize_sync_ident(fallback_device_id, 48, "device").lower()
+    else:
+        raw_dev = _sanitize_sync_ident(payload.get("dev") or fallback_device_id, 48, "device").lower()
+    dev_id = intern(raw_dev)
     dev_name = intern(str(prefer_device_name or payload.get("devn") or fallback_device_name or dev_id or "peer").strip()[:48])
 
     dt_col, st_col, m_col, rm_col, in_col, out_col, th_col, cr_col, cw_col, ttft_col, dur_col, spk_col = cols[:12]
@@ -4228,10 +4291,27 @@ def _decode_usage_shard_v2(
     spks_len = len(spks)
     ags_len = len(ags)
     ks_len = len(ks)
-    ms_strs = [intern(str(x)) for x in ms]
-    rms_strs = [intern(str(x)) for x in rms]
-    spks_strs = [intern(str(x)) for x in spks]
-    eff_strs = [intern(extract_effort(rm)) for rm in rms_strs]
+    # Sanitize & cap untrusted dictionary identifiers BEFORE interning (skip interning on huge anomalous tables)
+    ags_strs = [
+        intern(_sanitize_sync_ident(x, 32, "Antigravity")) if ags_len <= 128 else _sanitize_sync_ident(x, 32, "Antigravity")
+        for x in ags
+    ]
+    ms_strs = [
+        intern(_sanitize_sync_ident(x, 64, "unknown")) if ms_len <= 512 else _sanitize_sync_ident(x, 64, "unknown")
+        for x in ms
+    ]
+    rms_strs = [
+        intern(_sanitize_sync_ident(x, 64, "")) if rms_len <= 512 else _sanitize_sync_ident(x, 64, "")
+        for x in rms
+    ]
+    spks_strs = [
+        intern(_sanitize_sync_ident(x, 24, "")) if spks_len <= 128 else _sanitize_sync_ident(x, 24, "")
+        for x in spks
+    ]
+    eff_strs = [
+        intern(extract_effort(rm)) if rms_len <= 512 else extract_effort(rm)
+        for rm in rms_strs
+    ]
     resolved_model_cache: dict[tuple[int, int], tuple[str, tuple[float, float, float, float] | None]] = {}
     prices = PRICES
     safe_int = _safe_int
@@ -4247,7 +4327,7 @@ def _decode_usage_shard_v2(
         k_i = g2 if type(g2) is int else safe_int(g2, 0)
         count = g3 if type(g3) is int else safe_int(g3, 0)
         t0 = g4 if type(g4) is int else safe_int(g4, 0)
-        agent = intern(str(ags[ag_i])) if 0 <= ag_i < ags_len else "Antigravity"
+        agent = ags_strs[ag_i] if 0 <= ag_i < ags_len else "Antigravity"
         kind = "cli" if (0 <= k_i < ks_len and ks[k_i] == "cli") else "app"
         cur_t = t0
         cur_st = 0
@@ -4337,10 +4417,15 @@ def _decode_usage_shard_v2(
             if dur < 0:
                 dur = 0
             spk = spks_strs[spki] if 0 <= spki < spks_len else ""
-            if (out > 0 and dur > 0) or spk:
+            if spk and out > 0 and dur >= 100:
                 sp, spo, is_e2e = reconstruct_speed(out, ttft, dur, th, an, spk)
+                if is_e2e and sp > 0 and not spk.endswith("_e2e"):
+                    spk = "short_e2e"
+                elif sp <= 0:
+                    spk = ""
             else:
                 sp, spo, is_e2e = 0.0, 0, False
+                spk = ""
             cost = (inp * pt[0] + out * pt[1] + cr * pt[2] + cw * pt[3]) * 1e-6 if pt is not None else None
             append(
                 {
@@ -4686,7 +4771,6 @@ def _sync_google_drive_locked(
 
     def _persist_checkpoint() -> None:
         """Persist incremental upload/download hashes mid-sync so external SIGTERM never loses completed work."""
-        now_cp = time.time()
         uploaded_shards_only = [s for s in local_shards_snapshot if s.get("name") in uploaded_hashes]
         cp_state = {
             **prev_state,
@@ -4696,10 +4780,15 @@ def _sync_google_drive_locked(
             "uploaded_hashes": dict(uploaded_hashes),
             "remote_files": dict(remote_files_state),
             "manifest_uploaded_at": round(manifest_uploaded_at, 3) if manifest_uploaded_at > 0 else 0.0,
-            "last_attempt_at": round(now_cp, 3),
+            "last_attempt_at": 0.0 if folder_changed else prev_state.get("last_attempt_at", 0.0),
             "shard_traffic": shard_traffic,
             "local_shards": uploaded_shards_only if uploaded_shards_only else (prev_state.get("local_shards") if not folder_changed else []),
         }
+        if folder_changed:
+            cp_state["last_sync_at"] = 0.0
+            cp_state["last_sync_iso"] = ""
+            cp_state["last_stats"] = {}
+            cp_state["legacy_peers"] = []
         _write_drive_sync_state(cp_state)
 
     def _fail(status_kind: str, reason: str, message: str) -> dict[str, Any]:
@@ -4741,6 +4830,7 @@ def _sync_google_drive_locked(
             state["last_sync_at"] = 0.0
             state["last_sync_iso"] = ""
             state["last_stats"] = {}
+            state["legacy_peers"] = []
         _write_drive_sync_state(state)
         return read_drive_sync_status(done_ts)
 
@@ -4980,7 +5070,8 @@ def _sync_google_drive_locked(
                     err_kind, err_msg = _classify_gdrive_error(out, err, rc)
                     return _fail(err_kind, err_kind, err_msg)
                 # Validate downloaded peer payload BEFORE atomic swap so corrupt/truncated files never
-                # overwrite a good local cache or poison remote_files_state.
+                # overwrite a good local cache or poison remote_files_state. Isolate bad peer payloads so
+                # one corrupt file never aborts healthy sibling peer shards!
                 tmp_dl_path = Path(tmp_dl)
                 dl_size = tmp_dl_path.stat().st_size
                 if dl_size <= 0:
@@ -4992,13 +5083,34 @@ def _sync_google_drive_locked(
                     if not isinstance(manifest_obj, dict):
                         raise ValueError(f"invalid peer manifest JSON object: {fname}")
                 elif fname.endswith(".jsonl.gz"):
-                    gz_text = _read_bounded_gzip_text(tmp_dl_path)
+                    gz_text = _read_bounded_gzip_text(tmp_dl_path, strict=True)
+                    is_usage_file = bool(PEER_USAGE_FILE_RE.match(fname))
+                    is_quota_file = bool(PEER_QUOTA_FILE_RE.match(fname))
+                    valid_lines = 0
                     for raw_ln in gz_text.splitlines():
                         ln = raw_ln.strip()
                         if not ln:
                             continue
-                        if not isinstance(json.loads(ln), dict):
+                        obj_ln = json.loads(ln)
+                        if not isinstance(obj_ln, dict):
                             raise ValueError(f"invalid peer JSONL entry: {fname}")
+                        if is_usage_file:
+                            is_v2 = (
+                                obj_ln.get("v") == 2
+                                and isinstance(obj_ln.get("d"), dict)
+                                and isinstance(obj_ln.get("g"), list)
+                                and isinstance(obj_ln.get("c"), list)
+                                and len(obj_ln.get("c")) >= 12
+                            )
+                            is_v1 = _safe_float(obj_ln.get("ts"), 0.0) > 0.0
+                            if not (is_v2 or is_v1):
+                                raise ValueError(f"invalid peer usage schema: {fname}")
+                        elif is_quota_file:
+                            if _safe_float(obj_ln.get("ts"), 0.0) <= 0.0 or not isinstance(obj_ln.get("buckets"), dict):
+                                raise ValueError(f"invalid peer quota schema: {fname}")
+                        valid_lines += 1
+                    if valid_lines == 0:
+                        raise ValueError(f"empty peer JSONL.gz shard: {fname}")
                 os.replace(tmp_dl, dest)
                 _ensure_private_file(dest)
                 bytes_downloaded += dl_size
@@ -5008,6 +5120,13 @@ def _sync_google_drive_locked(
                 if ops_since_checkpoint >= 5:
                     _persist_checkpoint()
                     ops_since_checkpoint = 0
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError, gzip.BadGzipFile, EOFError, zlib.error):
+                try:
+                    os.unlink(tmp_dl)
+                except OSError:
+                    pass
+                # Isolate corrupt peer file: skip without poisoning remote_files_state or aborting other peers
+                continue
             except Exception as exc:
                 try:
                     os.unlink(tmp_dl)
@@ -5269,10 +5388,10 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
                 except json.JSONDecodeError:
                     obj = None
                 if isinstance(obj, dict) and obj.get("v") == 2 and "c" in obj and "g" in obj:
-                    peer_records.extend(_decode_usage_shard_v2(obj, did, manifest_name, prefer_device_name=raw_manifest_name))
+                    peer_records.extend(_decode_usage_shard_v2(obj, did, manifest_name, prefer_device_name=raw_manifest_name, pin_device_id=True))
                     continue
                 if isinstance(obj, dict):
-                    rec = _sync_row_to_record(obj, did, manifest_name)
+                    rec = _sync_row_to_record(obj, did, manifest_name, pin_device_id=True)
                     if rec is not None:
                         if raw_manifest_name:
                             rec["device_name"] = raw_manifest_name[:48]
@@ -5289,9 +5408,9 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
                 if not isinstance(row, dict):
                     continue
                 if row.get("v") == 2 and "c" in row and "g" in row:
-                    peer_records.extend(_decode_usage_shard_v2(row, did, manifest_name, prefer_device_name=raw_manifest_name))
+                    peer_records.extend(_decode_usage_shard_v2(row, did, manifest_name, prefer_device_name=raw_manifest_name, pin_device_id=True))
                     continue
-                rec = _sync_row_to_record(row, did, manifest_name)
+                rec = _sync_row_to_record(row, did, manifest_name, pin_device_id=True)
                 if rec is not None:
                     if raw_manifest_name:
                         rec["device_name"] = raw_manifest_name[:48]
@@ -5303,7 +5422,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
     for did, path in sorted(quota_files):
         try:
             lines = _read_bounded_gzip_text(path).splitlines()
-            peer_quota.extend(_parse_quota_history_lines(lines, fallback_device_id=did))
+            peer_quota.extend(_parse_quota_history_lines(lines, fallback_device_id=did, pin_device_id=True))
         except (OSError, EOFError, gzip.BadGzipFile, TypeError, ValueError, OverflowError, KeyError, IndexError):
             continue
 
@@ -5313,7 +5432,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
 @lru_cache(maxsize=2048)
 def _model_matches_quota_group(model: str, group_key: str) -> bool:
     low = (model or "").strip().lower()
-    if not low or "/" in low:
+    if not low or "/" in low or "byom" in low:
         return False
     if group_key == "gemini":
         return low.startswith("gemini")
@@ -5903,19 +6022,23 @@ def build_reconciliation(
                 curr_dev_already_high = False
                 for back_i in range(idx - 1, -1, -1):
                     bp = pts[back_i]
-                    if (curr["ts"] - bp["ts"]) > 86400.0:
+                    if (curr["ts"] - bp["ts"]) > 3600.0:
                         break
                     if bp["device_id"] == curr_dev:
-                        if bp["r"] >= curr["r"] - QUOTA_DELTA_MIN:
+                        if (
+                            bp["r"] >= curr["r"] - QUOTA_DELTA_MIN
+                            and not _s_has(bp["ts"], curr["ts"])
+                            and not (bp["rt"] and curr["rt"] and bp["rt"] != curr["rt"])
+                        ):
                             curr_dev_already_high = True
                         break
                 prev_dev_still_low = False
                 for fwd_i in range(idx + 1, len(pts)):
                     fp = pts[fwd_i]
-                    if (fp["ts"] - curr["ts"]) > 7200.0:
+                    if (fp["ts"] - curr["ts"]) > 1800.0:
                         break
                     if fp["device_id"] == prev_dev:
-                        if fp["r"] <= prev["r"] + QUOTA_DELTA_MIN:
+                        if fp["r"] <= prev["r"] + QUOTA_DELTA_MIN and not _s_has(curr["ts"], fp["ts"]):
                             prev_dev_still_low = True
                         break
                 if curr_dev_already_high or prev_dev_still_low:
@@ -6089,7 +6212,8 @@ def build_reconciliation(
                             else:
                                 i_j += 1
                     # Also suppress trailing cross-device constant-offset dips at zero-call boundaries
-                    # (e.g. Device A stayed at 54.55% while Device B stayed flat at 50.00% right before activity)
+                    # (e.g. Device A stayed at 54.55% across >=2 polls while Device B stayed flat at 50.00%
+                    # right before activity), WITHOUT erasing real lower values confirmed uncontested by Device B!
                     if seg_hi > seg_lo:
                         last_kept = w_pts[seg_lo]
                         for k_c in range(seg_lo + 1, seg_hi + 1):
@@ -6101,13 +6225,32 @@ def build_reconciliation(
                                 cur_c["device_id"] != last_kept["device_id"]
                                 and QUOTA_DELTA_MIN <= drop_c <= 0.15
                             ):
+                                last_dev_confirms = sum(
+                                    1
+                                    for j_p in range(seg_lo, k_c)
+                                    if id(w_pts[j_p]) not in idle_jitter_ids
+                                    and w_pts[j_p]["device_id"] == last_kept["device_id"]
+                                    and abs(w_pts[j_p]["r"] - last_kept["r"]) < QUOTA_DELTA_MIN
+                                )
+                                cur_dev_later_confirm = any(
+                                    w_pts[j_f]["device_id"] == cur_c["device_id"]
+                                    and abs(w_pts[j_f]["r"] - cur_c["r"]) < QUOTA_DELTA_MIN
+                                    for j_f in range(k_c + 1, seg_hi + 1)
+                                )
+                                last_dev_later_reconfirm = any(
+                                    w_pts[j_f]["device_id"] == last_kept["device_id"]
+                                    and abs(w_pts[j_f]["r"] - last_kept["r"]) < QUOTA_DELTA_MIN
+                                    for j_f in range(k_c + 1, seg_hi + 1)
+                                )
+                                cur_dev_uncontested = cur_dev_later_confirm and not last_dev_later_reconfirm
                                 same_dev_flat = False
-                                for back_k in range(k_c - 1, -1, -1):
-                                    bp_k = w_pts[back_k]
-                                    if bp_k["device_id"] == cur_c["device_id"]:
-                                        if abs(bp_k["r"] - cur_c["r"]) < QUOTA_DELTA_MIN:
-                                            same_dev_flat = True
-                                        break
+                                if last_dev_confirms >= 2 and not cur_dev_uncontested:
+                                    for back_k in range(k_c - 1, -1, -1):
+                                        bp_k = w_pts[back_k]
+                                        if bp_k["device_id"] == cur_c["device_id"]:
+                                            if abs(bp_k["r"] - cur_c["r"]) < QUOTA_DELTA_MIN:
+                                                same_dev_flat = True
+                                            break
                                 if same_dev_flat:
                                     idle_jitter_ids.add(id(cur_c))
                                     continue
@@ -6119,9 +6262,8 @@ def build_reconciliation(
         if clean_all_pts:
             last_change_pt = clean_all_pts[0]
             for lc_i in range(1, len(clean_all_pts)):
-                lc_prev = clean_all_pts[lc_i - 1]
                 lc_cur = clean_all_pts[lc_i]
-                if lc_cur.get("is_window_start") or abs(lc_cur["r"] - lc_prev["r"]) >= QUOTA_DELTA_MIN:
+                if lc_cur.get("is_window_start") or abs(lc_cur["r"] - last_change_pt["r"]) >= QUOTA_DELTA_MIN:
                     last_change_pt = lc_cur
 
         # Pass 1: Build raw snapshot-to-snapshot intervals on denoised windows, lifting `plateau_anchor`
@@ -6588,10 +6730,10 @@ def build_reconciliation(
             if win["reset_after"] is not None:
                 episodes.append(dict(win["reset_after"]))
 
-        # Compute global quiet spans (>= settle_sec without any family call) inside [pts[0].ts, pts[-1].ts]
+        # Compute global quiet spans (>= settle_sec without any family call) inside denoised [t_min_s, t_max_s]
         quiet_spans: list[list[int]] = []
-        t_min_s = pts[0]["ts"]
-        t_max_s = pts[-1]["ts"]
+        t_min_s = clean_all_pts[0]["ts"] if clean_all_pts else pts[0]["ts"]
+        t_max_s = clean_all_pts[-1]["ts"] if clean_all_pts else pts[-1]["ts"]
         if t_max_s > t_min_s:
             f_recs, f_eff = s_recs, s_ts_arr
             # Find busy intervals overlapping [t_min_s - eff_settle_sec, t_max_s]
@@ -6653,8 +6795,8 @@ def build_reconciliation(
             if len(quiet_spans) > 80:
                 quiet_spans = quiet_spans[-80:]
 
-        # Open tail since last quota change (uses last_change_pt so transient rebounds never freeze the tail)
-        last_pt = pts[-1]
+        # Open tail since last quota change (uses denoised clean_all_pts[-1] so current_pct matches points[-1])
+        last_pt = clean_all_pts[-1] if clean_all_pts else pts[-1]
         tail_recs = _s_slice(last_change_pt["ts"], time.time() + 60.0)
         tail_summary = _summarize_interval_records(tail_recs, local_device_id, 0.0, device_names=dev_name_map) if tail_recs else {
             "requests": 0,
@@ -6716,7 +6858,7 @@ def build_reconciliation(
         ep_total_drop_pct = round(sum(ep["drop_pct"] for ep in ep_drops), 2)
         ep_matched_drop_pct = round(sum(ep["drop_pct"] for ep in ep_matched), 2)
         ep_priced_drop_pct = round(sum(ep["drop_pct"] for ep in ep_priced), 2)
-        ep_unaccounted_drop_pct = round(sum(ep["drop_pct"] for ep in ep_drops if ep["calibration"] == "unaccounted" or ep["requests"] == 0), 2)
+        ep_unaccounted_drop_pct = round(sum(ep["drop_pct"] for ep in cal_unacc), 2)
         ep_total_reqs = sum(ep["requests"] for ep in ep_matched)
         ep_total_tokens = sum(ep["tokens"] for ep in ep_matched)
         ep_total_output = sum(ep["output"] for ep in ep_matched)
@@ -7395,12 +7537,13 @@ class UsageStore:
                             self._tail_state.pop(key, None)
                         records.extend(parsed)
                         prev_entry = self._entries.get(key)
-                        if not unchanged and (prev_entry is None or parsed != prev_entry[1]):
+                        entry_matches = prev_entry is not None and (prev_entry[1] is parsed or prev_entry[1] == parsed)
+                        if not entry_matches:
                             records_changed = True
                         if cacheable:
-                            if unchanged and prev_entry is not None and key in self._serialized:
+                            if unchanged and entry_matches and key in self._serialized:
                                 self._entries[key] = (sig, prev_entry[1])
-                                self._serialized[key]["s"] = sig
+                                self._serialized[key] = {**self._serialized[key], "s": sig}
                                 sig_only_changed = True
                             else:
                                 self._entries[key] = (sig, parsed)
@@ -7431,12 +7574,13 @@ class UsageStore:
                         self._tail_state.pop(key, None)
                     records.extend(parsed)
                     prev_entry = self._entries.get(key)
-                    if not unchanged and (prev_entry is None or parsed != prev_entry[1]):
+                    entry_matches = prev_entry is not None and (prev_entry[1] is parsed or prev_entry[1] == parsed)
+                    if not entry_matches:
                         records_changed = True
                     if cacheable:
-                        if unchanged and prev_entry is not None and key in self._serialized:
+                        if unchanged and entry_matches and key in self._serialized:
                             self._entries[key] = (sig, prev_entry[1])
-                            self._serialized[key]["s"] = sig
+                            self._serialized[key] = {**self._serialized[key], "s": sig}
                             sig_only_changed = True
                         else:
                             self._entries[key] = (sig, parsed)
@@ -7556,11 +7700,11 @@ class UsageStore:
                 "device_id": pid,
                 "device_name": str(manifest.get("device_name") or pid)[:48],
                 "is_local": False,
-                "platform": str(manifest.get("platform") or ""),
+                "platform": str(manifest.get("platform") or "")[:48],
                 "records": 0,
-                "last_ts": float(manifest.get("updated_ts") or 0.0),
-                "last_iso": str(manifest.get("updated_at") or ""),
-                "updated_at": str(manifest.get("updated_at") or ""),
+                "last_ts": _safe_float(manifest.get("updated_ts"), 0.0),
+                "last_iso": str(manifest.get("updated_at") or "")[:48],
+                "updated_at": str(manifest.get("updated_at") or "")[:48],
             }
 
         # Single pass over builtin_recs computing BOTH per-device stats AND raw (kind, dev) day bounds
@@ -9019,7 +9163,7 @@ def markdown(
     )
     for item in data["requests"][:12]:
         input_total = item["input"] + item["cache_read"] + item["cache_write"]
-        denominator = item["input"] + item["cache_read"]
+        denominator = input_total
         hit = item["cache_read"] / denominator if denominator else 0
         raw_t = item["time"]
         if isinstance(raw_t, datetime):

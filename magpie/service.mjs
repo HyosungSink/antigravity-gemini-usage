@@ -24,6 +24,12 @@ function cleanDate(value) {
   return s;
 }
 
+function sanitizeMsgPaths(msg) {
+  return String(msg || "internal server error")
+    .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/tmp\/)[^\s:'"`,)}\]]+/g, "<path>")
+    .replace(/[A-Za-z]:\\(?:[^\\\s:'"`,)}\]]+\\)*[^\\\s:'"`,)}\]]*/g, "<path>");
+}
+
 function buildHtmlCsp(port, nonce = "") {
   const originList = port === 80
     ? [`'self'`, "http://127.0.0.1", "http://localhost", "http://[::1]"]
@@ -412,7 +418,7 @@ function ensureWorker() {
       clearWorkerIdleTimer();
       workerProc = null;
     }
-    rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
+    rejectPendingFor(proc, new Error(sanitizeMsgPaths((stderrBuf || `usage worker exited (${code})`).trim())));
   });
 
   return proc;
@@ -596,11 +602,14 @@ function stopQuotaProc(targetProc = quotaProc, reasonErr = null) {
   }
 }
 
-function queryQuota({ force = false, activitySig = "" } = {}) {
+async function queryQuota({ force = false, activitySig = "" } = {}) {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   if (shuttingDown) {
     const err = new Error("usage server is shutting down");
     err.isShutdownError = true;
-    return Promise.reject(err);
+    throw err;
   }
   const runGen = activeServerGen;
   const forced = Boolean(force);
@@ -718,7 +727,7 @@ function queryQuota({ force = false, activitySig = "" } = {}) {
         const parsed = JSON.parse(stdout.trim());
         finish(null, parsed);
       } catch {
-        finish(new Error((stderr || `quota helper exited (${code})`).trim()));
+        finish(new Error(sanitizeMsgPaths((stderr || `quota helper exited (${code})`).trim())));
       }
     });
   });
@@ -743,11 +752,14 @@ function stopSyncProc(targetProc = syncProc, reasonErr = null) {
   }
 }
 
-function runDriveSync({ force = false } = {}) {
+async function runDriveSync({ force = false } = {}) {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   if (shuttingDown) {
     const err = new Error("usage server is shutting down");
     err.isShutdownError = true;
-    return Promise.reject(err);
+    throw err;
   }
   const runGen = activeServerGen;
   const forced = Boolean(force);
@@ -865,7 +877,7 @@ function runDriveSync({ force = false } = {}) {
         const parsed = JSON.parse(stdout.trim());
         finish(null, parsed);
       } catch {
-        finish(new Error((stderr || `drive sync helper exited (${code})`).trim()));
+        finish(new Error(sanitizeMsgPaths((stderr || `drive sync helper exited (${code})`).trim())));
       }
     });
   });
@@ -1129,14 +1141,19 @@ export async function startServer({ port = 3498 } = {}) {
     typeof origin === "string" &&
     (origin === `http://127.0.0.1:${actualPort}` ||
       origin === `http://localhost:${actualPort}` ||
-      origin === `http://[::1]:${actualPort}`);
+      origin === `http://[::1]:${actualPort}` ||
+      (actualPort === 80 &&
+        (origin === "http://127.0.0.1" ||
+          origin === "http://localhost" ||
+          origin === "http://[::1]")));
   const isAllowedHost = (host) => {
     if (!host) return true;
     const h = String(host).trim().toLowerCase();
     return (
       h === `127.0.0.1:${actualPort}` ||
       h === `localhost:${actualPort}` ||
-      h === `[::1]:${actualPort}`
+      h === `[::1]:${actualPort}` ||
+      (actualPort === 80 && (h === "127.0.0.1" || h === "localhost" || h === "[::1]"))
     );
   };
 
@@ -1212,7 +1229,7 @@ export async function startServer({ port = 3498 } = {}) {
           const data = await getSettings();
           sendJson(res, 200, data, reqOrigin, headOnly);
         } catch (error) {
-          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+          sendJson(res, 500, { error: sanitizeMsgPaths(error?.message || String(error)) }, reqOrigin, headOnly);
         }
         return;
       }
@@ -1242,7 +1259,7 @@ export async function startServer({ port = 3498 } = {}) {
           const saved = await saveSettings(body, Boolean(body.reset));
           sendJson(res, 200, saved, reqOrigin);
         } catch (error) {
-          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+          sendJson(res, 500, { error: sanitizeMsgPaths(error?.message || String(error)) }, reqOrigin);
         }
         return;
       }
@@ -1275,7 +1292,7 @@ export async function startServer({ port = 3498 } = {}) {
           const data = await runDriveSync({ force: Boolean(body.force) });
           sendJson(res, 200, data, reqOrigin);
         } catch (error) {
-          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+          sendJson(res, 500, { error: sanitizeMsgPaths(error?.message || String(error)) }, reqOrigin);
         }
         return;
       }
@@ -1310,7 +1327,7 @@ export async function startServer({ port = 3498 } = {}) {
           const data = await queryQuota({ force, activitySig });
           sendJson(res, 200, data, reqOrigin);
         } catch (error) {
-          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+          sendJson(res, 500, { error: sanitizeMsgPaths(error?.message || String(error)) }, reqOrigin);
         }
         return;
       }
@@ -1350,7 +1367,7 @@ export async function startServer({ port = 3498 } = {}) {
         });
         sendJson(res, 200, data, reqOrigin, headOnly);
       } catch (error) {
-        sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+        sendJson(res, 500, { error: sanitizeMsgPaths(error?.message || String(error)) }, reqOrigin, headOnly);
       }
       return;
     }

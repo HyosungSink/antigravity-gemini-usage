@@ -7,9 +7,11 @@ if ("__PAGE_TOKEN__" in window) {
 const authHeaders = (extra = {}) => (pageToken ? { ...extra, "X-Page-Token": pageToken } : extra);
 let reloadingForToken = false;
 function maybeReloadForStaleToken(res, body) {
-  if (res.status === 401 && body && body.reload_required && !reloadingForToken) {
-    reloadingForToken = true;
-    try { location.reload(); } catch {}
+  if (res.status === 401 && body && body.reload_required) {
+    if (!reloadingForToken) {
+      reloadingForToken = true;
+      try { location.reload(); } catch {}
+    }
     return true;
   }
   return false;

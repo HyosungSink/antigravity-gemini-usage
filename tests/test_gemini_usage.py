@@ -3449,12 +3449,14 @@ class UsageTests(unittest.TestCase):
                 sleep_gd = bin_dir / "gdrive_sleep"
                 sleep_log = root / "gd_sleep.log"
                 sleep_gd.write_text(
-                    f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sleep_log)!r}\nsleep 3\n",
+                    f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sleep_log)!r}\nsleep 5\n",
                     encoding="utf-8",
                 )
                 sleep_gd.chmod(0o755)
-                rc_to, _out, _err_to = module._run_gdrive(str(sleep_gd), ["readonly", "ls"], timeout=1)
+                sleep_calls = [0]
+                rc_to, _out, _err_to = module._run_gdrive(str(sleep_gd), ["readonly", "ls"], timeout=2, call_counter=sleep_calls)
                 self.assertEqual(rc_to, 124)
+                self.assertEqual(sleep_calls[0], 1)
                 self.assertEqual(len(sleep_log.read_text(encoding="utf-8").splitlines()), 1)
 
                 # 9d. [P2-B8] Go "null" ls succeeds in 1 ls call; corrupt rc=0 JSON preserves sync-peers/!
@@ -6143,9 +6145,9 @@ try {
         css_src = (ROOT / "ui" / "dashboard.css").read_text(encoding="utf-8")
         self.assertIn("cleanQuota.local_message", mcp_src)
         self.assertIn("while (settingsWritesInFlight > 0)", mcp_src)
-        self.assertIn('version: "1.1.5"', mcp_src)
+        self.assertIn('version: "1.1.6"', mcp_src)
         self.assertIn("while (settingsWritesInFlight > 0)", svc_src)
-        self.assertIn('version: "1.1.5"', entry_src)
+        self.assertIn('version: "1.1.6"', entry_src)
         self.assertIn("ignoreAutoOff: true", entry_src)
         self.assertIn("isResetStepPt", dash_src)
         self.assertIn("hasOpenDevDropdown", dash_src)
@@ -6153,6 +6155,203 @@ try {
         self.assertIn("epBoxes.find((b) => hoverX >= b.x0 && hoverX <= b.x1)", dash_src)
         self.assertIn("min-width: min(280px, calc(100vw - 36px))", css_src)
         self.assertIn("box-shadow: var(--shadow-pop)", css_src)
+
+    def test_v116_audit_regressions(self) -> None:
+        """Verify all v1.1.6 P1/P2/P3 fixes across UsageStore, Rule A/B, manifest resilience, speed/BYOM/cache_hit parity, peer isolation, MCP/Magpie services, and UI."""
+        base_ts = 1766650000.0
+
+        def _snap(off_s: float, did: str, dname: str, bk: str, r: float, rt: str = "") -> dict:
+            ts = base_ts + off_s
+            return {
+                "ts": ts,
+                "iso": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds"),
+                "device_id": did,
+                "device_name": dname,
+                "buckets": {bk: {"g": bk.split(":")[0], "w": bk.split(":")[1], "r": r, "rt": rt}},
+            }
+
+        # 1) Rule B must NOT erase uncontested newer lower values when stale replica only appeared once,
+        # and current_pct / last_ts must strictly match denoised points[-1]!
+        local_snaps = [
+            _snap(0, "dev-a", "Mac-A", "claude_gpt:5h", 0.90, "2026-12-25T15:00:00Z"),
+            _snap(60, "dev-a", "Mac-A", "claude_gpt:5h", 0.85, "2026-12-25T15:00:00Z"),
+        ]
+        peer_snaps = [
+            _snap(30, "dev-b", "Mac-B", "claude_gpt:5h", 0.78, "2026-12-25T15:00:00Z"),
+            _snap(120, "dev-b", "Mac-B", "claude_gpt:5h", 0.78, "2026-12-25T15:00:00Z"),
+            _snap(240, "dev-b", "Mac-B", "claude_gpt:5h", 0.78, "2026-12-25T15:00:00Z"),
+        ]
+        rec_rb = module.build_reconciliation([], local_snaps, peer_snaps, None, "dev-a", "Mac-A", settle_sec=300)
+        s_rb = rec_rb["series"][0]
+        self.assertAlmostEqual(s_rb["current_pct"], 78.0, places=1)
+        self.assertAlmostEqual(s_rb["points"][-1][1], s_rb["current_pct"], places=1)
+
+        # 2) Rule A tightening: a real reset 2h later with intervening calls must NOT be suppressed!
+        call_mid = {
+            "ts": base_ts + 3600.0,
+            "time": datetime.fromtimestamp(base_ts + 3600.0, tz=timezone.utc),
+            "day": "2026-12-25",
+            "model": "claude-opus-5-5",
+            "input": 1000, "output": 500, "cache_read": 0, "cache_write": 0,
+            "cost": 0.05, "duration_ms": 2000, "device_id": "dev-a", "device_name": "Mac-A",
+        }
+        rec_ra = module.build_reconciliation(
+            [call_mid],
+            [_snap(3700, "dev-a", "Mac-A", "claude_gpt:5h", 0.82, "")],
+            [
+                _snap(0, "dev-b", "Mac-B", "claude_gpt:5h", 1.0, ""),
+                _snap(7200, "dev-b", "Mac-B", "claude_gpt:5h", 1.0, ""),  # real reset 2h later
+            ],
+            None, "dev-a", "Mac-A", settle_sec=300,
+        )
+        self.assertEqual(rec_ra["series"][0]["reset_count"], 1, "Genuine reset after intervening call and >1h must survive Rule A")
+
+        # 3) UsageStore.load() must NOT drop parsed records when unchanged=True disagrees with prev_entry[1],
+        # and peer manifest with malformed updated_ts must not crash _refresh_merged_view
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_env = {k: os.environ.get(k) for k in ("ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_BRAIN_ROOT")}
+            try:
+                cache_dir = root / "cache"
+                brain_dir = root / "brain"
+                conv_dir = brain_dir / "conv-v116" / ".system_generated" / "logs"
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                tf = conv_dir / "transcript_full.jsonl"
+                l1 = json.dumps({
+                    "source": "MODEL", "created_at": "2026-12-01T10:00:00Z", "step_index": 1, "model": "gemini-4-neon",
+                    "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 300, "cache_write_tokens": 600,
+                })
+                tf.write_text(l1 + "\n", encoding="utf-8")
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(brain_dir)
+
+                # Malformed peer manifest updated_ts + peer device_id pinning test
+                peers_dir = cache_dir / "sync-peers"
+                peers_dir.mkdir(parents=True, exist_ok=True)
+                (peers_dir / "device_peer01.json").write_text(json.dumps({
+                    "device_id": "peer01",
+                    "device_name": "PeerMac",
+                    "platform": "Darwin-" + "x" * 100,
+                    "updated_ts": "not-a-number",
+                    "updated_at": "2026-12-25T10:00:00Z" + "z" * 100,
+                }), encoding="utf-8")
+                spoof_v2 = {
+                    "v": 2, "u": "ms", "dev": "spoofed_other_dev", "devn": "Spoof",
+                    "d": {"ag": ["Antigravity"], "k": ["app"], "m": ["gemini-4-neon"], "rm": ["gemini-4-neon"], "spk": ["decode", ""]},
+                    "g": [["c1", 0, 0, 2, int(base_ts * 1000)]],
+                    "c": [
+                        [0, 10000], [1, 1], [0, 0], [0, 0], [100, 100], [1864, 500],
+                        [1454, 0], [0, 0], [0, 0], [11485, 1000], [13206, 4000], [0, 1],
+                    ],
+                }
+                (peers_dir / "usage_peer01_2026-12.jsonl.gz").write_bytes(gzip.compress(json.dumps(spoof_v2).encode("utf-8")))
+
+                st = module.UsageStore(async_save=False)
+                orig_tf = module.transcript_files
+                module.transcript_files = lambda: [(tf, "conv-v116", "Antigravity", "cli")]  # type: ignore[assignment]
+                try:
+                    recs1, _, _, _ = st.load()
+                    self.assertEqual(len(recs1), 1)
+                    # Copy-on-write check on sig_only_changed
+                    k_rel = module._relative_transcript_cache_key(tf)
+                    orig_ser = st._serialized[k_rel]
+                    with tf.open("a", encoding="utf-8") as fh_a:
+                        fh_a.write(" ")
+                    recs1b, _, _, _ = st.load()
+                    self.assertEqual(len(recs1b), 1)
+                    self.assertIsNot(st._serialized[k_rel], orig_ser, "_serialized[key] must use copy-on-write on sig_only_changed")
+                    # Simulate stale _entries[key] (empty) while _tail_state already holds 1 record
+                    old_sig = st._entries[k_rel][0]
+                    st._entries[k_rel] = (old_sig, [])
+                    st._dedup_cache = ([], 1, 0, 0)
+                    # Append trailing whitespace so file signature changes while _parse_file_incremental returns unchanged=True
+                    with tf.open("a", encoding="utf-8") as fh_a:
+                        fh_a.write("   ")
+                    recs2, _, _, _ = st.load()
+                    self.assertEqual(len(recs2), 1, "UsageStore.load() must detect entry_matches mismatch and NOT silently drop records")
+                    self.assertEqual(len(st._entries[k_rel][1]), 1)
+
+                    # Complete JSON appended without trailing newline must be parsed with cacheable=True & zero dup after \n
+                    l2 = json.dumps({
+                        "source": "MODEL", "created_at": "2026-12-01T10:01:00Z", "step_index": 2, "model": "gemini-4-neon",
+                        "input_tokens": 200, "output_tokens": 80,
+                    })
+                    tf.write_text(l1 + "\n", encoding="utf-8")
+                    _, _, _, tail_a = module._parse_file_incremental(tf, "conv-v116", "Antigravity", "cli", None, None)
+                    with tf.open("a", encoding="utf-8") as fh_a:
+                        fh_a.write(l2)  # no trailing newline
+                    recs_nonl, cacheable_nonl, _, tail_b = module._parse_file_incremental(tf, "conv-v116", "Antigravity", "cli", tail_a, None)
+                    self.assertTrue(cacheable_nonl)
+                    self.assertEqual(len(recs_nonl), 2)
+                    with tf.open("a", encoding="utf-8") as fh_a:
+                        fh_a.write("\n")
+                    recs_after_nl, _, _, _ = module._parse_file_incremental(tf, "conv-v116", "Antigravity", "cli", tail_b, None)
+                    self.assertEqual(len(recs_after_nl), 2, "Appending newline after previously parsed tail line must NOT duplicate record")
+
+                    # Merged view must handle malformed peer updated_ts, pin peer device_id, enforce buffered-thinking & empty-spk speed guards
+                    st._refresh_merged_view(recs2, "local01", "LocalMac")
+                    peer_recs = [r for r in st._all_merged_sorted if r["device_id"] == "peer01"]
+                    self.assertEqual(len(peer_recs), 2, "Peer records must be pinned to filename device_id peer01")
+                    self.assertEqual(peer_recs[0]["speed_kind"], "short_e2e", "Buffered thinking spike in v2 shard must downgrade to short_e2e")
+                    self.assertEqual(peer_recs[1]["speed"], 0.0, "Empty speed_kind in v2 shard must NOT invent decode speed")
+                    peer_dev_stat = next(d for d in st._devices_summary if d["device_id"] == "peer01")
+                    self.assertLessEqual(len(peer_dev_stat["platform"]), 48)
+                finally:
+                    module.transcript_files = orig_tf  # type: ignore[assignment]
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 4) Legacy v1 speed cap, slashless BYOM isolation, and markdown() cache_hit denominator with cache_write
+        v1_bad_sp = module._sync_row_to_record(
+            {"ts": base_ts, "m": "gemini-4-neon", "in": 100, "out": 500, "sp": 9999.0, "spo": 500, "spk": "decode"},
+            "peer02", "Peer2", pin_device_id=True,
+        )
+        assert v1_bad_sp is not None
+        self.assertEqual(v1_bad_sp["speed"], 0.0)
+        self.assertEqual(v1_bad_sp["device_id"], "peer02")
+        self.assertFalse(module.is_antigravity_builtin_model("MODEL_GOOGLE_GEMINI_INTERNAL_BYOM"))
+        self.assertFalse(module._model_matches_quota_group("MODEL_GOOGLE_GEMINI_INTERNAL_BYOM", "gemini"))
+
+        at_md = datetime.fromtimestamp(base_ts, tz=timezone.utc)
+        agg_md = module.aggregate([{
+            "time": at_md, "ts": at_md.timestamp(), "day": at_md.date().isoformat(),
+            "agent": "Antigravity", "kind": "app", "conversation": "c-md", "step": 1,
+            "model": "claude-opus-4-0", "raw_model": "claude-opus-4-0", "effort": "",
+            "input": 100, "output": 50, "thinking_tokens": 0, "answer_tokens": 50,
+            "cache_read": 300, "cache_write": 600, "cost": 0.01,
+            "ttft_ms": 0, "duration_ms": 0, "speed": 0.0, "speed_output": 0, "speed_kind": "", "speed_e2e": False,
+        }], "all", "all")
+        md_out = module.markdown(agg_md, 1, 0, 0)
+        self.assertIn("30.00%", md_out)
+        self.assertNotIn("75.00%", md_out)
+
+        # 5) Service, MCP, and UI v1.1.6 structural invariants
+        mcp_src = (ROOT / "scripts" / "gemini_usage_mcp.mjs").read_text(encoding="utf-8")
+        svc_src = (ROOT / "magpie" / "service.mjs").read_text(encoding="utf-8")
+        entry_src = (ROOT / "ui" / "mcp-entry.js").read_text(encoding="utf-8")
+        magpie_entry_src = (ROOT / "ui" / "magpie-entry.js").read_text(encoding="utf-8")
+        dash_src = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn("setMicroCache(resolvedKey, data)", mcp_src)
+        self.assertIn("async function queryQuota(", mcp_src)
+        self.assertIn("async function runDriveSync(", mcp_src)
+        self.assertIn("function sanitizeMsgPaths(", svc_src)
+        self.assertIn("actualPort === 80", svc_src)
+        self.assertIn("async function queryQuota(", svc_src)
+        self.assertIn("async function runDriveSync(", svc_src)
+        self.assertIn("runAfterConnect", entry_src)
+        self.assertIn("retryWhenReady: true", entry_src)
+        self.assertIn("if (!reloadingForToken)", magpie_entry_src)
+        self.assertIn("pendingDeferredRender", dash_src)
+        self.assertIn("pendingHydration", dash_src)
+        self.assertIn("deferQuotaRefresh", dash_src)
+        self.assertIn('(data.device || "all") !== (state.device || "all")', dash_src)
+        self.assertIn("p.y < topY - 2 || p.y > topBaseY + 2", dash_src)
+        self.assertIn("const den = inputAll;", dash_src)
+        self.assertIn("const hitDen = inp + cr + cw;", dash_src)
 
 
 if __name__ == "__main__":

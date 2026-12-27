@@ -38,9 +38,11 @@ async function boot() {
     return;
   }
 
-  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.5" }, {});
+  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.6" }, {});
   let receivedInput = false;
   let receivedResult = false;
+  let isConnected = false;
+  let connectPromise = null;
   const bootStart = performance.now();
 
   const dashboard = createUsageDashboard(mount, {
@@ -180,23 +182,35 @@ async function boot() {
     }
   };
 
+  const runAfterConnect = (fn) => {
+    if (isConnected) {
+      fn();
+      return;
+    }
+    if (connectPromise) {
+      connectPromise.then(() => { if (isConnected) fn(); }, () => {});
+    }
+  };
+
   app.ontoolresult = (result) => {
     receivedResult = true;
     const elapsed = Math.max(1, Math.round(performance.now() - bootStart));
     if (result && result.structuredContent && result.structuredContent.totals) {
       dashboard.setData(result.structuredContent, elapsed);
-      // Silently hydrate full local details (real conversation UUIDs) via app-only `get_usage_data`
-      // without flashing the skeleton; hits the server's micro-cache in <2ms.
-      void dashboard.refresh({ silent: true, keepScroll: true, ignoreAutoOff: true });
+      // Wait for connect() before calling app-only `get_usage_data` so silent hydration never rejects pre-connect,
+      // and pass retryWhenReady so hydration auto-fires once visible/idle even if auto_refresh_sec === 0.
+      runAfterConnect(() => {
+        void dashboard.refresh({ silent: true, keepScroll: true, ignoreAutoOff: true, retryWhenReady: true });
+      });
       return;
     }
     // Fallback if trajectory result omitted structuredContent (e.g. >1 MiB)
-    void dashboard.refresh();
+    runAfterConnect(() => { void dashboard.refresh(); });
   };
 
   app.ontoolcancelled = () => {
     if (!dashboard.getState().data) {
-      void dashboard.refresh();
+      runAfterConnect(() => { void dashboard.refresh(); });
     }
   };
 
@@ -207,7 +221,9 @@ async function boot() {
   dashboard.renderSkeleton();
 
   try {
-    await app.connect();
+    connectPromise = app.connect();
+    await connectPromise;
+    isConnected = true;
     applyHostContext(app.getHostContext(), dashboard);
 
     // If opened directly without an incoming tool call, fetch immediately after a tiny grace window;

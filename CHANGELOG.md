@@ -4,6 +4,28 @@
 
 ---
 
+## [1.1.6] - 2026-12-27
+
+### 缓存一致性、多设备对账准确性、同步容错与 MCP 静默注水深度加固
+- **后端核心引擎、对账与同步修复（`skills/antigravity-local-usage/scripts/gemini_usage.py`）**
+  - 修复 `UsageStore.load()` 增量分支仅依赖 `unchanged` 而未核对 `prev_entry[1]` 导致记录可能静默丢失的隐患，并对 `_serialized[key]` 改为写时复制（copy-on-write）防止与后台异步写盘线程竞态；
+  - 收紧多设备对账 Rule B（`same_dev_flat`）：仅当上一设备在当前零调用段内至少连续确认 2 次且当前设备无未受反驳的后续确认时才过滤尾随偏移，避免单次过期副本反杀真实新低；统一 `last_pt` 与 `t_max_s` 取自去噪后的 `clean_all_pts[-1]`，确保 `current_pct` 与 `points[-1]` 100% 一致；
+  - 收紧 Rule A（跨设备伪重置过滤）的回看/前瞻时间窗并要求无间隔调用与无 `reset_time` 推进；修复 `last_change_pt` 对比基线与 `ep_unaccounted_drop_pct` 统计口径一致；
+  - 修复对端设备清单 `updated_ts` 非法值导致 `_refresh_merged_view()` 崩溃（改用 `_safe_float` 并限制字段长度）；
+  - 统一 `markdown()` 输出的请求缓存命中率分母纳入 `cache_write`，同步补全 `_reconstruct_speed_fields` / `_sync_row_to_record` 的测速护栏与物理上限、无斜杠 BYOM 全链路隔离及增量解析器尾随空白/无换行完整 JSON 行一致性（零重复计数）；
+  - Google Drive 同步下载隔离单文件损坏（跳过坏对端文件并校验非空、严格 UTF-8 与 v1/v2 schema，不中断其余健康分片），`_persist_checkpoint()` 不再中途改写 `last_attempt_at` 并在切换目录时清空旧状态；对端解码先清洗再按需 `sys.intern()`，并将对端 `device_id` 严格绑定至文件名设备 ID。
+- **服务层与 MCP 加固（`magpie/service.mjs` / `scripts/gemini_usage_mcp.mjs`）**
+  - `magpie/service.mjs` 新增顶层 `sanitizeMsgPaths()` 对 Worker/额度/同步错误及全部 5 处 HTTP 500 响应脱敏，放行 80 端口无端口回环 `Host`/`Origin`；
+  - `magpie/service.mjs` 与 `gemini_usage_mcp.mjs` 的 `queryQuota` / `runDriveSync` 补齐 `while (settingsWritesInFlight > 0)` 写屏障；
+  - MCP `queryUsage()` 在 `period="default"` 解析为具体周期后同步写入解析后周期键的微缓存，使 `ontoolresult` 静默注水在 `<1ms` 内命中缓存。
+- **前端交互与统计口径修复（`ui/dashboard.js` / `ui/mcp-entry.js` / `ui/magpie-entry.js`）**
+  - 修复概览 KPI / 模型列表与请求明细表全部 4 处前端缓存命中率分母遗漏 `cache_write`；
+  - MCP `ontoolresult` 等待 `app.connect()` 完成后再发起静默注水，并支持 `retryWhenReady` 在后台/繁忙时自动延后补发（不受 `auto_refresh_sec === 0` 限制）；
+  - 静默刷新 `await` 返回后若用户已进入拖拽/编辑/展开菜单，延后至交互结束再通过 `drainDeferredUpdates()` 渲染；开启服务端额度时延后至 `saveSettings` 落盘后再拉取额度；
+  - 修复对账悬停重置墙左侧无条件重赋 `nearest = prevPt`、上图锚点纵坐标越界裁切、`[data-recon-jump-dev]` 立即展示加载态并将 `device` 纳入服务端同步校验，以及 `magpie-entry.js` 并发 401 刷新令牌去重返回。
+
+---
+
 ## [1.1.5] - 2026-12-27
 
 ### 多设备额度对账去噪、缓冲思考测速防护、对端同步校验与全栈审计加固

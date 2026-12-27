@@ -586,6 +586,27 @@ async function queryUsage({ period = "default", start = "", end = "", source = "
       const data = await sendWorkerWithRetry(req);
       if (reqEpoch === cacheEpoch) {
         setMicroCache(key, data);
+        // When period="default" resolves to a concrete period (e.g. "7d"), also cache under the resolved key
+        // so immediate MCP post-hydration get_usage_data({ period: "7d", ... }) hits micro-cache in <1ms!
+        if (selectedPeriod === "default" && data && typeof data.period === "string" && data.period !== "default" && ALLOWED_PERIODS.has(data.period)) {
+          const resolvedStart = data.period === "custom" ? cleanDate(data.start_date || selectedStart) : selectedStart;
+          const resolvedEnd = data.period === "custom" ? cleanDate(data.end_date || selectedEnd) : selectedEnd;
+          const resolvedKey = JSON.stringify([
+            data.period,
+            resolvedStart,
+            resolvedEnd,
+            selectedSource,
+            selectedDevice,
+            selectedLimit,
+            selectedOffset,
+            fitFlag,
+            reconFlag,
+            trafficFlag,
+            selectedModel,
+            selectedQ,
+          ]);
+          setMicroCache(resolvedKey, data);
+        }
       }
       return data;
     } finally {
@@ -635,11 +656,14 @@ function stopQuotaProc(targetProc = quotaProc, reasonErr = null) {
   }
 }
 
-function queryQuota({ force = false, activitySig = "" } = {}) {
+async function queryQuota({ force = false, activitySig = "" } = {}) {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   if (shuttingDown) {
     const err = new Error("usage server is shutting down");
     err.isShutdownError = true;
-    return Promise.reject(err);
+    throw err;
   }
   const forced = Boolean(force);
   if (quotaInflight) {
@@ -780,11 +804,14 @@ function stopSyncProc(targetProc = syncProc, reasonErr = null) {
   }
 }
 
-function runDriveSync({ force = false } = {}) {
+async function runDriveSync({ force = false } = {}) {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   if (shuttingDown) {
     const err = new Error("usage server is shutting down");
     err.isShutdownError = true;
-    return Promise.reject(err);
+    throw err;
   }
   const forced = Boolean(force);
   if (syncInflight) {
@@ -1245,7 +1272,7 @@ async function handle(message) {
     send(result(message.id, {
       protocolVersion: "2025-06-18",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: SERVER_NAME, version: "1.1.5" },
+      serverInfo: { name: SERVER_NAME, version: "1.1.6" },
     }));
     return;
   }
