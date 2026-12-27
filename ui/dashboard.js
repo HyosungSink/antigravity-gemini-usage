@@ -1688,8 +1688,10 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
+  const hasOpenDevDropdown = () => Boolean(mount.querySelector(".recon-dev-dropdown[open]"));
+
   function drainDeferredUpdates() {
-    if (destroyed || isPointerDown || reconDragActive || isEditableFocused()) return;
+    if (destroyed || isPointerDown || reconDragActive || isEditableFocused() || hasOpenDevDropdown()) return;
     if (pendingForceReload && !state.loading && !silentRefreshInFlight && state.settingsSaveState !== "saving") {
       pendingForceReload = false;
       pendingQuotaViewUpdate = false;
@@ -1889,15 +1891,15 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  function canRunSilentRefresh({ forceReload = false } = {}) {
+  function canRunSilentRefresh({ forceReload = false, ignoreAutoOff = false } = {}) {
     if (!state.data) return false;
     if (typeof document !== "undefined" && document.hidden) return false;
     if (bgPaused) return false;
-    if (!forceReload && (state.settings.auto_refresh_sec || 0) <= 0) return false;
-    if (!forceReload && state.activeTab === "settings") return false;
+    if (!forceReload && !ignoreAutoOff && (state.settings.auto_refresh_sec || 0) <= 0) return false;
+    if (!forceReload && !ignoreAutoOff && state.activeTab === "settings") return false;
     if (state.loading || silentRefreshInFlight || searchTimer || pageFetchTimer) return false;
     if (state.settingsSaveState === "saving") return false;
-    if (isPointerDown || reconDragActive || isEditableFocused()) return false;
+    if (isPointerDown || reconDragActive || isEditableFocused() || hasOpenDevDropdown()) return false;
     return true;
   }
 
@@ -2115,7 +2117,7 @@ export function createUsageDashboard(mount, adapter) {
         trafficPill.textContent = formatBytes(upBytes);
       }
     } else if (state.activeTab === "reconcile") {
-      if (isPointerDown || reconDragActive) {
+      if (isPointerDown || reconDragActive || hasOpenDevDropdown()) {
         pendingQuotaViewUpdate = true;
         pendingQuotaViewReason = reason;
       } else {
@@ -2779,10 +2781,10 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  async function refresh({ keepScroll = true, silent = false, forceReload = false } = {}) {
+  async function refresh({ keepScroll = true, silent = false, forceReload = false, ignoreAutoOff = false } = {}) {
     if (destroyed) return;
     if (silent) {
-      if (!canRunSilentRefresh({ forceReload })) {
+      if (!canRunSilentRefresh({ forceReload, ignoreAutoOff })) {
         if (forceReload) {
           pendingForceReload = true;
         } else {
@@ -6261,6 +6263,11 @@ export function createUsageDashboard(mount, adapter) {
       return null;
     };
 
+    const resetStepTsSet = new Set(
+      (Array.isArray(active.reset_ts_ms) ? active.reset_ts_ms : []).map((v) => Number(v))
+    );
+    const isResetStepPt = (p) => Boolean(p && ((p[3] || "active") === "reset" || resetStepTsSet.has(Number(p[0]))));
+
     const evalQuotaAt = (tsMs) => {
       if (!pts.length) return null;
       if (tsMs <= Number(pts[0][0])) return Number(pts[0][1]);
@@ -6275,7 +6282,7 @@ export function createUsageDashboard(mount, adapter) {
       const p1 = pts[lo];
       if (lo === 0 || Math.abs(Number(p1[0]) - tsMs) < 1) return Number(p1[1]);
       const p0 = pts[lo - 1];
-      if ((p1[3] || "active") === "reset") return Number(p0[1]);
+      if (isResetStepPt(p1)) return Number(p0[1]);
       const dt = Number(p1[0]) - Number(p0[0]);
       if (dt <= 0) return Number(p1[1]);
       const f = Math.max(0, Math.min(1, (tsMs - Number(p0[0])) / dt));
@@ -6459,7 +6466,7 @@ export function createUsageDashboard(mount, adapter) {
         for (let i = 1; i < pts.length; i++) {
           const mx = xOfFull(Number(pts[i][0]));
           const my = yMini(Number(pts[i][1]));
-          if ((pts[i][3] || "active") === "reset") {
+          if (isResetStepPt(pts[i])) {
             bctx.lineTo(mx, yMini(Number(pts[i - 1][1])));
           }
           bctx.lineTo(mx, my);
@@ -6474,7 +6481,7 @@ export function createUsageDashboard(mount, adapter) {
         for (let i = 1; i < pts.length; i++) {
           const mx = xOfFull(Number(pts[i][0]));
           const my = yMini(Number(pts[i][1]));
-          if ((pts[i][3] || "active") === "reset") {
+          if (isResetStepPt(pts[i])) {
             bctx.lineTo(mx, yMini(Number(pts[i - 1][1])));
           }
           bctx.lineTo(mx, my);
@@ -6663,8 +6670,8 @@ export function createUsageDashboard(mount, adapter) {
 
       const xOf = (tsMs) => padL + ((tsMs - domainStart) / spanMs) * plotW;
       const pctSpan = Math.max(0.01, quotaAxis.yMax - quotaAxis.yMin);
-      const yPct = (p) => topBaseY - ((Math.max(quotaAxis.yMin, Math.min(quotaAxis.yMax, p)) - quotaAxis.yMin) / pctSpan) * topH;
-      const yFull = (v) => (fullAxis ? botBaseY - (Math.max(0, Math.min(fullAxis.yMax, v)) / fullAxis.yMax) * botH : botBaseY);
+      const yPct = (p) => topBaseY - ((p - quotaAxis.yMin) / pctSpan) * topH;
+      const yFull = (v) => (fullAxis ? botBaseY - (v / fullAxis.yMax) * botH : botBaseY);
       const yFallbackCost = (c) => (fallbackCostAxis ? topBaseY - (Math.max(0, c) / fallbackCostAxis.yMax) * topH : topBaseY);
 
       ctx.clearRect(0, 0, W, H);
@@ -6862,6 +6869,7 @@ export function createUsageDashboard(mount, adapter) {
         dev: p[2] || "",
         anchor: p[3] || "active",
         winCost: p[4] != null ? Number(p[4]) : null,
+        isResetStep: isResetStepPt(p),
       }));
       if (pxPts.length >= 2) {
         ctx.beginPath();
@@ -6869,7 +6877,7 @@ export function createUsageDashboard(mount, adapter) {
         for (let i = 1; i < pxPts.length; i++) {
           const prev = pxPts[i - 1];
           const curr = pxPts[i];
-          if (curr.anchor === "reset") {
+          if (curr.isResetStep) {
             // Step-right-angle across window reset: hold prior level horizontally until reset point, then step vertically
             ctx.lineTo(curr.x, prev.y);
           }
@@ -7354,24 +7362,37 @@ export function createUsageDashboard(mount, adapter) {
       const { domainStart, spanMs, pxPts, epBoxes, yPct, yFull, yFallbackCost, fallbackCostAxis } = view;
       const cursorTs = domainStart + ((mx - padL) / plotW) * spanMs;
       let nearest = null;
+      let nearestIdx = -1;
       let bestDist = Infinity;
-      for (const p of pxPts) {
+      for (let i = 0; i < pxPts.length; i++) {
+        const p = pxPts[i];
         const d = Math.abs(p.x - mx);
         if (d < bestDist) {
           bestDist = d;
           nearest = p;
+          nearestIdx = i;
         }
       }
       const beforeFirstSnap = pxPts.length > 0 && cursorTs < pxPts[0].ts - 1000;
       const pastLastSnap = pxPts.length > 0 && cursorTs > pxPts[pxPts.length - 1].ts + 1000;
       const outsideSnapRange = beforeFirstSnap || pastLastSnap;
+      // Never snap across a vertical reset wall when cursor is strictly to the left of the reset timestamp
+      if (nearest && nearest.isResetStep && mx < nearest.x - 0.5) {
+        const prevPt = nearestIdx > 0 ? pxPts[nearestIdx - 1] : null;
+        if (prevPt && Math.abs(prevPt.x - mx) <= 18 && prevPt.x >= padL - 2 && prevPt.x <= W - padR + 2) {
+          nearest = prevPt;
+          bestDist = Math.abs(prevPt.x - mx);
+        } else {
+          bestDist = Infinity;
+        }
+      }
       const inViewSnap = Boolean(nearest) && nearest.x >= padL - 2 && nearest.x <= W - padR + 2 && bestDist <= 18;
       const snapToPoint = inViewSnap && !outsideSnapRange;
       const hoverX = snapToPoint ? nearest.x : mx;
       const hoverTs = snapToPoint ? nearest.ts : cursorTs;
       const hoverPct = snapToPoint ? nearest.pct : (outsideSnapRange ? null : (evalQuotaAt(cursorTs) ?? (nearest ? nearest.pct : null)));
       const hoverY = hoverPct != null ? (snapToPoint ? nearest.y : yPct(hoverPct)) : null;
-      const hoveredEp = epBoxes.find((b) => mx >= b.x0 && mx <= b.x1);
+      const hoveredEp = epBoxes.find((b) => hoverX >= b.x0 && hoverX <= b.x1);
       const cumCostVal = snapToPoint
         ? (nearest.winCost != null ? nearest.winCost : evalCostAt(nearest.ts))
         : evalCostAt(cursorTs);
@@ -7400,38 +7421,44 @@ export function createUsageDashboard(mount, adapter) {
       // Highlight Lower Panel implied full-window quota dot (or fallback cumulative cost dot)
       if (useStackedFullPanel && fullQuotaVal != null) {
         const fy = yFull(fullQuotaVal);
-        octx.beginPath();
-        octx.arc(hoverX, fy, 4.5, 0, Math.PI * 2);
-        octx.fillStyle = costLineColor;
-        octx.fill();
-        octx.strokeStyle = surfaceColor;
-        octx.lineWidth = 1.8;
-        octx.stroke();
+        if (fy >= botY - 2 && fy <= botBaseY + 2) {
+          octx.beginPath();
+          octx.arc(hoverX, fy, 4.5, 0, Math.PI * 2);
+          octx.fillStyle = costLineColor;
+          octx.fill();
+          octx.strokeStyle = surfaceColor;
+          octx.lineWidth = 1.8;
+          octx.stroke();
+        }
       } else if (!useStackedFullPanel && fallbackCostAxis && cumCostVal != null) {
         const cy = yFallbackCost(cumCostVal);
-        octx.beginPath();
-        octx.arc(hoverX, cy, 4.2, 0, Math.PI * 2);
-        octx.fillStyle = costLineColor;
-        octx.fill();
-        octx.strokeStyle = surfaceColor;
-        octx.lineWidth = 1.8;
-        octx.stroke();
+        if (cy >= topY - 2 && cy <= topBaseY + 2) {
+          octx.beginPath();
+          octx.arc(hoverX, cy, 4.2, 0, Math.PI * 2);
+          octx.fillStyle = costLineColor;
+          octx.fill();
+          octx.strokeStyle = surfaceColor;
+          octx.lineWidth = 1.8;
+          octx.stroke();
+        }
       }
 
       // Highlight Upper Panel cost-implied estimated quota dot
       if (estQuotaVal != null) {
         const ey = yPct(estQuotaVal);
-        octx.beginPath();
-        octx.arc(hoverX, ey, 4.5, 0, Math.PI * 2);
-        octx.fillStyle = estLineColor;
-        octx.fill();
-        octx.strokeStyle = surfaceColor;
-        octx.lineWidth = 1.8;
-        octx.stroke();
+        if (ey >= topY - 2 && ey <= topBaseY + 2) {
+          octx.beginPath();
+          octx.arc(hoverX, ey, 4.5, 0, Math.PI * 2);
+          octx.fillStyle = estLineColor;
+          octx.fill();
+          octx.strokeStyle = surfaceColor;
+          octx.lineWidth = 1.8;
+          octx.stroke();
+        }
       }
 
       // Highlight Upper Panel actual quota dot
-      if (hoverY != null) {
+      if (hoverY != null && hoverY >= topY - 2 && hoverY <= topBaseY + 2) {
         octx.beginPath();
         octx.arc(hoverX, hoverY, snapToPoint ? 5 : 4, 0, Math.PI * 2);
         octx.fillStyle = lineColor;
@@ -9303,6 +9330,14 @@ export function createUsageDashboard(mount, adapter) {
       });
     });
 
+    mount.querySelectorAll(".recon-dev-dropdown").forEach((dd) => {
+      dd.addEventListener("toggle", () => {
+        if (!dd.open) {
+          setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
+        }
+      });
+    });
+
     mount.querySelectorAll("[data-recon-jump-dev]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const targetDev = btn.getAttribute("data-recon-jump-dev") || "all";
@@ -9316,6 +9351,8 @@ export function createUsageDashboard(mount, adapter) {
         state.fetchOffset = 0;
         state.fetchLimit = defaultFetchLimit;
         state.expandedKey = null;
+        render();
+        if (typeof window !== "undefined") window.scrollTo(0, 0);
         void refresh({ keepScroll: false });
       });
     });
@@ -9517,13 +9554,17 @@ export function createUsageDashboard(mount, adapter) {
     }
   }
 
-  // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
-  const onMountPointerDown = (ev) => {
-    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+  const onWindowPointerDown = (ev) => {
     const openDevDd = mount.querySelector(".recon-dev-dropdown[open]");
     if (openDevDd && (!ev.target || !openDevDd.contains(ev.target))) {
       openDevDd.open = false;
+      setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
     }
+  };
+
+  // Pointer tracking so input change-on-blur defers past click without swallowing button clicks
+  const onMountPointerDown = (ev) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
     isPointerDown = true;
     if (!windowFocused && typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus()) {
       windowFocused = true;
@@ -9606,6 +9647,9 @@ export function createUsageDashboard(mount, adapter) {
       const openDevDd = mount.querySelector(".recon-dev-dropdown[open]");
       if (openDevDd) {
         openDevDd.open = false;
+        const summary = openDevDd.querySelector("summary");
+        if (summary && typeof summary.focus === "function") summary.focus({ preventScroll: true });
+        setTimeout(() => { if (!destroyed) drainDeferredUpdates(); }, 0);
         return;
       }
     }
@@ -9672,6 +9716,7 @@ export function createUsageDashboard(mount, adapter) {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
   if (typeof window !== "undefined") {
+    window.addEventListener("pointerdown", onWindowPointerDown, true);
     window.addEventListener("pointerup", onWindowPointerUp, true);
     window.addEventListener("pointercancel", onWindowPointerUp, true);
     window.addEventListener("contextmenu", onWindowContextMenu, true);
@@ -9716,6 +9761,7 @@ export function createUsageDashboard(mount, adapter) {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
     if (typeof window !== "undefined") {
+      window.removeEventListener("pointerdown", onWindowPointerDown, true);
       window.removeEventListener("pointerup", onWindowPointerUp, true);
       window.removeEventListener("pointercancel", onWindowPointerUp, true);
       window.removeEventListener("contextmenu", onWindowContextMenu, true);

@@ -4,6 +4,23 @@
 
 ---
 
+## [1.1.5] - 2026-12-27
+
+### 多设备额度对账去噪、缓冲思考测速防护、对端同步校验与全栈审计加固
+- **多设备额度对账去噪与阶跃直角全覆盖（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `ui/dashboard.js`）**
+  - 修复双端设备在同一账号下报告不同离散刻度（如 `Mac` `90.91%`/`54.55%` vs `Sink-Air` `100.0%`/`50.0%`）且无重置时间推进时交替触发大量伪窗口重置与伪未归因扣减的问题，同时抑制 100% 满额空闲期 `reset_time` 滑动引发的幽灵重置与多余历史快照写入；
+  - 对每个重置后新窗口的首个快照独立标记 `is_window_start`（透传至兼容字段 `reset_ts_ms`，保持 `points` 5 元组向后兼容），确保即使重置后首个快照处于 `active` / `<99.95%` 状态仍正确绘制阶跃直角，同时不污染 `is_clean` 校准边界语义；`since_last_change` 改在空闲抖动去噪之后计算；
+  - 修复 `drawReconHover` 在悬停位于重置垂直跳变线左侧时误吸附到右侧新窗口、以及 `hoveredEp` 与吸附点 `hoverX` 不同步的问题；移除 `yPct`/`yFull` 对已被 `ctx.clip()` 裁切曲线的额外截断，保证缩放斜率与悬停红点严格重合。
+- **缓冲思考测速尖峰防护、缓存迁移与增量解析边界（`gemini_usage.py`）**
+  - 新增缓冲思考短尾护栏（`BUFFERED_THINKING_DECODE_MS=2500` / `BUFFERED_THINKING_TTFT_RATIO=0.75`）、最小稳态 Token 门槛（`MIN_STEADY_DECODE_TOKENS=30`）及物理上限（`MAX_DECODE_SPEED_TPS=2000.0`），并升级 `CACHE_VERSION = 16`；
+  - 修复旧版绝对路径缓存键迁移时 `cache_changed = True` 在循环后被覆盖重置的问题；要求增量解析 `consumed_off == file_size` 才可落盘缓存，防止未换行半截尾部行被永久跳过；修复 `_append_private_line` 异常分支潜在双关 `fd`；补全 `MODEL_GOOGLE_GEMINI_INTERNAL_BYOM` 隔离、`claude-opus-4-0`/`claude-sonnet-4-0` 定价别名及 `cache_hit` 分母纳入 `cache_write`。
+- **对端同步完整性校验、MCP 隐私脱敏与下拉菜单交互修复（`gemini_usage.py` / `scripts/gemini_usage_mcp.mjs` / `magpie/service.mjs` / `ui/mcp-entry.js` / `ui/dashboard.js` / `ui/dashboard.css`）**
+  - Google Drive 下载的对端 `.json` / `.jsonl.gz` 文件在原子替换落盘与更新 `remote_files_state` 前严格校验非空、有界解压与 JSON/JSONL 语法，并在替换后收紧至 `0600` 权限；
+  - 统一对 Python worker 异常、MCP `tools/call` 报错、`loadAppHtml` 兜底及 `quota.local_message` 执行路径脱敏；MCP `ontoolresult` 首次渲染后静默调用 `get_usage_data`（命中微缓存）即时还原完整本机会话 UUID；MCP 与 Magpie 服务端设置写入屏障统一升级为 `while (settingsWritesInFlight > 0)`（含 `getSettings()`）；
+  - 后台静默刷新与局部额度更新不再在 `.recon-dev-dropdown` 展开期间重建 DOM 导致菜单闪烁关闭；支持点击页面任意空白处及按 `Esc`（自动恢复焦点）关闭菜单；修复设备跳转按钮瞬时切换标签并回顶，以及深色模式与窄侧栏下的菜单样式。
+
+---
+
 ## [1.1.4] - 2026-12-27
 
 ### 额度对账曲线跨重置窗口改为阶跃直角绘制（消除无采样空窗期斜坡爬升错觉）

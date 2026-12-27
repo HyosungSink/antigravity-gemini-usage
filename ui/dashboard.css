@@ -3038,12 +3038,12 @@ table.req-table tr.detail-row td {
 }
 
 .recon-dev-trigger:hover {
-  border-color: rgba(79, 70, 229, 0.34);
+  border-color: var(--accent-border);
   background: var(--surface);
 }
 
 .recon-dev-dropdown[open] > .recon-dev-trigger {
-  border-color: rgba(79, 70, 229, 0.42);
+  border-color: var(--accent-border);
   background: var(--surface);
 }
 
@@ -3063,14 +3063,14 @@ table.req-table tr.detail-row td {
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  min-width: 280px;
+  min-width: min(280px, calc(100vw - 36px));
   max-width: min(390px, calc(100vw - 36px));
   z-index: 40;
   padding: 6px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface);
-  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14);
+  box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
   gap: 3px;

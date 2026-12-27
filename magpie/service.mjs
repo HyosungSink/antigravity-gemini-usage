@@ -487,7 +487,7 @@ async function sendWorkerWithRetry(req) {
 }
 
 async function queryReport({ period = "default", start = "", end = "", source = "all", device = "all", limit = 400, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, includeTraffic = false, bypassCache = false } = {}) {
-  if (settingsWritesInFlight > 0) {
+  while (settingsWritesInFlight > 0) {
     await settingsWriteChain.catch(() => {});
   }
   const selectedStart = cleanDate(start);
@@ -1088,6 +1088,9 @@ function readJsonBody(req, maxBytes = 8192) {
 }
 
 async function getSettings() {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   return sendWorkerWithRetry({ cmd: "get_settings" });
 }
 

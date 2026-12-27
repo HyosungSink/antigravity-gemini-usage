@@ -191,6 +191,8 @@ PRICES: dict[str, dict[str, float]] = {
 # Underlying model pricing aliases (preserve served model names while pricing by base model)
 PRICES["gemini-flash-worker-agy"] = dict(PRICES["gemini-4-hydrogen"])
 PRICES["gemini-pro-orchestrator-g1-pro"] = dict(PRICES["gemini-4-argon"])
+PRICES["claude-opus-4-0"] = dict(PRICES["claude-opus-4"])
+PRICES["claude-sonnet-4-0"] = dict(PRICES["claude-sonnet-4"])
 PRICES["claude-sonnet-3-7"] = dict(PRICES["claude-3-7-sonnet"])
 PRICES["claude-sonnet-3-5"] = dict(PRICES["claude-3-5-sonnet"])
 PRICES["claude-haiku-3-5"] = dict(PRICES["claude-3-5-haiku"])
@@ -243,11 +245,15 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync|drive-traffic)-.+\.tmp$")
-CACHE_VERSION = 15
+CACHE_VERSION = 16
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
 THINKING_SHORT_DECODE_MS = 1500
+BUFFERED_THINKING_DECODE_MS = 2500
+BUFFERED_THINKING_TTFT_RATIO = 0.75
+MIN_STEADY_DECODE_TOKENS = 30
+MAX_DECODE_SPEED_TPS = 2000.0
 TOOL_SHORT_DECODE_MS = 400
 MAX_TTFT_RATIO = 0.90
 QUOTA_CACHE_VERSION = 1
@@ -1093,6 +1099,10 @@ def _extract_compact_candidate(raw_line: bytes) -> tuple[Any, ...] | None:
     )
 
 
+def _is_byom_raw_model(raw: str) -> bool:
+    return bool(raw and ("/" in raw or "byom" in raw.lower()))
+
+
 def _build_records_from_candidates(
     candidates: list[tuple[Any, ...]],
     database: dict[int, dict[str, Any]],
@@ -1106,7 +1116,7 @@ def _build_records_from_candidates(
     step_slots: dict[int, list[str]] = {}
     raw_to_served_counts: dict[str, dict[str, int]] = {}
     conv_has_byom = any(
-        "/" in c[0]
+        _is_byom_raw_model(c[0])
         for c in candidates
         if not c[10] and c[0]
     )
@@ -1146,14 +1156,14 @@ def _build_records_from_candidates(
         db_model_applied = False
         if from_database and from_database.get("model"):
             db_model = from_database["model"]
-            # Preserve third-party/BYOM provider namespace (e.g. `sevenai/gemini-4-neon`),
-            # including CHECKPOINT compaction steps inside BYOM conversations, so bare DB
-            # `gen_metadata` entries never pull third-party traffic into Antigravity Gemini stats.
-            block_bare_db = ("/" in raw_model or (is_checkpoint and conv_has_byom)) and "/" not in db_model
+            # Preserve third-party/BYOM provider namespace (e.g. `sevenai/gemini-4-neon` or
+            # `MODEL_GOOGLE_GEMINI_INTERNAL_BYOM`), including CHECKPOINT compaction steps inside
+            # BYOM conversations, so bare DB `gen_metadata` entries never pull BYOM traffic into Gemini stats.
+            block_bare_db = (_is_byom_raw_model(raw_model) or (is_checkpoint and conv_has_byom)) and not _is_byom_raw_model(db_model)
             if not block_bare_db:
                 model = db_model
                 db_model_applied = True
-                if raw_model and raw_model != "checkpoint" and "/" not in raw_model:
+                if raw_model and raw_model != "checkpoint" and not _is_byom_raw_model(raw_model):
                     base_rm = EFFORT_SUFFIX.sub("", raw_model.strip().lower()).strip()
                     if base_rm:
                         counts = raw_to_served_counts.setdefault(base_rm, {})
@@ -1196,19 +1206,30 @@ def _build_records_from_candidates(
             )
             raw_decode_ms = (duration_ms - raw_ttft_ms) if (duration_ms > 0 and raw_ttft_ms > 0) else 0
             ttft_ratio = (raw_ttft_ms / duration_ms) if (duration_ms > 0 and raw_ttft_ms > 0) else 0.0
+            is_buffered_thinking = bool(
+                duration_ms > 0
+                and raw_ttft_ms > 0
+                and (has_thinking_summary or (has_token_split and thinking_tokens > answer_tokens))
+                and raw_decode_ms < BUFFERED_THINKING_DECODE_MS
+                and ttft_ratio >= BUFFERED_THINKING_TTFT_RATIO
+            )
             if not is_e2e_tool and has_tool_no_content and duration_ms > 0 and raw_ttft_ms > 0:
                 if raw_decode_ms < TOOL_SHORT_DECODE_MS or ttft_ratio > MAX_TTFT_RATIO:
                     is_e2e_tool = True
             if is_e2e_tool:
                 if duration_ms >= 100 and out > 0:
-                    speed = out / (duration_ms / 1000)
-                    speed_kind = "tool_e2e"
+                    e2e_sp = out / (duration_ms / 1000)
+                    if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                        speed = e2e_sp
+                        speed_kind = "tool_e2e"
             elif duration_ms > 0:
                 ttft_ms = raw_ttft_ms
                 if raw_ttft_ms == 0:
                     if duration_ms >= 100 and out > 0:
-                        speed = out / (duration_ms / 1000)
-                        speed_kind = "no_ttft_e2e"
+                        e2e_sp = out / (duration_ms / 1000)
+                        if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                            speed = e2e_sp
+                            speed_kind = "no_ttft_e2e"
                 else:
                     silent_thinking_split = bool(
                         has_token_split and not has_thinking_summary and thinking_tokens > 0
@@ -1218,16 +1239,27 @@ def _build_records_from_candidates(
                         raw_decode_ms < SHORT_DECODE_MS
                         or ttft_ratio > MAX_TTFT_RATIO
                         or (has_thinking_summary and raw_decode_ms < THINKING_SHORT_DECODE_MS)
+                        or is_buffered_thinking
+                        or decode_num < MIN_STEADY_DECODE_TOKENS
                         or (silent_thinking_split and answer_tokens <= 0)
                     )
                     if is_short_tail:
                         if duration_ms >= 100 and out > 0:
-                            speed = out / (duration_ms / 1000)
-                            speed_kind = "short_e2e"
+                            e2e_sp = out / (duration_ms / 1000)
+                            if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                                speed = e2e_sp
+                                speed_kind = "short_e2e"
                     elif decode_num > 0:
-                        speed = decode_num / (raw_decode_ms / 1000)
-                        speed_output = decode_num
-                        speed_kind = "decode_answer" if silent_thinking_split else "decode"
+                        cand_sp = decode_num / (raw_decode_ms / 1000)
+                        if cand_sp <= MAX_DECODE_SPEED_TPS:
+                            speed = cand_sp
+                            speed_output = decode_num
+                            speed_kind = "decode_answer" if silent_thinking_split else "decode"
+                        elif duration_ms >= 100 and out > 0:
+                            e2e_sp = out / (duration_ms / 1000)
+                            if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                                speed = e2e_sp
+                                speed_kind = "short_e2e"
         is_speed_e2e = bool(speed > 0 and speed_kind in ("tool_e2e", "short_e2e", "no_ttft_e2e"))
         response = from_database.get("response") if from_database else ""
         record = {
@@ -1414,6 +1446,7 @@ def _parse_file_incremental(
             new_cands_count = 0
             new_steps: set[int] = set()
             consumed_off = start_off
+            has_unparsed_tail = False
 
             if file_size > start_off:
                 fh.seek(start_off)
@@ -1432,11 +1465,14 @@ def _parse_file_incremental(
                                 st_idx = cand[9]
                                 if isinstance(st_idx, int):
                                     new_steps.add(st_idx)
+                    has_unparsed_tail = consumed_off < file_size
                 else:
                     raw_all_len = 0
                     last_tail = bytearray()
+                    last_raw_line = b""
                     for raw_line in fh:
                         raw_all_len += len(raw_line)
+                        last_raw_line = raw_line
                         if len(raw_line) >= 64:
                             last_tail[:] = raw_line[-64:]
                         else:
@@ -1456,12 +1492,19 @@ def _parse_file_incremental(
                     else:
                         consumed_off = 0
                         tail64 = b""
+                        stripped_last = last_raw_line.strip()
+                        if stripped_last:
+                            try:
+                                json.loads(stripped_last)
+                            except (ValueError, UnicodeDecodeError):
+                                has_unparsed_tail = True
     except OSError:
         return [], False, False, None
 
+    fully_consumed = not has_unparsed_tail
     if not cands:
         new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, []) if consumed_off > 0 else None
-        return [], True, (resumed and not prev_parsed), new_tail
+        return [], fully_consumed, (resumed and not prev_parsed), new_tail
 
     steps_to_query: set[int] = set(new_steps)
     if not resumed:
@@ -1510,12 +1553,12 @@ def _parse_file_incremental(
         db_ok = True
 
     if resumed and new_cands_count == 0 and not db_changed:
-        cacheable = _compute_cacheable(file, conversation, kind, prev_parsed, db_ok)
+        cacheable = fully_consumed and _compute_cacheable(file, conversation, kind, prev_parsed, db_ok)
         new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, prev_parsed) if consumed_off > 0 else None
         return prev_parsed, cacheable, True, new_tail
 
     parsed_list = _build_records_from_candidates(cands, db_map, conversation, agent, kind)
-    cacheable = _compute_cacheable(file, conversation, kind, parsed_list, db_ok)
+    cacheable = fully_consumed and _compute_cacheable(file, conversation, kind, parsed_list, db_ok)
     unchanged = resumed and parsed_list == prev_parsed
     eff_recs = prev_parsed if unchanged else parsed_list
     new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, eff_recs) if consumed_off > 0 else None
@@ -1664,13 +1707,16 @@ def _append_private_line(path: Path, line: str) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     fd = os.open(str(path), flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        opened_fd = fd
+        fd = -1
+        with os.fdopen(opened_fd, "w", encoding="utf-8") as handle:
             handle.write(line)
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise
     _ensure_private_file(path)
 
@@ -2355,8 +2401,13 @@ def _quota_buckets_differ(buckets_a: dict[str, Any], buckets_b: dict[str, Any]) 
         prev_b = buckets_a.get(bk)
         if prev_b is None:
             return True
-        if abs(float(bv["r"]) - float(prev_b["r"])) >= QUOTA_DELTA_MIN:
+        r_prev = float(prev_b["r"])
+        r_cur = float(bv["r"])
+        if abs(r_cur - r_prev) >= QUOTA_DELTA_MIN:
             return True
+        # At 100% idle full quota, ignore sliding reset_time drift (30m heartbeats still record periodic anchors)
+        if r_prev >= 0.9995 and r_cur >= 0.9995:
+            continue
         if _reset_time_shifted(str(prev_b.get("rt") or ""), str(bv.get("rt") or "")):
             return True
     return False
@@ -3912,13 +3963,14 @@ def _reconstruct_speed_fields(out: int, ttft: int, dur: int, th: int, an: int, s
     is_e2e = spk.endswith("_e2e")
     if is_e2e:
         sp = round(out / (dur / 1000.0), 2) if dur > 0 and out > 0 else 0.0
-        return sp, out, True
+        return (sp, out, True) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, True)
     dec = dur - ttft
     if spk == "decode_answer" and an > 0:
         sp = round(an / (dec / 1000.0), 2) if dec >= 100 else 0.0
-        return sp, an, False
+        return (sp, an, False) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, False)
     if dec >= 100 and out > 0 and dur > 0 and ttft > 0:
-        return round(out / (dec / 1000.0), 2), out, False
+        sp = round(out / (dec / 1000.0), 2)
+        return (sp, out, False) if sp <= MAX_DECODE_SPEED_TPS else (0.0, 0, False)
     return 0.0, 0, False
 
 
@@ -3953,7 +4005,7 @@ def _record_to_sync_row(r: dict[str, Any], device_id: str, device_name: str) -> 
 def _resolve_synced_model(raw_m: str, raw_model: str) -> str:
     m_clean = raw_m.strip()
     rm_clean = raw_model.strip()
-    if "/" in rm_clean and "/" not in m_clean:
+    if _is_byom_raw_model(rm_clean) and not _is_byom_raw_model(m_clean):
         return normalize_model(rm_clean)
     if not m_clean or m_clean.lower() == "unknown":
         return normalize_model(rm_clean) if (rm_clean and rm_clean.lower() != "checkpoint") else "unknown"
@@ -4927,11 +4979,29 @@ def _sync_google_drive_locked(
                         pass
                     err_kind, err_msg = _classify_gdrive_error(out, err, rc)
                     return _fail(err_kind, err_kind, err_msg)
+                # Validate downloaded peer payload BEFORE atomic swap so corrupt/truncated files never
+                # overwrite a good local cache or poison remote_files_state.
+                tmp_dl_path = Path(tmp_dl)
+                dl_size = tmp_dl_path.stat().st_size
+                if dl_size <= 0:
+                    raise ValueError(f"downloaded peer file is empty: {fname}")
+                if fname.endswith(".json"):
+                    if dl_size > 2 * 1024 * 1024:
+                        raise ValueError(f"downloaded peer manifest exceeds size limit: {fname}")
+                    manifest_obj = json.loads(tmp_dl_path.read_text(encoding="utf-8"))
+                    if not isinstance(manifest_obj, dict):
+                        raise ValueError(f"invalid peer manifest JSON object: {fname}")
+                elif fname.endswith(".jsonl.gz"):
+                    gz_text = _read_bounded_gzip_text(tmp_dl_path)
+                    for raw_ln in gz_text.splitlines():
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        if not isinstance(json.loads(ln), dict):
+                            raise ValueError(f"invalid peer JSONL entry: {fname}")
                 os.replace(tmp_dl, dest)
-                try:
-                    bytes_downloaded += dest.stat().st_size
-                except OSError:
-                    pass
+                _ensure_private_file(dest)
+                bytes_downloaded += dl_size
                 remote_files_state[fname] = {"id": rem_id, "modifiedTime": rem_mod}
                 downloaded_count += 1
                 ops_since_checkpoint += 1
@@ -5820,6 +5890,36 @@ def build_reconciliation(
                 if same_rt_window
                 else ((diff >= 0.05 and curr["r"] >= 0.95) or diff >= 0.15)
             )
+            # Suppress phantom 100% -> 100% idle resets caused by sliding reset_time when 0 calls occurred
+            if prev["r"] >= 0.9995 and curr["r"] >= 0.9995 and not _s_has(prev["ts"], curr["ts"]):
+                rt_jumped = False
+                rt_passed = False
+                rebound_is_reset = False
+            # Reject cross-device scale/offset ping-pong resets (e.g. Device A 90.91% vs Device B 100.0%
+            # with no reset_time progression while neither device actually reset on its own timeline)
+            if rebound_is_reset and not rt_jumped and not rt_passed and prev["device_id"] != curr["device_id"] and diff < 0.25:
+                curr_dev = curr["device_id"]
+                prev_dev = prev["device_id"]
+                curr_dev_already_high = False
+                for back_i in range(idx - 1, -1, -1):
+                    bp = pts[back_i]
+                    if (curr["ts"] - bp["ts"]) > 86400.0:
+                        break
+                    if bp["device_id"] == curr_dev:
+                        if bp["r"] >= curr["r"] - QUOTA_DELTA_MIN:
+                            curr_dev_already_high = True
+                        break
+                prev_dev_still_low = False
+                for fwd_i in range(idx + 1, len(pts)):
+                    fp = pts[fwd_i]
+                    if (fp["ts"] - curr["ts"]) > 7200.0:
+                        break
+                    if fp["device_id"] == prev_dev:
+                        if fp["r"] <= prev["r"] + QUOTA_DELTA_MIN:
+                            prev_dev_still_low = True
+                        break
+                if curr_dev_already_high or prev_dev_still_low:
+                    rebound_is_reset = False
             is_reset = rt_jumped or rt_passed or rebound_is_reset
             if is_reset:
                 has_mid_rt = bool(
@@ -5939,13 +6039,19 @@ def build_reconciliation(
             if abs(curr["r"] - prev["r"]) >= QUOTA_DELTA_MIN:
                 last_change_pt = curr
 
+        # Tag first snapshot of every post-reset window explicitly so step-right-angle rendering works
+        # even when the post-reset snapshot arrived in-flight or <99.95% (without altering anchor/is_clean).
+        for w_idx_tag in range(1, len(windows)):
+            if windows[w_idx_tag]["pts"]:
+                windows[w_idx_tag]["pts"][0]["is_window_start"] = True
+
         # Identify strictly zero-call in-place idle rebounds (e.g. 80.97% -> 80.39% -> 80.97%
-        # or 99.83% -> 99.56% -> 99.83% with 0 intervening calls) BEFORE Pass 1 & Pass 2 so
-        # intervals, episodes, sub_intervals, and chart points stay 100% consistent.
+        # or 99.83% -> 99.56% -> 99.83% with 0 intervening calls) and cross-device constant-offset
+        # dips BEFORE Pass 1 & Pass 2 so intervals, episodes, sub_intervals, and chart points stay 100% consistent.
         idle_jitter_ids: set[int] = set()
         for win in windows:
             w_pts = win["pts"]
-            if len(w_pts) >= 3:
+            if len(w_pts) >= 2:
                 w_in_flight = [
                     False if wp.get("is_reset_origin") else _s_quiet(wp["ts"])[1]
                     for wp in w_pts
@@ -5982,7 +6088,41 @@ def build_reconciliation(
                                 i_j = j_match
                             else:
                                 i_j += 1
+                    # Also suppress trailing cross-device constant-offset dips at zero-call boundaries
+                    # (e.g. Device A stayed at 54.55% while Device B stayed flat at 50.00% right before activity)
+                    if seg_hi > seg_lo:
+                        last_kept = w_pts[seg_lo]
+                        for k_c in range(seg_lo + 1, seg_hi + 1):
+                            cur_c = w_pts[k_c]
+                            if id(cur_c) in idle_jitter_ids:
+                                continue
+                            drop_c = last_kept["r"] - cur_c["r"]
+                            if (
+                                cur_c["device_id"] != last_kept["device_id"]
+                                and QUOTA_DELTA_MIN <= drop_c <= 0.15
+                            ):
+                                same_dev_flat = False
+                                for back_k in range(k_c - 1, -1, -1):
+                                    bp_k = w_pts[back_k]
+                                    if bp_k["device_id"] == cur_c["device_id"]:
+                                        if abs(bp_k["r"] - cur_c["r"]) < QUOTA_DELTA_MIN:
+                                            same_dev_flat = True
+                                        break
+                                if same_dev_flat:
+                                    idle_jitter_ids.add(id(cur_c))
+                                    continue
+                            last_kept = cur_c
                     seg_lo = seg_hi + 1
+
+        # Compute last_change_pt AFTER idle_jitter_ids denoising so filtered jitter dips never freeze since_last_change
+        clean_all_pts = [wp for win in windows for wp in win["pts"] if id(wp) not in idle_jitter_ids]
+        if clean_all_pts:
+            last_change_pt = clean_all_pts[0]
+            for lc_i in range(1, len(clean_all_pts)):
+                lc_prev = clean_all_pts[lc_i - 1]
+                lc_cur = clean_all_pts[lc_i]
+                if lc_cur.get("is_window_start") or abs(lc_cur["r"] - lc_prev["r"]) >= QUOTA_DELTA_MIN:
+                    last_change_pt = lc_cur
 
         # Pass 1: Build raw snapshot-to-snapshot intervals on denoised windows, lifting `plateau_anchor`
         # back up after genuine upward rebounds so Pass 1 never gets pinned at a transient dip low.
@@ -6615,7 +6755,7 @@ def build_reconciliation(
         chart_pts_src: list[dict[str, Any]] = []
         n_raw_cp = len(raw_chart_pts)
         for ci, cp in enumerate(raw_chart_pts):
-            if ci == 0 or ci == n_raw_cp - 1 or cp.get("is_reset_origin"):
+            if ci == 0 or ci == n_raw_cp - 1 or cp.get("is_reset_origin") or cp.get("is_window_start"):
                 chart_pts_src.append(cp)
                 continue
             prev_cp = raw_chart_pts[ci - 1]
@@ -6633,6 +6773,7 @@ def build_reconciliation(
                 and abs(cost_n - cost_c) < 1e-4
                 and anc_c == anc_p == anc_n
                 and not next_cp.get("is_reset_origin")
+                and not next_cp.get("is_window_start")
             )
             if is_flat_mid:
                 continue
@@ -6642,7 +6783,14 @@ def build_reconciliation(
             sampled_pts: list[dict[str, Any]] = []
             for i, p in enumerate(chart_pts_src):
                 anc = pt_anchor_by_id.get(id(p), "active")
-                if i == 0 or i == len(chart_pts_src) - 1 or abs(p["r"] - chart_pts_src[i - 1]["r"]) >= QUOTA_DELTA_MIN or anc in ("confirmed", "quiet", "reset") or i % step == 0:
+                if (
+                    i == 0
+                    or i == len(chart_pts_src) - 1
+                    or p.get("is_window_start")
+                    or abs(p["r"] - chart_pts_src[i - 1]["r"]) >= QUOTA_DELTA_MIN
+                    or anc in ("confirmed", "quiet", "reset")
+                    or i % step == 0
+                ):
                     sampled_pts.append(p)
             chart_pts = sampled_pts[-300:]
         else:
@@ -6776,6 +6924,7 @@ def build_reconciliation(
                 ]
                 for p in chart_pts
             ],
+            "reset_ts_ms": [round(p["ts"] * 1000) for p in chart_pts if p.get("is_window_start")],
             "cost_curve": cost_curve,
             "window_starts": [round(win["pts"][0]["r"] * 100, 2) for win in windows],
             "quiet_spans": quiet_spans,
@@ -7172,6 +7321,7 @@ class UsageStore:
         dirty: list[tuple[str, list[int], Path, str, str, str]] = []
         records: list[dict[str, Any]] = []
         errors = 0
+        cache_changed = False
 
         for file, conversation, agent, kind in files:
             key = _relative_transcript_cache_key(file)
@@ -7194,7 +7344,6 @@ class UsageStore:
             else:
                 dirty.append((key, sig, file, conversation, agent, kind))
 
-        cache_changed = False
         sig_only_changed = False
         records_changed = False
         stale_keys = [key for key in self._entries if key not in seen_keys]
@@ -7851,7 +8000,7 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
 
 
 def finish(totals: dict[str, Any], total_tokens_for_share: int | None = None) -> dict[str, Any]:
-    denominator = totals["input"] + totals["cache_read"]
+    denominator = totals["input"] + totals["cache_read"] + totals.get("cache_write", 0)
     speed_count = totals.get("_speed_count", 0)
     decode_ms = totals.get("_decode_ms", 0)
     ttft_count = totals.get("_ttft_count", 0)
@@ -7959,7 +8108,7 @@ def _build_series(
             if dur and dur > 0:
                 slot[10] += float(dur)
                 slot[11] += 1
-            ch_den = inp + cr
+            ch_den = inp + cr + cw
             if ch_den > 0:
                 slot[12] += cr
                 slot[13] += ch_den
@@ -8013,7 +8162,7 @@ def _build_series(
         append_tf(int(tf) if tf and tf > 0 else 0)
         dur = rec.get("duration_ms", 0)
         append_dur(int(dur) if dur and dur > 0 else 0)
-        ch_den = inp + cr
+        ch_den = inp + cr + cw
         append_ch(round(cr * 10_000 / ch_den) if ch_den > 0 else -1)
 
     return {
@@ -8195,7 +8344,7 @@ def _finish_acc(
     extra_val: str = "",
     total_tokens_for_share: int | None = None,
 ) -> dict[str, Any]:
-    denominator = acc.input + acc.cache_read
+    denominator = acc.input + acc.cache_read + acc.cache_write
     out: dict[str, Any] = {}
     if extra_key is not None:
         out[extra_key] = extra_val
@@ -8376,7 +8525,7 @@ def _finalize_aggregate(
             if dur and dur > 0:
                 slot[10] += float(dur)
                 slot[11] += 1
-            ch_den = inp + cr
+            ch_den = inp + cr + cw
             if ch_den > 0:
                 slot[12] += cr
                 slot[13] += ch_den
@@ -8977,7 +9126,7 @@ def run_worker() -> int:
                     )
                     resp = {"id": req_id, "ok": True, "data": payload}
             except Exception as exc:
-                resp = {"id": req_id, "ok": False, "error": str(exc)}
+                resp = {"id": req_id, "ok": False, "error": _safe_error_text(exc)}
             try:
                 out_line = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             except ValueError:

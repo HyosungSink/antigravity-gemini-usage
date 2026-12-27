@@ -38,7 +38,7 @@ async function boot() {
     return;
   }
 
-  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.2" }, {});
+  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.5" }, {});
   let receivedInput = false;
   let receivedResult = false;
   const bootStart = performance.now();
@@ -185,6 +185,9 @@ async function boot() {
     const elapsed = Math.max(1, Math.round(performance.now() - bootStart));
     if (result && result.structuredContent && result.structuredContent.totals) {
       dashboard.setData(result.structuredContent, elapsed);
+      // Silently hydrate full local details (real conversation UUIDs) via app-only `get_usage_data`
+      // without flashing the skeleton; hits the server's micro-cache in <2ms.
+      void dashboard.refresh({ silent: true, keepScroll: true, ignoreAutoOff: true });
       return;
     }
     // Fallback if trajectory result omitted structuredContent (e.g. >1 MiB)

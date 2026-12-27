@@ -72,10 +72,14 @@ function sanitizeShowStructuredContent(data) {
     };
   }
   if (out.quota && typeof out.quota === "object") {
-    out.quota = {
+    const cleanQuota = {
       ...out.quota,
       message: sanitizeMsgPaths(out.quota.message || ""),
     };
+    if (typeof cleanQuota.local_message === "string") {
+      cleanQuota.local_message = sanitizeMsgPaths(cleanQuota.local_message);
+    }
+    out.quota = cleanQuota;
   }
   return out;
 }
@@ -524,7 +528,7 @@ async function sendWorkerWithRetry(req) {
 }
 
 async function queryUsage({ period = "default", start = "", end = "", source = "all", device = "all", limit = 250, offset = 0, model = "", q = "", ensurePageFit = false, includeReconcile = false, includeTraffic = false, bypassCache = false } = {}) {
-  if (settingsWritesInFlight > 0) {
+  while (settingsWritesInFlight > 0) {
     await settingsWriteChain.catch(() => {});
   }
   const selectedStart = cleanDate(start);
@@ -920,7 +924,7 @@ function loadAppHtml() {
     cachedHtmlMtime = st.mtimeMs;
     return cachedHtml;
   } catch (err) {
-    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Antigravity Gemini 用量</title></head><body style="font-family:system-ui;padding:24px">UI asset missing: ${escHtml(err?.message || err)}</body></html>`;
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Antigravity Gemini 用量</title></head><body style="font-family:system-ui;padding:24px">UI asset missing: ${escHtml(sanitizeMsgPaths(String(err?.message || err)))}</body></html>`;
   }
 }
 
@@ -1241,7 +1245,7 @@ async function handle(message) {
     send(result(message.id, {
       protocolVersion: "2025-06-18",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: SERVER_NAME, version: "1.1.2" },
+      serverInfo: { name: SERVER_NAME, version: "1.1.5" },
     }));
     return;
   }
@@ -1443,7 +1447,7 @@ async function handle(message) {
     } catch (err) {
       send(result(message.id, {
         isError: true,
-        content: [{ type: "text", text: String(err?.message || err) }],
+        content: [{ type: "text", text: sanitizeMsgPaths(String(err?.message || err)) }],
       }));
     }
     return;

@@ -5910,6 +5910,250 @@ try {
                         os.environ[k] = v
                 module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
 
+    def test_v115_audit_regressions(self) -> None:
+        """Regressions for v1.1.5 audit: multi-device quota denoising, step-reset flag, buffered-thinking guard, legacy cache migration, partial-line cacheable, BYOM, cache_hit, peer download validation, MCP/UI guards."""
+        base_ts = 1_798_100_000.0
+
+        def _snap(off_s: float, dev: str, devn: str, bk: str, r: float, rt: str = "") -> dict[str, object]:
+            ts = base_ts + off_s
+            g, _, w = bk.partition(":")
+            return {
+                "v": 1,
+                "ts": ts,
+                "iso": datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds"),
+                "device_id": dev,
+                "device_name": devn,
+                "buckets": {bk: {"g": g, "w": w, "r": r, "rt": rt}},
+            }
+
+        # 1) Multi-device ping-pong (Mac 90.91% vs Sink-Air 100%, rt="") must produce 0 resets & 0 unaccounted drops
+        ping_local = [
+            _snap(0, "dev-mac", "Mac", "claude_gpt:5h", 1.0, ""),
+            _snap(300, "dev-mac", "Mac", "claude_gpt:5h", 0.9091, ""),
+            _snap(600, "dev-mac", "Mac", "claude_gpt:5h", 0.9091, ""),
+            _snap(900, "dev-mac", "Mac", "claude_gpt:5h", 0.9091, ""),
+            _snap(1500, "dev-mac", "Mac", "claude_gpt:5h", 1.0, ""),
+        ]
+        ping_peer = [
+            _snap(60, "dev-air", "Sink-Air", "claude_gpt:5h", 1.0, ""),
+            _snap(360, "dev-air", "Sink-Air", "claude_gpt:5h", 1.0, ""),
+            _snap(660, "dev-air", "Sink-Air", "claude_gpt:5h", 1.0, ""),
+            _snap(960, "dev-air", "Sink-Air", "claude_gpt:5h", 1.0, ""),
+        ]
+        rec_ping = module.build_reconciliation(
+            [],
+            ping_local,
+            ping_peer,
+            None,
+            "dev-mac",
+            "Mac",
+            settle_sec=300,
+        )
+        s_ping = rec_ping["series"][0]
+        self.assertEqual(s_ping["reset_count"], 0, f"Cross-device ping-pong must not emit resets: {s_ping['episodes']}")
+        self.assertEqual(s_ping["unaccounted_count"], 0, f"Cross-device ping-pong must not emit unaccounted drops: {s_ping['episodes']}")
+        # since_last_change must remain anchored at base_ts (not shifted to filtered jitter dip)
+        self.assertAlmostEqual(s_ping["since_last_change"]["since_ts"], base_ts, places=1)
+
+        # 2) Trailing cross-device constant-offset dip right before real calls is denoised, while genuine same-device drop survives
+        t_act = base_ts + 2000.0
+        off_local = [
+            _snap(0, "dev-mac", "Mac", "claude_gpt:weekly", 0.5455, "2026-12-31T05:28:00Z"),
+            _snap(300, "dev-mac", "Mac", "claude_gpt:weekly", 0.5455, "2026-12-31T05:28:00Z"),
+            _snap(1900, "dev-mac", "Mac", "claude_gpt:weekly", 0.5455, "2026-12-31T05:28:00Z"),
+            _snap(2500, "dev-mac", "Mac", "claude_gpt:weekly", 0.3000, "2026-12-31T05:28:00Z"),
+            _snap(4000, "dev-mac", "Mac", "claude_gpt:weekly", 0.2000, "2026-12-31T05:28:00Z"),  # Genuine same-device unaccounted drop (-10%)
+        ]
+        off_peer = [
+            _snap(60, "dev-air", "Sink-Air", "claude_gpt:weekly", 0.5000, "2026-12-31T05:28:00Z"),
+            _snap(360, "dev-air", "Sink-Air", "claude_gpt:weekly", 0.5000, "2026-12-31T05:28:00Z"),
+            _snap(1904, "dev-air", "Sink-Air", "claude_gpt:weekly", 0.5000, "2026-12-31T05:28:00Z"),
+        ]
+        call_rec = {
+            "ts": t_act,
+            "time": datetime.fromtimestamp(t_act).astimezone(),
+            "day": "2026-12-25",
+            "model": "claude-opus-5-5",
+            "input": 1000,
+            "output": 500,
+            "cache_read": 0,
+            "cache_write": 0,
+            "cost": 0.05,
+            "duration_ms": 2000,
+            "device_id": "dev-mac",
+            "device_name": "Mac",
+        }
+        rec_off = module.build_reconciliation(
+            [call_rec],
+            off_local,
+            off_peer,
+            None,
+            "dev-mac",
+            "Mac",
+            settle_sec=300,
+        )
+        s_off = rec_off["series"][0]
+        unacc_eps = [e for e in s_off["episodes"] if e.get("calibration") == "unaccounted"]
+        self.assertEqual(len(unacc_eps), 1, f"Only the genuine same-device drop should remain unaccounted: {s_off['episodes']}")
+        self.assertAlmostEqual(unacc_eps[0]["drop_pct"], 10.0, places=1)
+
+        # 3) Sliding reset_time at 100% idle ignored in _quota_buckets_differ & emits 0 phantom resets
+        b_full_a = {"gemini:5h": {"g": "Gemini", "w": "5h", "r": 1.0, "rt": "2026-12-25T10:00:00Z"}}
+        b_full_b = {"gemini:5h": {"g": "Gemini", "w": "5h", "r": 1.0, "rt": "2026-12-25T12:30:00Z"}}
+        self.assertFalse(module._quota_buckets_differ(b_full_a, b_full_b))
+        rec_full = module.build_reconciliation(
+            [],
+            [
+                _snap(0, "dev-mac", "Mac", "gemini:5h", 1.0, "2026-12-25T10:00:00Z"),
+                _snap(1800, "dev-mac", "Mac", "gemini:5h", 1.0, "2026-12-25T12:30:00Z"),
+            ],
+            [],
+            None,
+            "dev-mac",
+            "Mac",
+        )
+        self.assertEqual(rec_full["series"][0]["reset_count"], 0)
+
+        # 4) Step-right-angle reset_ts_ms includes post-reset first snapshot even when r<99.95% (anchor != "reset")
+        rec_step = module.build_reconciliation(
+            [],
+            [
+                _snap(0, "dev-mac", "Mac", "gemini:5h", 0.30, ""),
+                _snap(60, "dev-mac", "Mac", "gemini:5h", 0.9990, ""),
+            ],
+            [],
+            None,
+            "dev-mac",
+            "Mac",
+        )
+        s_step = rec_step["series"][0]
+        pts_step = s_step["points"]
+        self.assertEqual(len(pts_step), 2)
+        self.assertEqual(len(pts_step[0]), 5)
+        self.assertIn(pts_step[1][0], s_step["reset_ts_ms"], "Post-reset window start must appear in reset_ts_ms even when r<0.9995")
+        self.assertNotEqual(pts_step[1][3], "reset", "Calibration anchor must stay decoupled from visual reset-step flag")
+
+        # 5) Buffered-thinking spikes & ultra-short (<30 tok) excluded from steady decode speed; normal Gemini stays decode
+        at0 = datetime.fromtimestamp(base_ts, tz=timezone.utc)
+        cands = [
+            # Buffered thinking spike (Hydrogen: 1864 out, 1454 th, 410 an, ttft=11485, dur=13206 -> dec=1721, ratio=0.87)
+            ("gemini-4-hydrogen-tiered-high", 2000, 1864, 50000, 0, True, False, True, at0, 1, False),
+            # Tiny output (<30 tok) downgraded to short_e2e
+            ("gemini-4-hydrogen-tiered-high", 2000, 18, 50000, 0, False, False, True, at0 + timedelta(seconds=30), 2, False),
+            # Normal steady-state Gemini decode (800 out, ttft=2000, dur=5000 -> dec=3000, 266.7 tok/s)
+            ("gemini-4-hydrogen-tiered-high", 2000, 800, 50000, 0, True, False, True, at0 + timedelta(seconds=60), 3, False),
+            # BYOM internal model (must preserve BYOM and block bare DB model override)
+            ("MODEL_GOOGLE_GEMINI_INTERNAL_BYOM", 1000, 200, 0, 0, False, False, True, at0 + timedelta(seconds=90), 4, False),
+        ]
+        db_info = {
+            1: {"time": at0, "input": 2000, "output": 1864, "cache_read": 50000, "thinking_tokens": 1454, "answer_tokens": 410,
+                "first": at0 + timedelta(milliseconds=11485), "end": at0 + timedelta(milliseconds=13206), "model": "gemini-4-hydrogen"},
+            2: {"time": at0 + timedelta(seconds=30), "input": 2000, "output": 18, "cache_read": 50000, "thinking_tokens": 0, "answer_tokens": 18,
+                "first": at0 + timedelta(seconds=31), "end": at0 + timedelta(seconds=33), "model": "gemini-4-hydrogen"},
+            3: {"time": at0 + timedelta(seconds=60), "input": 2000, "output": 800, "cache_read": 50000, "thinking_tokens": 200, "answer_tokens": 600,
+                "first": at0 + timedelta(seconds=62), "end": at0 + timedelta(seconds=65), "model": "gemini-4-hydrogen"},
+            4: {"time": at0 + timedelta(seconds=90), "input": 1000, "output": 200, "cache_read": 0, "thinking_tokens": 0, "answer_tokens": 200,
+                "first": at0 + timedelta(seconds=91), "end": at0 + timedelta(seconds=93), "model": "gemini-4-neon"},
+        }
+        built = module._build_records_from_candidates(cands, db_info, "conv-v115", "Antigravity", "app")
+        by_step = {r["step"]: r for r in built}
+        self.assertEqual(by_step[1]["speed_kind"], "short_e2e")
+        self.assertTrue(by_step[1]["speed_e2e"])
+        self.assertEqual(by_step[2]["speed_kind"], "short_e2e")
+        self.assertTrue(by_step[2]["speed_e2e"])
+        self.assertEqual(by_step[3]["speed_kind"], "decode")
+        self.assertAlmostEqual(by_step[3]["speed"], 800 / 3.0, places=1)
+        self.assertIn("byom", by_step[4]["model"].lower(), "BYOM model must not be overwritten by bare DB model")
+        self.assertIn("byom", module._resolve_synced_model("gemini-4-neon", "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM").lower())
+
+        # 6) cache_hit denominator includes cache_write & claude-4-0 pricing aliases exist
+        self.assertIn("claude-opus-4-0", module.PRICES)
+        self.assertIn("claude-sonnet-4-0", module.PRICES)
+        fin = module.finish({
+            "requests": 1, "input": 100, "output": 50, "cache_read": 300, "cache_write": 600,
+            "tokens": 1050, "cost": 0.01, "cost_known": 1,
+        })
+        self.assertAlmostEqual(fin["cache_hit"], 0.3, places=4)
+        agg_ch = module.aggregate([{
+            "time": at0, "ts": at0.timestamp(), "day": at0.date().isoformat(),
+            "agent": "Antigravity", "kind": "app", "conversation": "c-ch", "step": 1,
+            "model": "claude-opus-4-0", "raw_model": "claude-opus-4-0", "effort": "",
+            "input": 100, "output": 50, "thinking_tokens": 0, "answer_tokens": 50,
+            "cache_read": 300, "cache_write": 600, "cost": 0.01,
+            "ttft_ms": 0, "duration_ms": 0, "speed": 0.0, "speed_output": 0, "speed_kind": "", "speed_e2e": False,
+        }], "all", "all")
+        self.assertAlmostEqual(agg_ch["totals"]["cache_hit"], 0.3, places=4)
+        self.assertEqual(agg_ch["series"]["ch"][0], 3000)
+
+        # 7) Incremental parser marks unparsed trailing partial line as cacheable=False & legacy cache-key migration persists
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            partial_file = root / "transcript_full.jsonl"
+            line1 = json.dumps({
+                "timestamp": "2026-12-25T10:00:00Z",
+                "stepIndex": 1,
+                "model": "gemini-4-neon",
+                "usage": {"inputTokens": 100, "outputTokens": 50},
+            })
+            partial_file.write_text(line1 + '\n{"timestamp":"2026-12-25T10:00:05Z","partial":true', encoding="utf-8")
+            _recs_p, cacheable_p, _, _ = module._parse_file_incremental(partial_file, "conv-part", "Antigravity", "app", None, None)
+            self.assertFalse(cacheable_p, "File with unparsed trailing partial line must return cacheable=False")
+
+            # Legacy absolute-path cache-key migration must set cache_changed=True and persist relative key
+            old_env = {k: os.environ.get(k) for k in ("ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_BRAIN_ROOT")}
+            try:
+                cache_dir = root / "cache"
+                brain_dir = root / "brain"
+                conv_dir = brain_dir / "conv-mig" / ".system_generated" / "logs"
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                tf = conv_dir / "transcript_full.jsonl"
+                tf.write_text(line1 + "\n", encoding="utf-8")
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(brain_dir)
+                sig_tf = module._file_signature(tf, "conv-mig", "app")
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cpath = cache_dir / f"records-cache-v{module.CACHE_VERSION}.json"
+                cpath.write_text(json.dumps({
+                    "version": module.CACHE_VERSION,
+                    "files": {str(tf): {"s": sig_tf, "a": "Antigravity", "k": "app", "c": "conv-mig", "r": []}},
+                }), encoding="utf-8")
+                st_mig = module.UsageStore(async_save=False)
+                orig_tf_fn = module.transcript_files
+                module.transcript_files = lambda: [(tf, "conv-mig", "Antigravity", "app")]  # type: ignore[assignment]
+                try:
+                    st_mig.load()
+                    st_mig.flush_disk_cache()
+                finally:
+                    module.transcript_files = orig_tf_fn  # type: ignore[assignment]
+                persisted = json.loads(cpath.read_text(encoding="utf-8"))
+                self.assertNotIn(str(tf), persisted["files"])
+                self.assertIn(module._relative_transcript_cache_key(tf), persisted["files"])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 8) MCP, Magpie service, and UI v1.1.5 structural invariants
+        mcp_src = (ROOT / "scripts" / "gemini_usage_mcp.mjs").read_text(encoding="utf-8")
+        svc_src = (ROOT / "magpie" / "service.mjs").read_text(encoding="utf-8")
+        entry_src = (ROOT / "ui" / "mcp-entry.js").read_text(encoding="utf-8")
+        dash_src = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
+        css_src = (ROOT / "ui" / "dashboard.css").read_text(encoding="utf-8")
+        self.assertIn("cleanQuota.local_message", mcp_src)
+        self.assertIn("while (settingsWritesInFlight > 0)", mcp_src)
+        self.assertIn('version: "1.1.5"', mcp_src)
+        self.assertIn("while (settingsWritesInFlight > 0)", svc_src)
+        self.assertIn('version: "1.1.5"', entry_src)
+        self.assertIn("ignoreAutoOff: true", entry_src)
+        self.assertIn("isResetStepPt", dash_src)
+        self.assertIn("hasOpenDevDropdown", dash_src)
+        self.assertIn("onWindowPointerDown", dash_src)
+        self.assertIn("epBoxes.find((b) => hoverX >= b.x0 && hoverX <= b.x1)", dash_src)
+        self.assertIn("min-width: min(280px, calc(100vw - 36px))", css_src)
+        self.assertIn("box-shadow: var(--shadow-pop)", css_src)
+
 
 if __name__ == "__main__":
     unittest.main()
