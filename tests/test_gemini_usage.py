@@ -6466,6 +6466,212 @@ try {
         )
         self.assertEqual(res_san.returncode, 0, res_san.stderr or res_san.stdout)
 
+    def test_v118_non_done_error_canceled_speed_excluded(self) -> None:
+        """Non-DONE (ERROR/CANCELED) calls must count tokens & cost normally but tag speed as error_e2e and exclude it from steady speed stats."""
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".gemini" / "antigravity"
+            conv_id = "v118-error-speed"
+            jf = root / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            jf.parent.mkdir(parents=True)
+            t0 = 1_798_300_000
+
+            def vi(val: int) -> bytes:
+                out = bytearray()
+                while True:
+                    b = val & 0x7F
+                    val >>= 7
+                    if val:
+                        out.append(b | 0x80)
+                    else:
+                        out.append(b)
+                        return bytes(out)
+
+            def fb(field: int, payload: bytes) -> bytes:
+                return vi((field << 3) | 2) + vi(len(payload)) + payload
+
+            def fv(field: int, val: int) -> bytes:
+                return vi(field << 3) + vi(val)
+
+            def ts_msg(sec: int, ns: int = 0) -> bytes:
+                return fv(1, sec) + (fv(2, ns) if ns else b"")
+
+            def step_blob(created, first, ended, inp, out, cr, resp_id, gen_idx, think_tok, ans_tok):
+                usage = (
+                    fv(2, inp)
+                    + fv(3, out)
+                    + fv(5, cr)
+                    + fv(9, think_tok)
+                    + fv(10, ans_tok)
+                    + fb(11, resp_id.encode("utf-8"))
+                )
+                return (
+                    fb(1, ts_msg(*created))
+                    + (fb(6, ts_msg(*first)) if first else b"")
+                    + (fb(7, ts_msg(*ended)) if ended else b"")
+                    + fb(9, usage)
+                    + fb(20, fv(3, gen_idx))
+                )
+
+            entries = [
+                # 1. Normal DONE request: 1200 out / 4s decode = 300 tok/s
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": datetime.fromtimestamp(t0, timezone.utc).isoformat(),
+                    "model": "gemini-4-helium-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 10000,
+                    "output_tokens": 1200,
+                    "thinking": "streamed summary",
+                    "content": "clean answer",
+                },
+                # 2. ERROR hung timeout: 248 thinking tok, ttft=20s, dur=220s -> would be 1.24 tok/s if included!
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "ERROR",
+                    "error_code": 2,
+                    "created_at": datetime.fromtimestamp(t0 + 60, timezone.utc).isoformat(),
+                    "model": "gemini-4-helium-xhigh",
+                    "input_tokens": 2000,
+                    "cache_read_tokens": 20000,
+                    "output_tokens": 248,
+                    "thinking": "hung thinking before stream drop",
+                },
+                # 3. CANCELED mid-stream: 800 out, ttft=10s, dur=60s -> excluded as error_e2e
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "CANCELED",
+                    "created_at": datetime.fromtimestamp(t0 + 360, timezone.utc).isoformat(),
+                    "model": "gemini-4-helium-xhigh",
+                    "input_tokens": 1500,
+                    "cache_read_tokens": 15000,
+                    "output_tokens": 800,
+                    "thinking": "partial summary",
+                    "content": "partial reply",
+                },
+                # 4. Omitted status (legacy/compat): 600 out / 2s decode = 300 tok/s -> still counted normally
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": datetime.fromtimestamp(t0 + 480, timezone.utc).isoformat(),
+                    "model": "gemini-4-helium-xhigh",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 600,
+                    "thinking": "legacy summary",
+                    "content": "legacy reply",
+                },
+                # 5. ERROR on pure tool call: still error_e2e, ttft_ms=0
+                {
+                    "step_index": 5,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "ERROR",
+                    "error_code": 4,
+                    "created_at": datetime.fromtimestamp(t0 + 600, timezone.utc).isoformat(),
+                    "model": "gemini-4-helium-xhigh",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 5000,
+                    "output_tokens": 100,
+                    "tool_calls": [{"name": "read_file"}],
+                },
+            ]
+            jf.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+
+            db = root / "conversations" / f"{conv_id}.db"
+            db.parent.mkdir(parents=True)
+            con = sqlite3.connect(db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+            con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
+            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (fb(1, fb(19, b"gemini-4-helium")),))
+            con.execute("INSERT INTO steps VALUES (1, 15, ?)", (step_blob((t0, 0), (t0 + 5, 0), (t0 + 9, 0), 1000, 1200, 10000, "e-1", 0, 400, 800),))
+            con.execute("INSERT INTO steps VALUES (2, 15, ?)", (step_blob((t0 + 60, 0), (t0 + 80, 0), (t0 + 280, 0), 2000, 248, 20000, "e-2", 0, 248, 0),))
+            con.execute("INSERT INTO steps VALUES (3, 15, ?)", (step_blob((t0 + 360, 0), (t0 + 370, 0), (t0 + 420, 0), 1500, 800, 15000, "e-3", 0, 200, 600),))
+            con.execute("INSERT INTO steps VALUES (4, 15, ?)", (step_blob((t0 + 480, 0), (t0 + 483, 0), (t0 + 485, 0), 500, 600, 5000, "e-4", 0, 200, 400),))
+            con.execute("INSERT INTO steps VALUES (5, 15, ?)", (step_blob((t0 + 600, 0), (t0 + 610, 0), (t0 + 700, 0), 500, 100, 5000, "e-5", 0, 0, 100),))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            for suf in ("-wal", "-shm"):
+                p = Path(f"{db}{suf}")
+                if p.exists():
+                    p.unlink()
+
+            recs, cacheable = module._parse_file_checked(jf, conv_id, "Antigravity", "app")
+            self.assertTrue(cacheable)
+            recs.sort(key=lambda r: r["step"])
+            self.assertEqual(len(recs), 5)
+
+            # Step 1 (DONE) & Step 4 (omitted status) remain steady decode @ 300 tok/s
+            self.assertEqual(recs[0]["speed_kind"], "decode")
+            self.assertFalse(recs[0]["speed_e2e"])
+            self.assertAlmostEqual(recs[0]["speed"], 300.0, places=1)
+            self.assertEqual(recs[3]["speed_kind"], "decode")
+            self.assertFalse(recs[3]["speed_e2e"])
+            self.assertAlmostEqual(recs[3]["speed"], 300.0, places=1)
+
+            # Steps 2, 3, 5 (ERROR / CANCELED) are error_e2e, speed_e2e=True, tokens & cost preserved
+            for idx, exp_ttft, exp_sp in [(1, 20000, 248 / 220.0), (2, 10000, 800 / 60.0), (4, 0, 100 / 100.0)]:
+                r = recs[idx]
+                self.assertEqual(r["speed_kind"], "error_e2e")
+                self.assertTrue(r["speed_e2e"])
+                self.assertEqual(r["ttft_ms"], exp_ttft)
+                self.assertAlmostEqual(r["speed"], exp_sp, places=2)
+                self.assertGreater(r["cost"], 0.0)
+
+            # Aggregate & aggregate_indexed both exclude all 3 error_e2e calls from avg_speed & series, keep all tokens/cost
+            agg = module.aggregate(recs, "all", "all")
+            self.assertEqual(agg["totals"]["requests"], 5)
+            self.assertEqual(agg["totals"]["output"], 1200 + 248 + 800 + 600 + 100)
+            self.assertAlmostEqual(agg["totals"]["avg_speed"], 300.0, places=1)
+            self.assertEqual(agg["totals"]["speed_count"], 2)
+            self.assertEqual(agg["totals"]["speed_e2e_excluded"], 3)
+            self.assertEqual(agg["totals"]["speed_error_excluded"], 3)
+            self.assertEqual(agg["totals"]["speed_tool_excluded"], 0)
+            self.assertEqual(agg["totals"]["speed_short_excluded"], 0)
+            self.assertEqual(agg["series"]["sp"], [300, 0, 0, 300, 0])
+
+            now_dt = datetime.fromtimestamp(t0 + 900, timezone.utc).astimezone()
+            agg_idx = module.aggregate_indexed(recs, [r["ts"] for r in recs], None, {}, now_dt, "all", "all")
+            self.assertAlmostEqual(agg_idx["totals"]["avg_speed"], 300.0, places=1)
+            self.assertEqual(agg_idx["totals"]["speed_error_excluded"], 3)
+            self.assertEqual(agg_idx["totals"]["speed_e2e_excluded"], 3)
+            self.assertEqual(agg_idx["models"][0]["speed_error_excluded"], 3)
+            self.assertAlmostEqual(agg_idx["models"][0]["avg_speed"], 300.0, places=1)
+
+            # Disk cache roundtrip preserves error_e2e identically
+            packed = module._serialize_records_compact([1, 2, 3, 4, 5, 6], "Antigravity", "app", conv_id, recs)
+            _, unpacked = module._deserialize_entry_compact(packed)
+            agg_cached = module.aggregate(unpacked, "all", "all")
+            self.assertAlmostEqual(agg_cached["totals"]["avg_speed"], 300.0, places=1)
+            self.assertEqual(agg_cached["totals"]["speed_error_excluded"], 3)
+
+            # Drive sync v2 columnar shard roundtrip preserves error_e2e identically
+            raw_v2 = module._encode_usage_shard_v2(recs, "dev-a", "Dev A")
+            decoded_v2 = module._decode_usage_shard_v2(json.loads(raw_v2.decode("utf-8")), "dev-a", "Dev A")
+            decoded_v2.sort(key=lambda r: r["step"])
+            self.assertEqual([r["speed_kind"] for r in decoded_v2], ["decode", "error_e2e", "error_e2e", "decode", "error_e2e"])
+            self.assertEqual([r["speed_e2e"] for r in decoded_v2], [False, True, True, False, True])
+            agg_sync = module.aggregate(decoded_v2, "all", "all")
+            self.assertAlmostEqual(agg_sync["totals"]["avg_speed"], 300.0, places=1)
+            self.assertEqual(agg_sync["totals"]["speed_error_excluded"], 3)
+
+            # Markdown footnote & dashboard UI wiring
+            md = module.markdown(agg, 1, 0, 0)
+            self.assertIn("异常/中断 3", md)
+            dash_src = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
+            self.assertIn('speedKind === "error_e2e"', dash_src)
+            self.assertIn("speed_error_excluded", dash_src)
+
 
 if __name__ == "__main__":
     unittest.main()

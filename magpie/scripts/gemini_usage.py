@@ -246,7 +246,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync|drive-traffic)-.+\.tmp$")
-CACHE_VERSION = 16
+CACHE_VERSION = 17
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -1085,6 +1085,9 @@ def _extract_compact_candidate(raw_line: bytes) -> tuple[Any, ...] | None:
     out = number(item.get("output_tokens"))
     cr = number(item.get("cache_read_tokens", item.get("cache_read", 0)))
     cw = number(item.get("cache_write_tokens", item.get("cache_write", 0)))
+    raw_status = item.get("status")
+    status_upper = raw_status.strip().upper() if isinstance(raw_status, str) else ""
+    is_non_done = bool(status_upper and status_upper not in ("DONE", "COMPLETED", "OK", "SUCCESS"))
     return (
         raw_model,
         inp,
@@ -1097,6 +1100,7 @@ def _extract_compact_candidate(raw_line: bytes) -> tuple[Any, ...] | None:
         at,
         step,
         is_checkpoint,
+        is_non_done,
     )
 
 
@@ -1121,19 +1125,21 @@ def _build_records_from_candidates(
         for c in candidates
         if not c[10] and c[0]
     )
-    for (
-        raw_model_in,
-        inp,
-        out,
-        cache_read,
-        cache_write,
-        has_thinking_summary,
-        has_tool_calls,
-        has_content,
-        at,
-        step,
-        is_checkpoint,
-    ) in candidates:
+    for cand in candidates:
+        (
+            raw_model_in,
+            inp,
+            out,
+            cache_read,
+            cache_write,
+            has_thinking_summary,
+            has_tool_calls,
+            has_content,
+            at,
+            step,
+            is_checkpoint,
+        ) = cand[:11]
+        is_non_done = bool(cand[11]) if len(cand) > 11 else False
         raw_model = raw_model_in
         if not raw_model and is_checkpoint:
             raw_model = "checkpoint"
@@ -1217,7 +1223,15 @@ def _build_records_from_candidates(
             if not is_e2e_tool and has_tool_no_content and duration_ms > 0 and raw_ttft_ms > 0:
                 if raw_decode_ms < TOOL_SHORT_DECODE_MS or ttft_ratio > MAX_TTFT_RATIO:
                     is_e2e_tool = True
-            if is_e2e_tool:
+            if is_non_done:
+                if duration_ms > 0:
+                    ttft_ms = 0 if is_e2e_tool else raw_ttft_ms
+                    if duration_ms >= 100 and out > 0:
+                        e2e_sp = out / (duration_ms / 1000)
+                        if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                            speed = e2e_sp
+                            speed_kind = "error_e2e"
+            elif is_e2e_tool:
                 if duration_ms >= 100 and out > 0:
                     e2e_sp = out / (duration_ms / 1000)
                     if e2e_sp <= MAX_DECODE_SPEED_TPS:
@@ -1261,7 +1275,7 @@ def _build_records_from_candidates(
                             if e2e_sp <= MAX_DECODE_SPEED_TPS:
                                 speed = e2e_sp
                                 speed_kind = "short_e2e"
-        is_speed_e2e = bool(speed > 0 and speed_kind in ("tool_e2e", "short_e2e", "no_ttft_e2e"))
+        is_speed_e2e = bool(speed > 0 and speed_kind in ("tool_e2e", "short_e2e", "no_ttft_e2e", "error_e2e"))
         response = from_database.get("response") if from_database else ""
         record = {
             "time": at,
@@ -8103,6 +8117,7 @@ def empty_totals() -> dict[str, Any]:
         "_speed_e2e_excluded": 0,
         "_speed_tool_excluded": 0,
         "_speed_short_excluded": 0,
+        "_speed_error_excluded": 0,
         "_ttft_sum": 0.0,
         "_ttft_count": 0,
         "_duration_sum": 0.0,
@@ -8133,7 +8148,10 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
     if speed and speed > 0:
         if record.get("speed_e2e"):
             totals["_speed_e2e_excluded"] += 1
-            if record.get("speed_kind") in ("short_e2e", "no_ttft_e2e"):
+            spk = record.get("speed_kind")
+            if spk == "error_e2e":
+                totals["_speed_error_excluded"] += 1
+            elif spk in ("short_e2e", "no_ttft_e2e"):
                 totals["_speed_short_excluded"] += 1
             else:
                 totals["_speed_tool_excluded"] += 1
@@ -8166,6 +8184,7 @@ def finish(totals: dict[str, Any], total_tokens_for_share: int | None = None) ->
     cleaned["speed_e2e_excluded"] = totals.get("_speed_e2e_excluded", 0)
     cleaned["speed_tool_excluded"] = totals.get("_speed_tool_excluded", 0)
     cleaned["speed_short_excluded"] = totals.get("_speed_short_excluded", 0)
+    cleaned["speed_error_excluded"] = totals.get("_speed_error_excluded", 0)
     cleaned["avg_ttft_ms"] = round(totals.get("_ttft_sum", 0.0) / ttft_count) if ttft_count else 0
     cleaned["ttft_count"] = ttft_count
     cleaned["avg_duration_ms"] = round(totals.get("_duration_sum", 0.0) / duration_count) if duration_count else 0
@@ -8466,7 +8485,7 @@ class _AggAcc:
     __slots__ = (
         "requests", "input", "output", "cache_read", "cache_write", "tokens",
         "cost", "cost_known", "decode_out", "decode_ms", "speed_count",
-        "speed_e2e_excluded", "speed_tool_excluded", "speed_short_excluded",
+        "speed_e2e_excluded", "speed_tool_excluded", "speed_short_excluded", "speed_error_excluded",
         "ttft_sum", "ttft_count", "duration_sum", "duration_count",
     )
 
@@ -8485,6 +8504,7 @@ class _AggAcc:
         self.speed_e2e_excluded = 0
         self.speed_tool_excluded = 0
         self.speed_short_excluded = 0
+        self.speed_error_excluded = 0
         self.ttft_sum = 0.0
         self.ttft_count = 0
         self.duration_sum = 0.0
@@ -8516,6 +8536,7 @@ def _finish_acc(
     out["speed_e2e_excluded"] = acc.speed_e2e_excluded
     out["speed_tool_excluded"] = acc.speed_tool_excluded
     out["speed_short_excluded"] = acc.speed_short_excluded
+    out["speed_error_excluded"] = acc.speed_error_excluded
     out["avg_ttft_ms"] = round(acc.ttft_sum / acc.ttft_count) if acc.ttft_count else 0
     out["ttft_count"] = acc.ttft_count
     out["avg_duration_ms"] = round(acc.duration_sum / acc.duration_count) if acc.duration_count else 0
@@ -8627,7 +8648,11 @@ def _finalize_aggregate(
             if is_e2e:
                 model.speed_e2e_excluded += 1
                 day.speed_e2e_excluded += 1
-                if record.get("speed_kind") in ("short_e2e", "no_ttft_e2e"):
+                spk = record.get("speed_kind")
+                if spk == "error_e2e":
+                    model.speed_error_excluded += 1
+                    day.speed_error_excluded += 1
+                elif spk in ("short_e2e", "no_ttft_e2e"):
                     model.speed_short_excluded += 1
                     day.speed_short_excluded += 1
                 else:
@@ -8699,6 +8724,7 @@ def _finalize_aggregate(
         total.speed_e2e_excluded += mb.speed_e2e_excluded
         total.speed_tool_excluded += mb.speed_tool_excluded
         total.speed_short_excluded += mb.speed_short_excluded
+        total.speed_error_excluded += mb.speed_error_excluded
         total.ttft_sum += mb.ttft_sum
         total.ttft_count += mb.ttft_count
         total.duration_sum += mb.duration_sum
@@ -9213,13 +9239,16 @@ def markdown(
     if speed_excluded:
         tool_ex = total.get("speed_tool_excluded", 0)
         short_ex = total.get("speed_short_excluded", 0)
+        error_ex = total.get("speed_error_excluded", 0)
         parts = []
         if tool_ex:
             parts.append(f"纯工具 {tool_ex}")
         if short_ex:
             parts.append(f"短尾解码 {short_ex}")
+        if error_ex:
+            parts.append(f"异常/中断 {error_ex}")
         detail = f"（{' · '.join(parts)}）" if parts else ""
-        lines.append(f"> 速度统计已扣除静默思考 Token，并排除 {speed_excluded} 次端到端/短尾请求{detail}。")
+        lines.append(f"> 速度统计已扣除静默思考 Token，并排除 {speed_excluded} 次端到端/短尾/异常请求{detail}。")
     return "\n".join(lines)
 
 

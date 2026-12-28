@@ -4,6 +4,18 @@
 
 ---
 
+## [1.1.8] - 2026-12-29
+
+### 排除异常/中断请求的测速污染（`error_e2e`）
+- **解析与聚合修复（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `magpie/scripts/gemini_usage.py`）**：
+  - `_extract_compact_candidate()` 读取 `transcript_full.jsonl` 的 `status` 字段，识别 `ERROR`、`CANCELED` 等非 `DONE` 状态；
+  - 非 `DONE` 请求的 Token 消耗与估算费用仍照常计入，但测速统一归类为 `error_e2e`（`speed_e2e=True`），仅在「请求明细」保留端到端参考值，不再将 2–9 分钟挂死超时计入均速、模型榜和速度曲线；
+  - 新增 `speed_error_excluded` 聚合计数（保持 `tool + short + error == speed_e2e_excluded`），递增 `CACHE_VERSION` 至 `17` 以自动重算本地缓存，并与 Google Drive v2 云同步分片无缝兼容。
+- **前端展示更新（`ui/dashboard.js`）**：
+  - 速度曲线副标题支持按需展示 `异常 N` 排除计数；「请求明细」为 `error_e2e` 展示专属悬浮提示与展开详情说明。
+
+---
+
 ## [1.1.7] - 2026-12-29
 
 ### Round 7 全栈审查加固（云同步容错与隐私开关、对端损坏隔离、路径脱敏与分桶柱状图修正）

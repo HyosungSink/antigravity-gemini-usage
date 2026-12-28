@@ -437,20 +437,23 @@ const I18N = {
     e2eSpeedTip: "纯工具调用按端到端吞吐（输出 / 总耗时）计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
     shortSpeedTip: "短尾解码请求（解码 < 1s、首字占比 > 90% 或短思考摘要 < 1.5s）按端到端吞吐计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
     noTtftSpeedTip: "未记录首字时间的请求按端到端吞吐计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
+    errorSpeedTip: "超时报错或中止的请求按端到端吞吐（输出 / 总耗时）计算，仅在此处展示，不计入均速、模型榜与速度图表统计",
     answerSpeedTip: (ans, think) => `无思考摘要，按正文 ${ans} token / 解码耗时计算（已扣除 ${think} 静默思考 token）`,
     e2eDecodeDetail: "端到端（纯工具调用，不计入均速统计）",
     shortDecodeDetail: (d) => `${d} · 端到端（短尾解码，不计入均速统计）`,
     noTtftDecodeDetail: "端到端（无首字时间，不计入均速统计）",
+    errorDecodeDetail: (d) => `${d} · 端到端（异常/中止，不计入均速统计）`,
     answerDecodeDetail: (d, ans) => `${d}（仅正文 ${ans} token 测速）`,
-    speedChartNote: (excluded, toolExcl = 0, shortExcl = 0) => {
+    speedChartNote: (excluded, toolExcl = 0, shortExcl = 0, errorExcl = 0) => {
       let suffix = "";
       if (excluded > 0) {
         const parts = [];
         if (toolExcl > 0) parts.push(`纯工具 ${toolExcl}`);
         if (shortExcl > 0) parts.push(`短尾 ${shortExcl}`);
+        if (errorExcl > 0) parts.push(`异常 ${errorExcl}`);
         suffix = parts.length ? `（当前已排除 ${excluded} 次：${parts.join(" · ")}）` : `（当前已排除 ${excluded} 次）`;
       }
-      return `说明：无思考摘要时仅按正文 Token 测速；纯工具与短尾解码请求仅在「请求明细」保留端到端速度，不计入均速、模型榜与速度曲线${suffix}`;
+      return `说明：无思考摘要时仅按正文 Token 测速；纯工具、短尾解码与异常中断请求仅在「请求明细」保留端到端速度，不计入均速、模型榜与速度曲线${suffix}`;
     },
     footerNote: (files, quotaInfo = false) => {
       const qNote = quotaInfo && typeof quotaInfo === "object" && quotaInfo.source === "peer_sync"
@@ -867,20 +870,23 @@ const I18N = {
     e2eSpeedTip: "Tool-only call end-to-end throughput (output / duration); shown here for reference only, excluded from averages and charts",
     shortSpeedTip: "Short-tail decode (<1s decode, >90% TTFT, or <1.5s after thinking summary) shown as E2E throughput for reference only, excluded from averages and charts",
     noTtftSpeedTip: "No first-token timestamp recorded; shown as E2E throughput for reference only, excluded from averages and charts",
+    errorSpeedTip: "Errored or canceled call end-to-end throughput (output / duration); shown here for reference only, excluded from averages and charts",
     answerSpeedTip: (ans, think) => `No streamed thinking summary; measured from ${ans} answer tokens / decode time (excluding ${think} silent thinking tokens)`,
     e2eDecodeDetail: "End-to-end (tool-only call, excluded from speed stats)",
     shortDecodeDetail: (d) => `${d} · End-to-end (short-tail decode, excluded from speed stats)`,
     noTtftDecodeDetail: "End-to-end (no TTFT recorded, excluded from speed stats)",
+    errorDecodeDetail: (d) => `${d} · End-to-end (error/canceled, excluded from speed stats)`,
     answerDecodeDetail: (d, ans) => `${d} (${ans} answer tokens only)`,
-    speedChartNote: (excluded, toolExcl = 0, shortExcl = 0) => {
+    speedChartNote: (excluded, toolExcl = 0, shortExcl = 0, errorExcl = 0) => {
       let suffix = "";
       if (excluded > 0) {
         const parts = [];
         if (toolExcl > 0) parts.push(`tool-only ${toolExcl}`);
         if (shortExcl > 0) parts.push(`short-tail ${shortExcl}`);
+        if (errorExcl > 0) parts.push(`error/canceled ${errorExcl}`);
         suffix = parts.length ? ` (${excluded} excluded: ${parts.join(" · ")})` : ` (${excluded} excluded in range)`;
       }
-      return `Note: Silent-thinking turns use answer tokens only; tool-only and short-tail decode calls keep E2E speed in Requests only and are excluded from speed stats${suffix}`;
+      return `Note: Silent-thinking turns use answer tokens only; tool-only, short-tail, and errored/canceled calls keep E2E speed in Requests only and are excluded from speed stats${suffix}`;
     },
     footerNote: (files, quotaInfo = false) => {
       const qNote = quotaInfo && typeof quotaInfo === "object" && quotaInfo.source === "peer_sync"
@@ -1776,6 +1782,7 @@ export function createUsageDashboard(mount, adapter) {
       tot.speed_e2e_excluded ?? 0,
       tot.speed_tool_excluded ?? 0,
       tot.speed_short_excluded ?? 0,
+      tot.speed_error_excluded ?? 0,
       tot.avg_ttft_ms ?? 0,
       tot.conversations ?? 0,
       tot.active_days ?? 0,
@@ -3893,8 +3900,11 @@ export function createUsageDashboard(mount, adapter) {
     const speedShortExcluded = activeModelInfo
       ? (activeModelInfo.speed_short_excluded || 0)
       : (data.totals?.speed_short_excluded || 0);
+    const speedErrorExcluded = activeModelInfo
+      ? (activeModelInfo.speed_error_excluded || 0)
+      : (data.totals?.speed_error_excluded || 0);
     const speedNoteHtml = metric === "speed"
-      ? `<div class="chart-scope-note">${esc(tr.speedChartNote(speedExcludedCount, speedToolExcluded, speedShortExcluded))}</div>`
+      ? `<div class="chart-scope-note">${esc(tr.speedChartNote(speedExcludedCount, speedToolExcluded, speedShortExcluded, speedErrorExcluded))}</div>`
       : "";
 
     return `
@@ -5273,6 +5283,7 @@ export function createUsageDashboard(mount, adapter) {
               if (speedKind === "tool_e2e") decodeDisplay = tr.e2eDecodeDetail;
               else if (speedKind === "short_e2e") decodeDisplay = tr.shortDecodeDetail(decodeStr);
               else if (speedKind === "no_ttft_e2e") decodeDisplay = tr.noTtftDecodeDetail;
+              else if (speedKind === "error_e2e") decodeDisplay = tr.errorDecodeDetail(decodeStr);
               else if (speedKind === "decode_answer" && ansTok > 0) decodeDisplay = tr.answerDecodeDetail(decodeStr, ansTok);
               const outputSplitDisplay = thinkTok > 0 || ansTok > 0
                 ? tr.detail.outputSplitVal(thinkTok, ansTok)
@@ -5301,11 +5312,13 @@ export function createUsageDashboard(mount, adapter) {
 
             let speedCell;
             if (r.speed_e2e && r.speed > 0) {
-              const e2eTip = speedKind === "short_e2e"
-                ? tr.shortSpeedTip
-                : speedKind === "no_ttft_e2e"
-                  ? tr.noTtftSpeedTip
-                  : tr.e2eSpeedTip;
+              const e2eTip = speedKind === "error_e2e"
+                ? tr.errorSpeedTip
+                : speedKind === "short_e2e"
+                  ? tr.shortSpeedTip
+                  : speedKind === "no_ttft_e2e"
+                    ? tr.noTtftSpeedTip
+                    : tr.e2eSpeedTip;
               speedCell = `<td class="num muted-cell" title="${esc(e2eTip)}">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
             } else if (speedKind === "decode_answer" && r.speed > 0 && ansTok > 0) {
               speedCell = `<td class="num" title="${esc(tr.answerSpeedTip(ansTok, thinkTok))}">${esc(fmtSpeed(r.speed, state.lang))}</td>`;
