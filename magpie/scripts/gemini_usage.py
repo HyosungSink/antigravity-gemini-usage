@@ -13,7 +13,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import gzip
 import hashlib
@@ -36,6 +36,7 @@ import time
 from typing import Any
 from urllib.parse import quote
 import uuid
+import zlib
 
 
 # Flat base rates across full context window (Antigravity subscription metering does not apply public API >200K 2x surcharge)
@@ -4591,7 +4592,9 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
         "consecutive_failures": 0,
     }
 
-    if (not enabled or interval_sec <= 0) and not force:
+    if not enabled:
+        return read_drive_sync_status(now_ts)
+    if interval_sec <= 0 and not force:
         return read_drive_sync_status(now_ts)
 
     gdrive_bin, bin_mode = _find_gdrive_binary()
@@ -4637,9 +4640,15 @@ def sync_google_drive(force: bool = False, store: UsageStore | None = None) -> d
             st["in_progress"] = True
             return st
 
-        # Re-read disk state after acquiring lock in case a sibling process just synced!
+        # Re-read config & disk state after acquiring lock in case a sibling process just synced or disabled sync!
         _DRIVE_SYNC_STATE_CACHE = (None, None)
         now_ts = time.time()
+        cfg = load_ui_settings()
+        enabled = bool(cfg.get("drive_sync_enabled"))
+        folder_name = str(cfg.get("drive_sync_folder") or DRIVE_SYNC_FOLDER_DEFAULT)
+        interval_sec = int(cfg.get("drive_sync_interval_sec", 600))
+        if not enabled:
+            return read_drive_sync_status(now_ts)
         prev_state = _read_raw_drive_sync_state() or {
             "version": DRIVE_SYNC_STATE_VERSION,
             "uploaded_hashes": {},
@@ -5415,7 +5424,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
                     if raw_manifest_name:
                         rec["device_name"] = raw_manifest_name[:48]
                     peer_records.append(rec)
-        except (OSError, EOFError, gzip.BadGzipFile, TypeError, ValueError, OverflowError, KeyError, IndexError):
+        except (OSError, EOFError, gzip.BadGzipFile, zlib.error, TypeError, ValueError, OverflowError, KeyError, IndexError):
             continue
 
     peer_quota: list[dict[str, Any]] = []
@@ -5423,7 +5432,7 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
         try:
             lines = _read_bounded_gzip_text(path).splitlines()
             peer_quota.extend(_parse_quota_history_lines(lines, fallback_device_id=did, pin_device_id=True))
-        except (OSError, EOFError, gzip.BadGzipFile, TypeError, ValueError, OverflowError, KeyError, IndexError):
+        except (OSError, EOFError, gzip.BadGzipFile, zlib.error, TypeError, ValueError, OverflowError, KeyError, IndexError):
             continue
 
     return peer_records, peer_quota, manifests
@@ -8777,10 +8786,13 @@ def aggregate_indexed(
         end_day_dt = parsed_end or today
         if start > end_day_dt:
             start, end_day_dt = end_day_dt, start
-        next_day = end_day_dt.date() + timedelta(days=1)
-        end_exclusive = _local_midnight(next_day.year, next_day.month, next_day.day)
+        if end_day_dt.date() < date.max:
+            next_day = end_day_dt.date() + timedelta(days=1)
+            end_exclusive = _local_midnight(next_day.year, next_day.month, next_day.day)
+            hi = bisect_left(gemini_ts, end_exclusive.timestamp())
+        else:
+            hi = len(gemini_sorted)
         lo = bisect_left(gemini_ts, start.timestamp())
-        hi = bisect_left(gemini_ts, end_exclusive.timestamp())
         effective_period = "custom"
     elif period == "all":
         start = datetime.min.replace(tzinfo=now.tzinfo)
@@ -8839,8 +8851,11 @@ def aggregate(
         end_day_dt = parsed_end or today
         if start > end_day_dt:
             start, end_day_dt = end_day_dt, start
-        next_day = end_day_dt.date() + timedelta(days=1)
-        end_exclusive = _local_midnight(next_day.year, next_day.month, next_day.day)
+        if end_day_dt.date() < date.max:
+            next_day = end_day_dt.date() + timedelta(days=1)
+            end_exclusive = _local_midnight(next_day.year, next_day.month, next_day.day)
+        else:
+            end_exclusive = None
         effective_period = "custom"
     else:
         start = period_start(period, now)

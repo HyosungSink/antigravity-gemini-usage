@@ -4125,7 +4125,7 @@ export function createUsageDashboard(mount, adapter) {
           sum += incs[j];
           ys[j] = sum;
         }
-      } else if (decoded.bucketed && (metric === "tokens" || metric === "cost")) {
+      } else if (decoded.bucketed && state.chartType !== "bar" && (metric === "tokens" || metric === "cost")) {
         for (let j = 0; j < len; j++) {
           const rc = rcs[j] > 0 ? rcs[j] : 1;
           ys[j] = incs[j] / rc;
@@ -4167,7 +4167,7 @@ export function createUsageDashboard(mount, adapter) {
     let rawMax = 0;
     let rawMaxR = 0;
 
-    if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110)) {
+    if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110 || (decoded.bucketed && !isInstant))) {
       const slotCount = Math.max(20, Math.min(72, Math.floor(plotW / 10)));
       const slotPx = plotW / slotCount;
       const slots = Array.from({ length: slotCount }, (_, si) => ({

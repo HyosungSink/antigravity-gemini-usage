@@ -24,10 +24,10 @@ function cleanDate(value) {
   return s;
 }
 
+const ABS_PATH_RE = /(?:'(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)\/|[A-Za-z]:[/\\])(?:\\.|[^'\r\n])*'?|"(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)\/|[A-Za-z]:[/\\])(?:\\.|[^"\r\n])*"?|(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)\/|[A-Za-z]:[/\\])[^\s:'",)]+)/g;
+
 function sanitizeMsgPaths(msg) {
-  return String(msg || "internal server error")
-    .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/tmp\/)[^\s:'"`,)}\]]+/g, "<path>")
-    .replace(/[A-Za-z]:\\(?:[^\\\s:'"`,)}\]]+\\)*[^\\\s:'"`,)}\]]*/g, "<path>");
+  return String(msg || "internal server error").replace(ABS_PATH_RE, "<path>");
 }
 
 function buildHtmlCsp(port, nonce = "") {
@@ -614,7 +614,7 @@ async function queryQuota({ force = false, activitySig = "" } = {}) {
   const runGen = activeServerGen;
   const forced = Boolean(force);
   if (quotaInflight) {
-    if (!forced || quotaInflightForced) {
+    if ((!forced || quotaInflightForced) && quotaInflightEpoch === settingsEpoch) {
       return quotaInflight;
     }
     const prev = quotaInflight;
@@ -638,7 +638,7 @@ async function queryQuota({ force = false, activitySig = "" } = {}) {
         ) {
           return res;
         }
-        return queryQuota({ force: true, activitySig });
+        return queryQuota({ force: forced, activitySig });
       },
       (err) => {
         if (
@@ -651,7 +651,7 @@ async function queryQuota({ force = false, activitySig = "" } = {}) {
         ) {
           throw err;
         }
-        return queryQuota({ force: true, activitySig });
+        return queryQuota({ force: forced, activitySig });
       }
     );
   }
@@ -764,7 +764,7 @@ async function runDriveSync({ force = false } = {}) {
   const runGen = activeServerGen;
   const forced = Boolean(force);
   if (syncInflight) {
-    if (!forced || syncInflightForced) {
+    if ((!forced || syncInflightForced) && syncInflightEpoch === settingsEpoch) {
       return syncInflight;
     }
     const prev = syncInflight;
@@ -789,7 +789,7 @@ async function runDriveSync({ force = false } = {}) {
         ) {
           return res;
         }
-        return runDriveSync({ force: true });
+        return runDriveSync({ force: forced });
       },
       (err) => {
         if (
@@ -802,7 +802,7 @@ async function runDriveSync({ force = false } = {}) {
         ) {
           throw err;
         }
-        return runDriveSync({ force: true });
+        return runDriveSync({ force: forced });
       }
     );
   }

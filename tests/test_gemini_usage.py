@@ -6353,6 +6353,119 @@ try {
         self.assertIn("const den = inputAll;", dash_src)
         self.assertIn("const hitDen = inp + cr + cw;", dash_src)
 
+    def test_v117_round7_audit_regressions(self) -> None:
+        """Verify all v1.1.7 Round 7 fixes: zlib import & deflate-corrupt peer isolation, disabled-sync force guard, 9999-12-31 custom date, path redaction, epoch coalescing, and bucketed bar totals."""
+        # 1) zlib imported + deflate-corrupt peer .jsonl.gz isolated cleanly in _load_peer_sync_files & _sync_google_drive_locked
+        self.assertTrue(hasattr(module, "zlib"))
+        # Valid 10-byte gzip header + garbage deflate bytes -> raises zlib.error!
+        corrupt_deflate_gz = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_env = {
+                k: os.environ.get(k)
+                for k in ("ANTIGRAVITY_USAGE_CACHE_DIR", "ANTIGRAVITY_BRAIN_ROOT", "ANTIGRAVITY_GDRIVE_BIN")
+            }
+            orig_retry_delays = module.DRIVE_SYNC_NETWORK_RETRY_DELAYS
+            try:
+                module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = ()
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                cache_dir = root / "cache"
+                peers_dir = cache_dir / "sync-peers"
+                peers_dir.mkdir(parents=True, exist_ok=True)
+                os.environ["ANTIGRAVITY_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["ANTIGRAVITY_BRAIN_ROOT"] = str(root / "brain")
+
+                (peers_dir / "usage_badpeer_2026-12.jsonl.gz").write_bytes(corrupt_deflate_gz)
+                (peers_dir / "quota_badpeer_2026-12.jsonl.gz").write_bytes(corrupt_deflate_gz)
+                precs, pquota, _mans = module._load_peer_sync_files("local-self")
+                self.assertEqual(precs, [])
+                self.assertEqual(pquota, [])
+
+                # 2) sync_google_drive(force=True) must NOT invoke gdrive when drive_sync_enabled=False
+                gd_log = root / "gd_calls.log"
+                fake_gd = root / "gdrive"
+                fake_gd.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({str(gd_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    "if 'search' in sys.argv: print(json.dumps([{'id':'fid-r7','name':'AntigravityGeminiUsage'}]))\n"
+                    "elif 'ls' in sys.argv: print(json.dumps([{'id':'f-bad','name':'usage_bad02_2026-12.jsonl.gz','modifiedTime':'2026-12-28T00:00:00Z'}]))\n"
+                    "elif 'download' in sys.argv:\n"
+                    "  out = sys.argv[sys.argv.index('--output') + 1] if '--output' in sys.argv else sys.argv[-1]\n"
+                    f"  open(out, 'wb').write({corrupt_deflate_gz!r})\n"
+                    "else: print(json.dumps({'id':'u-r7'}))\n",
+                    encoding="utf-8",
+                )
+                fake_gd.chmod(0o755)
+                os.environ["ANTIGRAVITY_GDRIVE_BIN"] = str(fake_gd)
+
+                module.save_ui_settings({"drive_sync_enabled": False, "drive_sync_interval_sec": 600})
+                res_disabled = module.sync_google_drive(force=True)
+                self.assertEqual(res_disabled["status"], "disabled")
+                self.assertFalse(gd_log.exists(), "force=True must NOT invoke gdrive while drive_sync_enabled=False")
+
+                # 3) Enable sync and verify corrupt downloaded peer .jsonl.gz is isolated cleanly (no NameError, no .tmp leak)
+                module.save_ui_settings({"drive_sync_enabled": True, "drive_sync_interval_sec": 0})
+                res_ok = module.sync_google_drive(force=True)
+                self.assertEqual(res_ok["status"], "ok")
+                leaked_tmps = list(peers_dir.glob(".peer-*.tmp"))
+                self.assertEqual(leaked_tmps, [], "Corrupt peer download must clean up temp file without NameError")
+
+                # 4) Extreme custom end_date=9999-12-31 must not raise OverflowError in aggregate() or aggregate_indexed()
+                now_dt = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc).astimezone()
+                rec_one = {
+                    "time": now_dt, "ts": now_dt.timestamp(), "day": now_dt.date().isoformat(),
+                    "agent": "Antigravity", "kind": "app", "conversation": "c-max", "step": 1,
+                    "model": "gemini-4-neon", "raw_model": "gemini-4-neon", "effort": "",
+                    "input": 100, "output": 50, "thinking_tokens": 0, "answer_tokens": 50,
+                    "cache_read": 0, "cache_write": 0, "cost": 0.01,
+                    "ttft_ms": 0, "duration_ms": 0, "speed": 0.0, "speed_output": 0, "speed_kind": "", "speed_e2e": False,
+                }
+                agg_max = module.aggregate([rec_one], "custom", "all", start_date="2026-01-01", end_date="9999-12-31")
+                self.assertEqual(agg_max["totals"]["requests"], 1)
+                agg_idx = module.aggregate_indexed(
+                    [rec_one], [rec_one["ts"]], None, {}, now_dt, "custom", "all",
+                    start_date="2026-01-01", end_date="9999-12-31",
+                )
+                self.assertEqual(agg_idx["totals"]["requests"], 1)
+            finally:
+                module.DRIVE_SYNC_NETWORK_RETRY_DELAYS = orig_retry_delays
+                module._DRIVE_SYNC_STATE_CACHE = (None, None)
+                module._SETTINGS_CACHE = (None, dict(module.DEFAULT_UI_SETTINGS))
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 5) Service path redaction (spaces + /Library/ + /Volumes/ + C:/), epoch coalescing, and bucketed bar totals
+        svc_src = (ROOT / "magpie" / "service.mjs").read_text(encoding="utf-8")
+        mcp_src = (ROOT / "scripts" / "gemini_usage_mcp.mjs").read_text(encoding="utf-8")
+        dash_src = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn("const ABS_PATH_RE =", svc_src)
+        self.assertIn("quotaInflightEpoch === settingsEpoch", svc_src)
+        self.assertIn("syncInflightEpoch === settingsEpoch", svc_src)
+        self.assertIn("quotaInflightEpoch === settingsEpoch", mcp_src)
+        self.assertIn("syncInflightEpoch === settingsEpoch", mcp_src)
+        self.assertIn('state.chartType !== "bar" && (metric === "tokens" || metric === "cost")', dash_src)
+        self.assertIn("(decoded.bucketed && !isInstant)", dash_src)
+        # Verify sanitizeMsgPaths actually redacts quoted spaces, /Volumes/, /Library/, and C:/ in Node
+        res_san = subprocess.run(
+            [
+                "node", "-e",
+                "const fs = require('fs'); const s = fs.readFileSync(process.argv[1], 'utf8');"
+                "const m = s.match(/const ABS_PATH_RE = [^;]+;\\s*function sanitizeMsgPaths[\\s\\S]*?\\n\\}/);"
+                "const fn = new Function(m[0] + '; return sanitizeMsgPaths;')();"
+                "const out = fn('File \"/Users/Jane Doe/Library/Application Support/a.db\" and /Volumes/Disk/x and C:/Program Files/a.txt');"
+                "if (out.includes('Jane') || out.includes('Volumes') || out.includes('Program')) { console.error(out); process.exit(1); }"
+                "console.log('SAN_OK:', out);",
+                str(ROOT / "magpie" / "service.mjs"),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_san.returncode, 0, res_san.stderr or res_san.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

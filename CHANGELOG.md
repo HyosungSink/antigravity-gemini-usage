@@ -4,6 +4,22 @@
 
 ---
 
+## [1.1.7] - 2026-12-29
+
+### Round 7 全栈审查加固（云同步容错与隐私开关、对端损坏隔离、路径脱敏与分桶柱状图修正）
+- **云同步与对端解压容错修复（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `magpie/scripts/gemini_usage.py`）**：
+  - 补全缺失的 `import zlib`，修复 `_sync_google_drive_locked()` 捕获 `zlib.error` 时触发 `NameError` 崩溃并遗留临时文件的缺陷；
+  - `_load_peer_sync_files()` 两处对端 `.jsonl.gz` 读取补充捕获 `zlib.error`，彻底防止单个 deflate 损坏的对端分片击穿全部查询；
+  - 修复 `sync_google_drive(force=True)` 绕过 `drive_sync_enabled=False` 仍执行上传的问题，并在获取跨进程锁后重新加载最新配置；
+  - 极端自定义结束日期 `9999-12-31` 安全处理，不再在 `+ timedelta(days=1)` 时抛出 `OverflowError`。
+- **服务层与 MCP 加固（`magpie/service.mjs` / `scripts/gemini_usage_mcp.mjs`）**：
+  - 统一 `magpie/service.mjs` 的 `sanitizeMsgPaths()` 正则与 MCP/Python 完全一致（覆盖带空格引号路径、`/Library/`、`/Volumes/`、`/opt/`、`/etc/` 与 `C:/...`）；
+  - `runDriveSync()` 与 `queryQuota()` 在 `settingsEpoch` 变化后不再复用到期的在途 Promise，且按调用方原 `forced` 标志重跑。
+- **前端图表口径修复（`ui/dashboard.js`）**：
+  - 修复分桶模式（>4,000 请求）切柱状图且可见桶 `<= 110` 时误绘单次均值而非桶总量的偏差，统一走 `barSlots` 堆叠汇总。
+
+---
+
 ## [1.1.6] - 2026-12-27
 
 ### 缓存一致性、多设备对账准确性、同步容错与 MCP 静默注水深度加固

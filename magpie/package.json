@@ -1,6 +1,6 @@
 {
   "name": "antigravity-gemini-usage-magpie",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "description": "Magpie page plugin for local and multi-device Antigravity Gemini usage, speed telemetry, and server quota reconciliation",
   "type": "module",
   "main": "./index.mjs",
