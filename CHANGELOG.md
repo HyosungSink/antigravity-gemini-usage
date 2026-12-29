@@ -4,6 +4,15 @@
 
 ---
 
+## [1.1.10] - 2026-12-29
+
+### 消除短输出稳态测速幸存者偏差
+- **稳态测速阈值调整（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `magpie/scripts/gemini_usage.py`）**：
+  - 将 `MIN_STEADY_DECODE_TOKENS` 从 `30` 提升至 `150`（并递增 `CACHE_VERSION` 至 `18` 自动重算本地缓存，同步对云端 v2 对端分片回放生效），消除 `< 100` token 短回复在 `≥ 1.0s` 时长门槛下“只有慢样本能幸存、数学上必然 `< 100 tok/s`”的选择偏差；低于 150 有效输出 token 的请求归入 `short_e2e` 仅在「请求明细」展示端到端参考值。
+- **口径说明同步（`ui/dashboard.js`）**：同步更新中英文短尾测速悬浮提示与设置页测速说明文案。
+
+---
+
 ## [1.1.9] - 2026-12-29
 
 ### 视觉更新

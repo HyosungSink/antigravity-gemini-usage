@@ -6035,13 +6035,13 @@ try {
         self.assertIn(pts_step[1][0], s_step["reset_ts_ms"], "Post-reset window start must appear in reset_ts_ms even when r<0.9995")
         self.assertNotEqual(pts_step[1][3], "reset", "Calibration anchor must stay decoupled from visual reset-step flag")
 
-        # 5) Buffered-thinking spikes & ultra-short (<30 tok) excluded from steady decode speed; normal Gemini stays decode
+        # 5) Buffered-thinking spikes & short output (<150 tok) excluded from steady decode speed; normal Gemini stays decode
         at0 = datetime.fromtimestamp(base_ts, tz=timezone.utc)
         cands = [
             # Buffered thinking spike (Hydrogen: 1864 out, 1454 th, 410 an, ttft=11485, dur=13206 -> dec=1721, ratio=0.87)
             ("gemini-4-hydrogen-tiered-high", 2000, 1864, 50000, 0, True, False, True, at0, 1, False),
-            # Tiny output (<30 tok) downgraded to short_e2e
-            ("gemini-4-hydrogen-tiered-high", 2000, 18, 50000, 0, False, False, True, at0 + timedelta(seconds=30), 2, False),
+            # Short output (<150 tok, e.g. 90 answer tok over 2.5s -> 36 tok/s survivorship bias) downgraded to short_e2e
+            ("gemini-4-hydrogen-tiered-high", 2000, 90, 50000, 0, False, False, True, at0 + timedelta(seconds=30), 2, False),
             # Normal steady-state Gemini decode (800 out, ttft=2000, dur=5000 -> dec=3000, 266.7 tok/s)
             ("gemini-4-hydrogen-tiered-high", 2000, 800, 50000, 0, True, False, True, at0 + timedelta(seconds=60), 3, False),
             # BYOM internal model (must preserve BYOM and block bare DB model override)
@@ -6050,8 +6050,8 @@ try {
         db_info = {
             1: {"time": at0, "input": 2000, "output": 1864, "cache_read": 50000, "thinking_tokens": 1454, "answer_tokens": 410,
                 "first": at0 + timedelta(milliseconds=11485), "end": at0 + timedelta(milliseconds=13206), "model": "gemini-4-hydrogen"},
-            2: {"time": at0 + timedelta(seconds=30), "input": 2000, "output": 18, "cache_read": 50000, "thinking_tokens": 0, "answer_tokens": 18,
-                "first": at0 + timedelta(seconds=31), "end": at0 + timedelta(seconds=33), "model": "gemini-4-hydrogen"},
+            2: {"time": at0 + timedelta(seconds=30), "input": 2000, "output": 90, "cache_read": 50000, "thinking_tokens": 0, "answer_tokens": 90,
+                "first": at0 + timedelta(seconds=31), "end": at0 + timedelta(seconds=33, milliseconds=500), "model": "gemini-4-hydrogen"},
             3: {"time": at0 + timedelta(seconds=60), "input": 2000, "output": 800, "cache_read": 50000, "thinking_tokens": 200, "answer_tokens": 600,
                 "first": at0 + timedelta(seconds=62), "end": at0 + timedelta(seconds=65), "model": "gemini-4-hydrogen"},
             4: {"time": at0 + timedelta(seconds=90), "input": 1000, "output": 200, "cache_read": 0, "thinking_tokens": 0, "answer_tokens": 200,
@@ -6671,6 +6671,15 @@ try {
             dash_src = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
             self.assertIn('speedKind === "error_e2e"', dash_src)
             self.assertIn("speed_error_excluded", dash_src)
+
+            # Survivorship-bias guard (v1.1.10): decode_answer with <150 answer tokens downgrades to short_e2e both locally and on v2 sync decode
+            sp_short, spo_short, e2e_short = module._reconstruct_speed_fields(181, 7890, 10515, 91, 90, "decode_answer")
+            self.assertTrue(e2e_short)
+            self.assertAlmostEqual(sp_short, 181 / 10.515, places=1)
+            sp_ok, spo_ok, e2e_ok = module._reconstruct_speed_fields(240, 7000, 9000, 60, 180, "decode_answer")
+            self.assertFalse(e2e_ok)
+            self.assertEqual(spo_ok, 180)
+            self.assertAlmostEqual(sp_ok, 90.0, places=1)
 
 
 if __name__ == "__main__":
