@@ -38,7 +38,8 @@ async function boot() {
     return;
   }
 
-  const app = new App({ name: "antigravity-gemini-usage", version: "1.1.6" }, {});
+  const appVersion = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.1.11";
+  const app = new App({ name: "antigravity-gemini-usage", version: appVersion }, {});
   let receivedInput = false;
   let receivedResult = false;
   let isConnected = false;

@@ -413,7 +413,11 @@ function ensureWorker() {
       : "";
     stdoutFrameChunks = [];
     stdoutFrameBytes = 0;
-    if (tailOut.trim()) handleStdoutFrame(tailOut);
+    if (tailOut.trim() && code === 0) {
+      try {
+        handleStdoutFrame(tailOut);
+      } catch {}
+    }
     if (workerProc === proc) {
       clearWorkerIdleTimer();
       workerProc = null;

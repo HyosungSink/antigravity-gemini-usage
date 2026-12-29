@@ -333,7 +333,7 @@ const I18N = {
       allPriced: "按公开价目本地估算",
       cacheDetail: (r, d) => `命中 ${r} / 输入 ${d}`,
       modelComboTip: (model, hitPct, r, d, speedStr, cnt, ttft) =>
-        `${model} · 缓存命中率 ${hitPct}（命中 ${r} / 输入 ${d}）${speedStr ? ` · 输出速度 ${speedStr}（${cnt} 次计时${ttft ? `，首字平均 ${ttft}` : ""}，不含纯工具/短尾）` : ""} · 点击查看曲线`,
+        `${model} · 缓存命中率 ${hitPct}（命中 ${r} / 输入 ${d}）${speedStr ? ` · 输出速度 ${speedStr}（${cnt} 次计时${ttft ? `，首字平均 ${ttft}` : ""}，不含纯工具/短尾/异常）` : ""} · 点击查看曲线`,
       tokenTotalSub: "总计",
       quotaRefreshing: "刷新中…",
       quotaLoadingHint: "正在后台查询服务端额度…",
@@ -461,7 +461,7 @@ const I18N = {
         : quotaInfo
           ? "（服务端额度经由官方 agy CLI 异步缓存查询）"
           : "（未查询服务端额度）";
-      return `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算${qNote} · 纯工具与短尾解码仅在明细保留端到端速度，不计入速度统计`;
+      return `只读解析本机 ${files} 个 Antigravity 会话文件 · 费用为本地估算${qNote} · 纯工具、短尾解码与异常中断仅在明细保留端到端速度，不计入速度统计`;
     },
     dedupNote: (n) => `已去重 ${n} 条 Side question 请求`,
     retry: "重试",
@@ -766,7 +766,7 @@ const I18N = {
       allPriced: "Local list-price estimate",
       cacheDetail: (r, d) => `${r} hit / ${d} input`,
       modelComboTip: (model, hitPct, r, d, speedStr, cnt, ttft) =>
-        `${model} · Cache hit ${hitPct} (${r} / ${d})${speedStr ? ` · Speed ${speedStr} (${cnt} timed${ttft ? `, avg TTFT ${ttft}` : ""}, excl. tool/short)` : ""} · Click to inspect`,
+        `${model} · Cache hit ${hitPct} (${r} / ${d})${speedStr ? ` · Speed ${speedStr} (${cnt} timed${ttft ? `, avg TTFT ${ttft}` : ""}, excl. tool/short/error)` : ""} · Click to inspect`,
       tokenTotalSub: "Total",
       quotaRefreshing: "Refreshing…",
       quotaLoadingHint: "Checking server quota via agy CLI in background…",
@@ -894,7 +894,7 @@ const I18N = {
         : quotaInfo
           ? " (server quota cached asynchronously via official agy CLI)"
           : " (server quota not queried)";
-      return `Read-only from ${files} local transcripts · Cost is estimated${qNote} · Tool-only & short-tail calls keep E2E speed in Requests only`;
+      return `Read-only from ${files} local transcripts · Cost is estimated${qNote} · Tool-only, short-tail & errored calls keep E2E speed in Requests only`;
     },
     dedupNote: (n) => `${n} duplicate Side question calls removed`,
     retry: "Retry",
@@ -2946,7 +2946,7 @@ export function createUsageDashboard(mount, adapter) {
         void refresh({ keepScroll });
         return;
       }
-      if (pgCheck.needsPageFetch) {
+      if (state.activeTab === "requests" && pgCheck.needsPageFetch) {
         const win = alignedPageWindow(pgCheck.sliceStart, pgCheck.pageSize);
         if (win.offset !== state.fetchOffset || win.limit !== state.fetchLimit) {
           state.fetchOffset = win.offset;
@@ -3090,7 +3090,7 @@ export function createUsageDashboard(mount, adapter) {
       <div class="shell">
         <header class="topbar">
           <div class="brand">
-            <div class="brand-icon" style="color:var(--accent)">${ICONS.brand}</div>
+            <div class="brand-icon">${ICONS.brand}</div>
             <div class="brand-meta">
               <div class="brand-title-row">
                 <h1 class="brand-title">${esc(tr.title)}</h1>
@@ -3839,8 +3839,21 @@ export function createUsageDashboard(mount, adapter) {
         activePointCount++;
       }
     }
+    const activeModelInfo = state.selectedSeries
+      ? (data.models || []).find((m) => m.model === state.selectedSeries)
+      : null;
+    const exactTimedCount = (srcObj) => {
+      if (!srcObj) return 0;
+      if (metric === "speed") return srcObj.speed_count || 0;
+      if (state.latencyMode === "duration") return srcObj.duration_count || 0;
+      if (state.latencyMode === "ttft") return srcObj.ttft_count || 0;
+      return Math.max(srcObj.ttft_count || 0, srcObj.duration_count || 0);
+    };
+    const exactBucketTimed = decoded && decoded.bucketed
+      ? exactTimedCount(activeModelInfo || data.totals)
+      : 0;
     let badgeText = "";
-    if (metric === "speed" || metric === "ttft_ms") badgeText = tr.badgeTimed(activePointCount);
+    if (metric === "speed" || metric === "ttft_ms") badgeText = tr.badgeTimed(decoded && decoded.bucketed ? exactBucketTimed : activePointCount);
     else if (metric === "requests") badgeText = tr.badgeReqs(activePointCount);
     else badgeText = tr.badgePoints(activePointCount);
 
@@ -3888,9 +3901,6 @@ export function createUsageDashboard(mount, adapter) {
           .join("")
       : `<div class="chart-empty" style="height:120px">${esc(tr.noChartData)}</div>`;
 
-    const activeModelInfo = state.selectedSeries
-      ? (data.models || []).find((m) => m.model === state.selectedSeries)
-      : null;
     const speedExcludedCount = activeModelInfo
       ? (activeModelInfo.speed_e2e_excluded || 0)
       : (data.totals?.speed_e2e_excluded || 0);
@@ -4109,9 +4119,27 @@ export function createUsageDashboard(mount, adapter) {
     if (pillEl) {
       const dotClass = isInstant ? "chart-meta-dot inst" : "chart-meta-dot";
       let modeLabel;
-      if (metric === "speed" || metric === "ttft_ms") modeLabel = tr.badgeTimed(decoded.bucketed ? visibleReqTotal : M);
-      else if (metric === "requests") modeLabel = tr.badgeReqs(visibleReqTotal);
-      else modeLabel = tr.badgePoints(decoded.bucketed ? visibleReqTotal : M);
+      if (metric === "speed" || metric === "ttft_ms") {
+        let timedCount = M;
+        if (decoded.bucketed) {
+          const cntSrc = state.selectedSeries
+            ? (state.data.models || []).find((m) => m.model === state.selectedSeries)
+            : state.data.totals;
+          if (cntSrc) {
+            if (metric === "speed") timedCount = cntSrc.speed_count || 0;
+            else if (isDurOnly) timedCount = cntSrc.duration_count || 0;
+            else if (isDualLatency) timedCount = Math.max(cntSrc.ttft_count || 0, cntSrc.duration_count || 0);
+            else timedCount = cntSrc.ttft_count || 0;
+          } else {
+            timedCount = visibleReqTotal;
+          }
+        }
+        modeLabel = tr.badgeTimed(timedCount);
+      } else if (metric === "requests") {
+        modeLabel = tr.badgeReqs(visibleReqTotal);
+      } else {
+        modeLabel = tr.badgePoints(decoded.bucketed ? visibleReqTotal : M);
+      }
       pillEl.innerHTML = `<span class="${dotClass}"></span>${esc(modeLabel)}`;
     }
 
@@ -4177,7 +4205,7 @@ export function createUsageDashboard(mount, adapter) {
     let rawMax = 0;
     let rawMaxR = 0;
 
-    if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110 || (decoded.bucketed && !isInstant))) {
+    if (state.chartType === "bar" && (metric === "requests" || totalVisiblePts > 110 || (decoded.bucketed && !isInstant) || (!isInstant && !isActiveScale && totalVisiblePts > 1))) {
       const slotCount = Math.max(20, Math.min(72, Math.floor(plotW / 10)));
       const slotPx = plotW / slotCount;
       const slots = Array.from({ length: slotCount }, (_, si) => ({
@@ -4273,7 +4301,10 @@ export function createUsageDashboard(mount, adapter) {
         vals.sort((a, b) => a - b);
         const p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))] || maxVal;
         if (maxVal > p95 * 2.2) {
-          return { ceiling: Math.max(p95 * 1.35, refVal * 1.8), clipped: true };
+          const ceiling = Math.max(p95 * 1.35, refVal * 1.8);
+          if (ceiling < maxVal) {
+            return { ceiling, clipped: true };
+          }
         }
       }
       return { ceiling: maxVal, clipped: false };
@@ -4833,6 +4864,17 @@ export function createUsageDashboard(mount, adapter) {
                 const h = Math.max(2, baseY - yTop);
                 ctx.fillStyle = hexToRgba(s.color, 0.88);
                 ctx.fillRect(gx, baseY - h, halfW, h);
+                if (yClipped && item.valL > yMax) {
+                  const ox = gx + halfW / 2;
+                  const oy = padT + 4;
+                  ctx.fillStyle = s.color;
+                  ctx.beginPath();
+                  ctx.moveTo(ox, oy - 3.5);
+                  ctx.lineTo(ox + 3, oy + 2);
+                  ctx.lineTo(ox - 3, oy + 2);
+                  ctx.closePath();
+                  ctx.fill();
+                }
               }
               if (!Number.isNaN(item.valR)) {
                 const durCol = getDurColor(s);
@@ -4843,6 +4885,17 @@ export function createUsageDashboard(mount, adapter) {
                 ctx.strokeStyle = hexToRgba(durCol, 0.85);
                 ctx.lineWidth = 0.8;
                 ctx.strokeRect(gx + halfW + 1 + 0.4, baseY - hR + 0.4, Math.max(0.5, halfW - 0.8), Math.max(0.5, hR - 0.8));
+                if (yClippedR && item.valR > yMaxR) {
+                  const ox = gx + halfW + 1 + halfW / 2;
+                  const oy = padT + 4;
+                  ctx.fillStyle = durCol;
+                  ctx.beginPath();
+                  ctx.moveTo(ox, oy - 3.5);
+                  ctx.lineTo(ox + 3, oy + 2);
+                  ctx.lineTo(ox - 3, oy + 2);
+                  ctx.closePath();
+                  ctx.fill();
+                }
               }
             });
           }
@@ -4887,6 +4940,17 @@ export function createUsageDashboard(mount, adapter) {
               const h = Math.max(2, baseY - yTop);
               ctx.fillStyle = hexToRgba(s.color, 0.86);
               ctx.fillRect(s.px[j] - hw - 0.5, baseY - h, hw, h);
+              if (yClipped && s.ys[j] > yMax) {
+                const ox = s.px[j] - hw / 2 - 0.5;
+                const oy = padT + 4;
+                ctx.fillStyle = s.color;
+                ctx.beginPath();
+                ctx.moveTo(ox, oy - 3.5);
+                ctx.lineTo(ox + 3, oy + 2);
+                ctx.lineTo(ox - 3, oy + 2);
+                ctx.closePath();
+                ctx.fill();
+              }
             }
             if (s.ys2 && !Number.isNaN(s.ys2[j])) {
               const yTopR = yForR(s.ys2[j]);
@@ -4896,6 +4960,17 @@ export function createUsageDashboard(mount, adapter) {
               ctx.strokeStyle = hexToRgba(durCol, 0.85);
               ctx.lineWidth = 0.8;
               ctx.strokeRect(s.px[j] + 0.9, baseY - hR + 0.4, Math.max(0.5, hw - 0.8), Math.max(0.5, hR - 0.8));
+              if (yClippedR && s.ys2[j] > yMaxR) {
+                const ox = s.px[j] + hw / 2 + 0.5;
+                const oy = padT + 4;
+                ctx.fillStyle = durCol;
+                ctx.beginPath();
+                ctx.moveTo(ox, oy - 3.5);
+                ctx.lineTo(ox + 3, oy + 2);
+                ctx.lineTo(ox - 3, oy + 2);
+                ctx.closePath();
+                ctx.fill();
+              }
             }
           } else {
             ctx.fillStyle = hexToRgba(s.color, 0.86);

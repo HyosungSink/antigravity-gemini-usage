@@ -246,7 +246,7 @@ DISPLAY_MODEL_ALIASES: dict[str, str] = {
 SIDE_QUESTION_RE = re.compile(r'side_question_cascade_ids:"([^"]+)"')
 OLD_CACHE_RE = re.compile(r"^records-cache-v\d+\.json$")
 STALE_TMP_RE = re.compile(r"^\.(?:cache|peer|quota|drive-sync|drive-traffic)-.+\.tmp$")
-CACHE_VERSION = 18
+CACHE_VERSION = 19
 SQLITE_IN_CHUNK = 500
 RECENT_VOLATILE_SEC = 600
 SHORT_DECODE_MS = 1000
@@ -962,8 +962,10 @@ def _database_info_checked(
         return {}, True
 
     try:
-        base_uri = database.resolve().as_uri()
+        db_resolved = database.resolve()
+        base_uri = db_resolved.as_uri()
     except (OSError, ValueError):
+        db_resolved = database
         base_uri = f"file:{quote(str(database))}"
     ro_uri = f"{base_uri}?mode=ro"
     immutable_uri = f"{base_uri}?mode=ro&immutable=1"
@@ -978,13 +980,13 @@ def _database_info_checked(
             # because it cannot create -shm read-only. Using immutable=1 ONLY when -wal/-shm
             # are absent/empty performs passive pread() with zero writes and zero file locks,
             # guaranteeing we never touch or disrupt Antigravity's files.
-            if _wal_absent_or_empty(database):
+            if _wal_absent_or_empty(db_resolved):
                 imm_conn = None
                 try:
                     imm_conn = sqlite3.connect(immutable_uri, uri=True, timeout=2.5)
                     imm_data = _query_database_connection(imm_conn, needed_steps)
                     # Re-verify no live WAL appeared mid-read; if it did, return data but don't cache it.
-                    return imm_data, _wal_absent_or_empty(database)
+                    return imm_data, _wal_absent_or_empty(db_resolved)
                 except (OSError, sqlite3.Error, ValueError):
                     return {}, False
                 finally:
@@ -1119,6 +1121,7 @@ def _build_records_from_candidates(
         return []
     latest: dict[str, dict[str, Any]] = {}
     step_slots: dict[int, list[str]] = {}
+    step_slot_seq: dict[int, int] = {}
     raw_to_served_counts: dict[str, dict[str, int]] = {}
     conv_has_byom = any(
         _is_byom_raw_model(c[0])
@@ -1224,13 +1227,13 @@ def _build_records_from_candidates(
                 if raw_decode_ms < TOOL_SHORT_DECODE_MS or ttft_ratio > MAX_TTFT_RATIO:
                     is_e2e_tool = True
             if is_non_done:
+                speed_kind = "error_e2e"
                 if duration_ms > 0:
                     ttft_ms = 0 if is_e2e_tool else raw_ttft_ms
                     if duration_ms >= 100 and out > 0:
                         e2e_sp = out / (duration_ms / 1000)
                         if e2e_sp <= MAX_DECODE_SPEED_TPS:
                             speed = e2e_sp
-                            speed_kind = "error_e2e"
             elif is_e2e_tool:
                 if duration_ms >= 100 and out > 0:
                     e2e_sp = out / (duration_ms / 1000)
@@ -1275,6 +1278,8 @@ def _build_records_from_candidates(
                             if e2e_sp <= MAX_DECODE_SPEED_TPS:
                                 speed = e2e_sp
                                 speed_kind = "short_e2e"
+        if is_non_done and not speed_kind:
+            speed_kind = "error_e2e"
         is_speed_e2e = bool(speed > 0 and speed_kind in ("tool_e2e", "short_e2e", "no_ttft_e2e", "error_e2e"))
         response = from_database.get("response") if from_database else ""
         record = {
@@ -1303,12 +1308,15 @@ def _build_records_from_candidates(
             "speed_e2e": is_speed_e2e,
             "response": response,
             "_db_model_set": db_model_applied,
+            "_is_non_done": is_non_done,
         }
 
         def _streaming_models_match(prev_rec: dict[str, Any], cur_rec: dict[str, Any]) -> bool:
             prev_rm = prev_rec.get("raw_model") or ""
             cur_rm = cur_rec.get("raw_model") or ""
             if (prev_rm == "checkpoint") != (cur_rm == "checkpoint"):
+                return False
+            if bool(prev_rec.get("_is_non_done")) != bool(cur_rec.get("_is_non_done")):
                 return False
             if (
                 prev_rec["model"] == cur_rec["model"]
@@ -1319,9 +1327,12 @@ def _build_records_from_candidates(
             return bool(prev_rm and cur_rm and prev_rm == cur_rm)
 
         if response:
+            key = f"{conversation}:response:{response}"
             if isinstance(step, int) and step in step_slots:
                 remaining_slots = []
                 for existing_key in step_slots[step]:
+                    if existing_key == key:
+                        continue
                     prev = latest.get(existing_key)
                     if (
                         prev is not None
@@ -1332,8 +1343,10 @@ def _build_records_from_candidates(
                         latest.pop(existing_key, None)
                     else:
                         remaining_slots.append(existing_key)
+                remaining_slots.append(key)
                 step_slots[step] = remaining_slots
-            key = f"{conversation}:response:{response}"
+            elif isinstance(step, int):
+                step_slots[step] = [key]
             latest[key] = record
         elif isinstance(step, int):
             matched_key = None
@@ -1350,7 +1363,8 @@ def _build_records_from_candidates(
             if matched_key is not None:
                 latest[matched_key] = record
             else:
-                slot_idx = len(step_slots.get(step, ()))
+                slot_idx = step_slot_seq.get(step, 0)
+                step_slot_seq[step] = slot_idx + 1
                 key = f"{conversation}:{step}:{slot_idx}"
                 step_slots.setdefault(step, []).append(key)
                 latest[key] = record
@@ -1380,6 +1394,7 @@ def _build_records_from_candidates(
                     r["cost"] = record_cost(r["model"], r["input"], r["output"], r["cache_read"], r["cache_write"])
     for r in parsed_list:
         r.pop("_db_model_set", None)
+        r.pop("_is_non_done", None)
     # If any record had empty raw_model (or checkpoint) and missed DB enrichment (e.g. rollback),
     # inherit the model from the nearest chronologically resolved record in the same conversation.
     if any(r["model"] == "unknown" for r in parsed_list):
@@ -1438,10 +1453,12 @@ def _parse_file_incremental(
             prev_db_sig: tuple[int, ...] | None = None
             unmatched_steps: set[int] = set()
             prev_parsed: list[dict[str, Any]] = []
+            prev_had_extra_tail = False
             tail64 = b""
 
             if prev_tail is not None:
-                p_ino, p_off, p_tail64, p_cands, p_db, p_db_sig, p_unmatched, p_parsed = prev_tail
+                p_ino, p_off, p_tail64, p_cands, p_db, p_db_sig, p_unmatched, p_parsed = prev_tail[:8]
+                p_had_extra = bool(prev_tail[8]) if len(prev_tail) > 8 else False
                 if st_fd.st_ino == p_ino and file_size >= p_off:
                     if p_off == 0:
                         resumed = True
@@ -1456,6 +1473,7 @@ def _parse_file_incremental(
                     prev_db_sig = p_db_sig
                     unmatched_steps = p_unmatched
                     prev_parsed = p_parsed
+                    prev_had_extra_tail = p_had_extra
                     tail64 = p_tail64
 
             new_cands_count = 0
@@ -1534,9 +1552,11 @@ def _parse_file_incremental(
         return [], False, False, None
 
     effective_cands = (cands + extra_tail_cands) if extra_tail_cands else cands
+    has_extra_tail = bool(extra_tail_cands)
+    tail_dropped = bool(resumed and prev_had_extra_tail and not has_extra_tail and consumed_off == start_off)
     fully_consumed = not has_unparsed_tail
     if not effective_cands:
-        new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, []) if consumed_off > 0 else None
+        new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, [], False) if consumed_off > 0 else None
         return [], fully_consumed, (resumed and not prev_parsed), new_tail
 
     steps_to_query: set[int] = set(new_steps)
@@ -1544,17 +1564,16 @@ def _parse_file_incremental(
         for c in effective_cands:
             if isinstance(c[9], int):
                 steps_to_query.add(c[9])
-    elif db_sig != prev_db_sig or unmatched_steps:
+    elif db_sig != prev_db_sig:
         steps_to_query.update(unmatched_steps)
-        if db_sig != prev_db_sig:
-            recent_tail_steps: list[int] = []
-            for c in reversed(effective_cands):
-                st_idx = c[9]
-                if isinstance(st_idx, int) and st_idx not in recent_tail_steps:
-                    recent_tail_steps.append(st_idx)
-                    if len(recent_tail_steps) >= 5:
-                        break
-            steps_to_query.update(recent_tail_steps)
+        recent_tail_steps: list[int] = []
+        for c in reversed(effective_cands):
+            st_idx = c[9]
+            if isinstance(st_idx, int) and st_idx not in recent_tail_steps:
+                recent_tail_steps.append(st_idx)
+                if len(recent_tail_steps) >= 5:
+                    break
+        steps_to_query.update(recent_tail_steps)
 
     db_changed = False
     if steps_to_query:
@@ -1580,21 +1599,21 @@ def _parse_file_incremental(
             parsed_fallback = _build_records_from_candidates(effective_cands, db_map, conversation, agent, kind)
             unchanged_fb = resumed and parsed_fallback == prev_parsed
             eff_recs = prev_parsed if unchanged_fb else parsed_fallback
-            new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, prev_db_sig, unmatched_steps, eff_recs) if consumed_off > 0 else None
+            new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, prev_db_sig, unmatched_steps, eff_recs, has_extra_tail) if consumed_off > 0 else None
             return eff_recs, False, unchanged_fb, new_tail
     else:
         db_ok = True
 
-    if resumed and new_cands_count == 0 and not db_changed:
+    if resumed and new_cands_count == 0 and not db_changed and not tail_dropped:
         cacheable = fully_consumed and _compute_cacheable(file, conversation, kind, prev_parsed, db_ok)
-        new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, prev_parsed) if consumed_off > 0 else None
+        new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, prev_parsed, has_extra_tail) if consumed_off > 0 else None
         return prev_parsed, cacheable, True, new_tail
 
     parsed_list = _build_records_from_candidates(effective_cands, db_map, conversation, agent, kind)
     cacheable = fully_consumed and _compute_cacheable(file, conversation, kind, parsed_list, db_ok)
     unchanged = resumed and parsed_list == prev_parsed
     eff_recs = prev_parsed if unchanged else parsed_list
-    new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, eff_recs) if consumed_off > 0 else None
+    new_tail = (st_fd.st_ino, consumed_off, tail64, cands, db_map, db_sig, unmatched_steps, eff_recs, has_extra_tail) if consumed_off > 0 else None
     return eff_recs, cacheable, unchanged, new_tail
 
 
@@ -1737,9 +1756,14 @@ def _ensure_private_file(path: Path) -> None:
 
 def _append_private_line(path: Path, line: str) -> None:
     _ensure_private_dir(path.parent)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags, 0o600)
     try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
         opened_fd = fd
         fd = -1
         with os.fdopen(opened_fd, "w", encoding="utf-8") as handle:
@@ -1751,7 +1775,6 @@ def _append_private_line(path: Path, line: str) -> None:
             except OSError:
                 pass
         raise
-    _ensure_private_file(path)
 
 
 def _read_bounded_gzip_text(path: Path, max_bytes: int = MAX_PEER_GZIP_BYTES, *, strict: bool = False) -> str:
@@ -2358,7 +2381,7 @@ def _parse_quota_history_lines(
             ts = _safe_float(item.get("ts"), 0.0)
         except (TypeError, ValueError, OverflowError):
             continue
-        if ts <= 0:
+        if ts <= 0 or ts >= 4_102_444_800.0:
             continue
         raw_buckets = item.get("buckets")
         if not isinstance(raw_buckets, dict) or not raw_buckets:
@@ -2383,7 +2406,10 @@ def _parse_quota_history_lines(
         dev_name = str(item.get("device_name") or dev_id or "device").strip()[:48]
         iso = str(item.get("iso") or "").strip()
         if not iso:
-            iso = datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+            try:
+                iso = datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+            except (OverflowError, OSError, ValueError):
+                continue
         out.append(
             {
                 "v": QUOTA_HISTORY_VERSION,
@@ -2581,6 +2607,10 @@ def _decorate_quota_snapshot(raw: dict[str, Any], now_ts: float | None = None) -
     age_sec = max(0, round(ts_now - float(raw.get("fetched_at") or attempt_ts))) if (raw.get("fetched_at") or attempt_ts) else 0
     needs_refresh = ((ts_now - attempt_ts) >= ttl if attempt_ts > 0 else True) or _quota_reset_passed(raw, ts_now)
     out = dict(raw)
+    if out.get("message"):
+        out["message"] = _safe_error_text(out.get("message"))
+    if out.get("local_message"):
+        out["local_message"] = _safe_error_text(out.get("local_message"))
     out["ttl_sec"] = ttl
     out["age_sec"] = age_sec
     out["needs_refresh"] = needs_refresh
@@ -2669,7 +2699,7 @@ def _build_peer_quota_fallback(
     has_local = isinstance(local_cached_quota, dict)
     local_status = str(local_cached_quota.get("status") or "") if has_local else "missing"
     local_reason = str(local_cached_quota.get("reason") or "") if has_local else ""
-    local_message = str(local_cached_quota.get("message") or "") if has_local else ""
+    local_message = _safe_error_text(local_cached_quota.get("message") or "") if has_local else ""
     local_needs_refresh = bool(local_cached_quota.get("needs_refresh")) if has_local else True
     return {
         "version": QUOTA_CACHE_VERSION,
@@ -2722,9 +2752,14 @@ def _cross_process_lock(name: str, non_blocking: bool = True):
     acquired = False
     try:
         _ensure_private_dir(root)
-        lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        lock_flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(lock_fd, 0o600)
+            except OSError:
+                pass
         handle = os.fdopen(lock_fd, "a+", encoding="utf-8")
-        _ensure_private_file(lock_path)
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
         try:
             fcntl.flock(handle.fileno(), flags)
@@ -4093,19 +4128,16 @@ def _sync_row_to_record(
     ttft = max(0, _safe_int(row.get("ttft")))
     dur = max(0, _safe_int(row.get("dur")))
     spk = _sanitize_sync_ident(row.get("spk"), 24, "")
-    if row.get("sp") is not None:
-        sp = max(0.0, _safe_float(row.get("sp"), 0.0))
-        spo = max(0, _safe_int(row.get("spo")))
-        is_e2e = bool(row.get("e2e")) or spk.endswith("_e2e")
-        if sp > MAX_DECODE_SPEED_TPS:
-            sp, spo, is_e2e = 0.0, 0, False
-            spk = ""
-    else:
+    is_err_spk = spk == "error_e2e"
+    if dur >= 100 and out > 0:
         sp, spo, is_e2e = _reconstruct_speed_fields(out, ttft, dur, th, an, spk)
         if is_e2e and sp > 0 and not spk.endswith("_e2e"):
             spk = "short_e2e"
         elif sp <= 0:
-            spk = ""
+            spk = "error_e2e" if is_err_spk else ""
+    else:
+        sp, spo, is_e2e = 0.0, 0, False
+        spk = "error_e2e" if is_err_spk else ""
     if pin_device_id and fallback_device_id:
         dev_id = _sanitize_sync_ident(fallback_device_id, 48, "device").lower()
     else:
@@ -4432,15 +4464,16 @@ def _decode_usage_shard_v2(
             if dur < 0:
                 dur = 0
             spk = spks_strs[spki] if 0 <= spki < spks_len else ""
+            is_err_spk = spk == "error_e2e"
             if spk and out > 0 and dur >= 100:
                 sp, spo, is_e2e = reconstruct_speed(out, ttft, dur, th, an, spk)
                 if is_e2e and sp > 0 and not spk.endswith("_e2e"):
                     spk = "short_e2e"
                 elif sp <= 0:
-                    spk = ""
+                    spk = "error_e2e" if is_err_spk else ""
             else:
                 sp, spo, is_e2e = 0.0, 0, False
-                spk = ""
+                spk = "error_e2e" if is_err_spk else ""
             cost = (inp * pt[0] + out * pt[1] + cr * pt[2] + cw * pt[3]) * 1e-6 if pt is not None else None
             append(
                 {
@@ -5382,16 +5415,23 @@ def _load_peer_sync_files(local_device_id: str) -> tuple[list[dict[str, Any]], l
             m_shards = (manifests.get(did) or {}).get("shards")
             if isinstance(m_shards, list) and m_shards:
                 s_set = {str(x) for x in m_shards}
-                has_m_in_manifest = ym in s_set
-                has_d_in_manifest = any(len(x) == 10 and x[:7] == ym for x in s_set)
+                has_m_in_manifest = (ym in s_set) or any(p.name in s_set for _, p in m_list)
+                has_d_in_manifest = any(len(x) == 10 and x[:7] == ym for x in s_set) or any(p.name in s_set for _, p in d_list)
                 if has_m_in_manifest and not has_d_in_manifest:
                     resolved_usage_files.extend(m_list)
                     continue
                 if has_d_in_manifest and not has_m_in_manifest:
                     resolved_usage_files.extend(d_list)
                     continue
-            # Fallback when manifest is absent or ambiguous: daily for current UTC month, monthly for past
-            resolved_usage_files.extend(d_list if ym >= cur_utc_month else m_list)
+            # Fallback when manifest is absent/legacy (mid-upgrade before new manifest commit):
+            # union daily + monthly for current UTC month (daily sorts first and _refresh_merged_view
+            # deduplicates overlaps, so partial daily uploads never drop the rest of the month);
+            # keep monthly archive for past months.
+            if ym >= cur_utc_month:
+                resolved_usage_files.extend(d_list)
+                resolved_usage_files.extend(m_list)
+            else:
+                resolved_usage_files.extend(m_list)
         else:
             resolved_usage_files.extend(m_list)
             resolved_usage_files.extend(d_list)
@@ -6452,18 +6492,33 @@ def build_reconciliation(
             seg_cum = 0.0
             seg_last_t = seg_start_ts
             cc_append = cost_curve_raw.append
-            # Store raw float tuples during scan; round only the <=260 surviving points after downsampling!
+            # Emit bounded cumulative points per window while preserving idle >=120s plateaus and exact endpoints
+            win_n_recs = hi_seg - lo_seg
+            cc_min_dt = max(5.0, (seg_end_ts - seg_start_ts) / 400.0) if win_n_recs > 400 else 0.0
+            cc_last_emitted_t = seg_start_ts
             cc_append((seg_start_ts, 0.0, w_idx))
             for idx_seg in range(lo_seg, hi_seg):
                 r_ts = s_start_ts[idx_seg]
                 c_start = r_ts if r_ts > seg_start_ts else seg_start_ts
                 c_end = s_ts_arr[idx_seg]
-                if c_start - seg_last_t >= 120.0:
+                has_gap = (c_start - seg_last_t) >= 120.0
+                if has_gap:
+                    if seg_last_t > cc_last_emitted_t:
+                        cc_append((seg_last_t, seg_cum, w_idx))
                     cc_append((c_start, seg_cum, w_idx))
+                    cc_last_emitted_t = c_start
                 seg_cum += s_costs[idx_seg]
-                cc_append((c_end, seg_cum, w_idx))
+                if (
+                    cc_min_dt <= 0.0
+                    or has_gap
+                    or idx_seg == lo_seg
+                    or idx_seg == hi_seg - 1
+                    or (c_end - cc_last_emitted_t) >= cc_min_dt
+                ):
+                    cc_append((c_end, seg_cum, w_idx))
+                    cc_last_emitted_t = c_end
                 seg_last_t = c_end
-            if seg_end_ts > seg_last_t + 1.0:
+            if seg_end_ts > cc_last_emitted_t + 1.0:
                 cc_append((seg_end_ts, seg_cum, w_idx))
 
             # O(log N) exact window-local cost per snapshot via prefix sums (matches _s_range +1e-6 boundary!)
@@ -7263,6 +7318,7 @@ class UsageStore:
         self._disk_loaded = False
         self._tz_sig = _current_tz_sig()
         self._entries: dict[str, tuple[list[int], list[dict[str, Any]]]] = {}
+        self._volatile_recs: dict[str, list[dict[str, Any]]] = {}
         self._serialized: dict[str, dict[str, Any]] = {}
         self._tail_state: dict[str, tuple[Any, ...]] = {}
         self._links_sig: tuple[tuple[str, int, int], ...] | None = None
@@ -7288,6 +7344,7 @@ class UsageStore:
         self._recon_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._last_async_save_mono: float = 0.0
         self._disk_dirty: bool = False
+        self._sig_dirty: bool = False
 
     def _cleanup_old_caches(self, cache_path: Path) -> None:
         cutoff = time.time() - 600.0
@@ -7376,6 +7433,7 @@ class UsageStore:
                 return
             self._last_async_save_mono = now_m
         self._disk_dirty = False
+        self._sig_dirty = False
         self._save_gen += 1
         gen = self._save_gen
         snapshot = {"version": CACHE_VERSION, "files": dict(self._serialized)}
@@ -7405,7 +7463,7 @@ class UsageStore:
             t.join(timeout=3.0)
         with self._save_lock:
             pass
-        if self._disk_dirty:
+        if self._disk_dirty or self._sig_dirty:
             self._save_disk_cache(force=True)
 
     def get_side_question_links(self) -> dict[str, set[str]]:
@@ -7511,12 +7569,15 @@ class UsageStore:
 
         sig_only_changed = False
         records_changed = False
-        stale_keys = [key for key in self._entries if key not in seen_keys]
+        stale_keys = [key for key in (set(self._entries) | set(self._volatile_recs)) if key not in seen_keys]
         for key in stale_keys:
+            had_disk_entry = key in self._entries
             self._entries.pop(key, None)
+            self._volatile_recs.pop(key, None)
             self._serialized.pop(key, None)
             self._tail_state.pop(key, None)
-            cache_changed = True
+            if had_disk_entry:
+                cache_changed = True
             records_changed = True
 
         if dirty:
@@ -7560,10 +7621,13 @@ class UsageStore:
                             self._tail_state.pop(key, None)
                         records.extend(parsed)
                         prev_entry = self._entries.get(key)
-                        entry_matches = prev_entry is not None and (prev_entry[1] is parsed or prev_entry[1] == parsed)
-                        if not entry_matches:
+                        prev_live = prev_entry[1] if prev_entry is not None else self._volatile_recs.get(key)
+                        live_matches = prev_live is not None and (prev_live is parsed or prev_live == parsed)
+                        if not live_matches:
                             records_changed = True
                         if cacheable:
+                            self._volatile_recs.pop(key, None)
+                            entry_matches = prev_entry is not None and (prev_entry[1] is parsed or prev_entry[1] == parsed)
                             if unchanged and entry_matches and key in self._serialized:
                                 self._entries[key] = (sig, prev_entry[1])
                                 self._serialized[key] = {**self._serialized[key], "s": sig}
@@ -7572,6 +7636,8 @@ class UsageStore:
                                 self._entries[key] = (sig, parsed)
                                 self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
                                 cache_changed = True
+                        else:
+                            self._volatile_recs[key] = parsed
             else:
                 for key, sig, fpath, conv, ag, kd in dirty:
                     try:
@@ -7597,10 +7663,13 @@ class UsageStore:
                         self._tail_state.pop(key, None)
                     records.extend(parsed)
                     prev_entry = self._entries.get(key)
-                    entry_matches = prev_entry is not None and (prev_entry[1] is parsed or prev_entry[1] == parsed)
-                    if not entry_matches:
+                    prev_live = prev_entry[1] if prev_entry is not None else self._volatile_recs.get(key)
+                    live_matches = prev_live is not None and (prev_live is parsed or prev_live == parsed)
+                    if not live_matches:
                         records_changed = True
                     if cacheable:
+                        self._volatile_recs.pop(key, None)
+                        entry_matches = prev_entry is not None and (prev_entry[1] is parsed or prev_entry[1] == parsed)
                         if unchanged and entry_matches and key in self._serialized:
                             self._entries[key] = (sig, prev_entry[1])
                             self._serialized[key] = {**self._serialized[key], "s": sig}
@@ -7609,12 +7678,17 @@ class UsageStore:
                             self._entries[key] = (sig, parsed)
                             self._serialized[key] = _serialize_records_compact(sig, ag, kd, conv, parsed)
                             cache_changed = True
+                    else:
+                        self._volatile_recs[key] = parsed
 
         links = self.get_side_question_links()
+        if sig_only_changed:
+            self._sig_dirty = True
+        now_save_m = time.monotonic()
         need_save_now = (
             cache_changed
-            or sig_only_changed
-            or (self._disk_dirty and self._async_save and (time.monotonic() - self._last_async_save_mono) >= 10.0)
+            or (self._disk_dirty and (not self._async_save or (now_save_m - self._last_async_save_mono) >= 10.0))
+            or (self._sig_dirty and (not self._async_save or (now_save_m - self._last_async_save_mono) >= 60.0))
         )
         if (
             not records_changed
@@ -8162,12 +8236,14 @@ def add(totals: dict[str, Any], record: dict[str, Any]) -> None:
                 totals["_decode_out"] += speed_out
                 totals["_decode_ms"] += decode_ms
                 totals["_speed_count"] += 1
-    if ttft and ttft > 0:
-        totals["_ttft_sum"] += ttft
-        totals["_ttft_count"] += 1
-    if dur and dur > 0:
-        totals["_duration_sum"] += dur
-        totals["_duration_count"] += 1
+    is_err_call = record.get("speed_kind") == "error_e2e"
+    if not is_err_call:
+        if ttft and ttft > 0:
+            totals["_ttft_sum"] += ttft
+            totals["_ttft_count"] += 1
+        if dur and dur > 0:
+            totals["_duration_sum"] += dur
+            totals["_duration_count"] += 1
 
 
 def finish(totals: dict[str, Any], total_tokens_for_share: int | None = None) -> dict[str, Any]:
@@ -8268,18 +8344,23 @@ def _build_series(
             if c is not None:
                 slot[4] += float(c)
                 slot[5] += 1
+            is_err_call = rec.get("speed_kind") == "error_e2e"
             sp = 0 if rec.get("speed_e2e") else rec.get("speed", 0)
-            if sp and sp > 0:
-                slot[6] += float(sp)
-                slot[7] += 1
             tf = rec.get("ttft_ms", 0)
-            if tf and tf > 0:
-                slot[8] += float(tf)
-                slot[9] += 1
             dur = rec.get("duration_ms", 0)
-            if dur and dur > 0:
-                slot[10] += float(dur)
-                slot[11] += 1
+            if sp and sp > 0:
+                dec_ms = dur - tf
+                sp_out = rec.get("speed_output") or out
+                if dec_ms >= 100 and sp_out > 0:
+                    slot[6] += float(sp_out)
+                    slot[7] += float(dec_ms)
+            if not is_err_call:
+                if tf and tf > 0:
+                    slot[8] += float(tf)
+                    slot[9] += 1
+                if dur and dur > 0:
+                    slot[10] += float(dur)
+                    slot[11] += 1
             ch_den = inp + cr + cw
             if ch_den > 0:
                 slot[12] += cr
@@ -8328,12 +8409,18 @@ def _build_series(
         if c is None:
             c = record_cost(rec["model"], inp, out, cr, cw)
         append_cost(round(c * 100_000) if c is not None else -1)
-        sp = 0 if rec.get("speed_e2e") else rec.get("speed", 0)
-        append_sp(round(sp) if sp and sp > 0 else 0)
+        is_err_call = rec.get("speed_kind") == "error_e2e"
         tf = rec.get("ttft_ms", 0)
-        append_tf(int(tf) if tf and tf > 0 else 0)
         dur = rec.get("duration_ms", 0)
-        append_dur(int(dur) if dur and dur > 0 else 0)
+        sp = 0 if rec.get("speed_e2e") else rec.get("speed", 0)
+        if sp and sp > 0:
+            dec_ms = dur - tf
+            sp_out = rec.get("speed_output") or out
+            append_sp(round(sp) if (dec_ms >= 100 and sp_out > 0) else 0)
+        else:
+            append_sp(0)
+        append_tf(int(tf) if (not is_err_call and tf and tf > 0) else 0)
+        append_dur(int(dur) if (not is_err_call and dur and dur > 0) else 0)
         ch_den = inp + cr + cw
         append_ch(round(cr * 10_000 / ch_den) if ch_den > 0 else -1)
 
@@ -8456,7 +8543,7 @@ def _emit_bucketed_series_slots(
         m_arr.append(s[1])
         tok_arr.append(s[3])
         cost_arr.append(round(s[4] * 100_000) if s[5] > 0 else -1)
-        sp_arr.append(round(s[6] / s[7]) if s[7] > 0 else 0)
+        sp_arr.append(round(s[6] / (s[7] / 1000.0)) if s[7] > 0 else 0)
         tf_arr.append(round(s[8] / s[9]) if s[9] > 0 else 0)
         dur_arr.append(round(s[10] / s[11]) if s[11] > 0 else 0)
         ch_arr.append(round(s[12] * 10_000 / s[13]) if s[13] > 0 else -1)
@@ -8668,16 +8755,18 @@ def _finalize_aggregate(
                     day.decode_out += speed_out
                     day.decode_ms += decode_ms
                     day.speed_count += 1
-        if ttft and ttft > 0:
-            model.ttft_sum += ttft
-            model.ttft_count += 1
-            day.ttft_sum += ttft
-            day.ttft_count += 1
-        if dur and dur > 0:
-            model.duration_sum += dur
-            model.duration_count += 1
-            day.duration_sum += dur
-            day.duration_count += 1
+        is_err_call = record.get("speed_kind") == "error_e2e"
+        if not is_err_call:
+            if ttft and ttft > 0:
+                model.ttft_sum += ttft
+                model.ttft_count += 1
+                day.ttft_sum += ttft
+                day.ttft_count += 1
+            if dur and dur > 0:
+                model.duration_sum += dur
+                model.duration_count += 1
+                day.duration_sum += dur
+                day.duration_count += 1
 
         if use_fused_series:
             ts_val = record.get("ts")
@@ -8685,7 +8774,7 @@ def _finalize_aggregate(
             bkey = (int((ts_f - first_ts_f) // bucket_sec), m_name)
             slot = ser_get(bkey)
             if slot is None:
-                slot = [ts_f, m_name, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0, 0]
+                slot = [ts_f, m_name, 0, 0, 0.0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0, 0, 0]
                 ser_buckets[bkey] = slot
             elif ts_f > slot[0]:
                 slot[0] = ts_f
@@ -8695,14 +8784,18 @@ def _finalize_aggregate(
                 slot[4] += float(cost)
                 slot[5] += 1
             if speed and speed > 0 and not is_e2e:
-                slot[6] += float(speed)
-                slot[7] += 1
-            if ttft and ttft > 0:
-                slot[8] += float(ttft)
-                slot[9] += 1
-            if dur and dur > 0:
-                slot[10] += float(dur)
-                slot[11] += 1
+                dec_ms = dur - ttft
+                sp_out = record.get("speed_output") or out
+                if dec_ms >= 100 and sp_out > 0:
+                    slot[6] += float(sp_out)
+                    slot[7] += float(dec_ms)
+            if not is_err_call:
+                if ttft and ttft > 0:
+                    slot[8] += float(ttft)
+                    slot[9] += 1
+                if dur and dur > 0:
+                    slot[10] += float(dur)
+                    slot[11] += 1
             ch_den = inp + cr + cw
             if ch_den > 0:
                 slot[12] += cr

@@ -41,6 +41,8 @@ function atomicCopyFile(src, dst) {
 
 async function build() {
   const css = readFileSync(path.join(UI_DIR, "dashboard.css"), "utf8");
+  const pluginMeta = JSON.parse(readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
+  const appVersion = typeof pluginMeta?.version === "string" && pluginMeta.version.trim() ? pluginMeta.version.trim() : "1.1.11";
 
   // 1. Bundle Antigravity MCP App (with @modelcontextprotocol/ext-apps) into a single self-contained HTML
   const mcpBundle = await esbuild.build({
@@ -50,9 +52,12 @@ async function build() {
     format: "iife",
     target: ["es2020"],
     write: false,
+    define: { __APP_VERSION__: JSON.stringify(appVersion) },
     nodePaths: [path.join(UI_DIR, "node_modules")],
   });
-  const mcpJs = mcpBundle.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+  const mcpJs = mcpBundle.outputFiles[0].text
+    .replace(/<\/script/gi, "<\\/script")
+    .replace(/<!--/g, "<\\!--");
   const mcpCss = css.replace(/<\/style/gi, "<\\/style");
 
   const mcpHtml = `<!doctype html>
@@ -104,7 +109,11 @@ async function build() {
 `
   );
 
-  // 3. Synchronize shared Python usage reporter
+  // 3. Synchronize shared logo SVG & Python usage reporter
+  const srcLogo = path.join(ROOT, "assets", "logo.svg");
+  atomicCopyFile(srcLogo, path.join(ROOT, "magpie", "page", "icon.svg"));
+  atomicCopyFile(srcLogo, path.join(magpieStatic, "icon.svg"));
+
   const srcPy = path.join(ROOT, "skills", "antigravity-local-usage", "scripts", "gemini_usage.py");
   const dstPy = path.join(ROOT, "magpie", "scripts", "gemini_usage.py");
   atomicCopyFile(srcPy, dstPy);

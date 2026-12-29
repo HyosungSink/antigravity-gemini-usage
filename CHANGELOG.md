@@ -4,6 +4,25 @@
 
 ---
 
+## [1.1.11] - 2026-12-29
+
+### Round 8 全栈深度加固（异常耗时排除、分桶加权测速、热轮询去抖与多端一致性）
+- **测速与耗时统计修正（`skills/antigravity-local-usage/scripts/gemini_usage.py` / `magpie/scripts/gemini_usage.py`）**：
+  - `error_e2e`（`ERROR`/`CANCELED`）请求在「请求明细」保留完整 TTFT/总耗时，但从 `avg_ttft_ms`、`avg_duration_ms` 与耗时曲线中彻底排除，且在 `out == 0`、`dur < 100ms` 及 Drive v2 云同步解码后持续保留 `error_e2e` 标记；
+  - 分桶模式（>4,000 请求）的 `series.sp` 由未加权算术均值改为与 KPI 一致的解码时长加权（`sum(decode_out) / sum(decode_ms)`），并统一补齐 `decode_ms >= 100` 守卫；
+  - 旧版 v1 云同步行重走 `_reconstruct_speed_fields` 统一应用 `MIN_STEADY_DECODE_TOKENS = 150` 规则；
+  - `step_slots` 改用单调递增序号避免同步骤键冲突覆写，并阻止 5 秒内 `ERROR`/`DONE` 重试互相吞并。
+- **热路径性能优化与容错加固**：
+  - `UsageStore.load()` 新增 `_volatile_recs` 对比，消除 `cacheable=False` 活跃文件在 10 分钟内每次轮询误判 `records_changed=True` 触发的 460–860ms 全管线重建，并将纯 `sig_only_changed` 磁盘缓存写回节流至 60s；
+  - `build_reconciliation()` 对大窗口 `cost_curve_raw` 采用步长采样，避免每轮构造 42.5 万个临时元组；
+  - 修复 `_parse_file_incremental()` 无换行尾部被截断后残留旧记录及永久缺失 DB 步骤重复查询 SQLite 的问题；
+  - `_parse_quota_history_lines()` 增加越界/毫秒时间戳防护；`_load_peer_sync_files()` 在月分片升级日分片未提交期间合并读取防止数据缺口；符号链接 DB 按 `resolve()` 路径检查 WAL；私有追加与进程锁补齐 `O_NOFOLLOW` + `os.fchmod` 及旧缓存报错脱敏。
+- **服务层、MCP、构建与前端修正**：
+  - MCP `reportMarkdown` 补齐 `speed_error_excluded` 拆解；MCP server 与 MCP App 动态读取 `plugin.json` 版本号；Worker 非 0 退出不再被半截 JSON 解析吞掉 Python stderr traceback；
+  - 前端分桶模式速度/耗时胶囊改用精确 `speed_count`/`ttft_count`/`duration_count`，同步更新中英文脚注/悬浮提示/文档；双轴柱状图补齐截断三角标记；`computeClippedCeiling` 防顶线反向抬高；`refresh()` 非明细 Tab 不再发多余分页请求；线性时间轴短突发柱状图按槽堆叠；Logo SVG 补齐唯一前缀 ID 并由 `build_ui.mjs` 同步至 `magpie/page/icon.svg` 与 `magpie/static/icon.svg`（同时转义内联脚本 `<!--`）。
+
+---
+
 ## [1.1.10] - 2026-12-29
 
 ### 消除短输出稳态测速幸存者偏差

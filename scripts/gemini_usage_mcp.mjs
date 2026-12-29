@@ -12,6 +12,14 @@ const REPORTER = path.join(ROOT, "skills", "antigravity-local-usage", "scripts",
 const APP_HTML_PATH = process.env.GEMINI_USAGE_APP_HTML || path.join(ROOT, "assets", "usage-app.html");
 const RESOURCE_URI = "ui://antigravity-gemini-usage/usage.html";
 const SERVER_NAME = "antigravity-gemini-usage";
+const PLUGIN_VERSION = (() => {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
+    return typeof parsed?.version === "string" && parsed.version.trim() ? parsed.version.trim() : "1.1.11";
+  } catch {
+    return "1.1.11";
+  }
+})();
 const ALLOWED_PERIODS = new Set(["1h", "today", "7d", "30d", "all", "custom", "default"]);
 const ALLOWED_SOURCES = new Set(["all", "app", "cli"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -449,12 +457,16 @@ function ensureWorker() {
       : "";
     stdoutFrameChunks = [];
     stdoutFrameBytes = 0;
-    if (tailOut.trim()) handleStdoutFrame(tailOut);
+    if (tailOut.trim() && code === 0) {
+      try {
+        handleStdoutFrame(tailOut);
+      } catch {}
+    }
     if (workerProc === proc) {
       clearWorkerIdleTimer();
       workerProc = null;
     }
-    rejectPendingFor(proc, new Error((stderrBuf || `usage worker exited (${code})`).trim()));
+    rejectPendingFor(proc, new Error(sanitizeMsgPaths((stderrBuf || `usage worker exited (${code})`).trim())));
   });
 
   return proc;
@@ -1030,8 +1042,9 @@ function reportMarkdown(data) {
     const parts = [];
     if (total.speed_tool_excluded) parts.push(`纯工具 ${total.speed_tool_excluded}`);
     if (total.speed_short_excluded) parts.push(`短尾解码 ${total.speed_short_excluded}`);
+    if (total.speed_error_excluded) parts.push(`异常/中断 ${total.speed_error_excluded}`);
     const detail = parts.length ? `（${parts.join(" · ")}）` : "";
-    lines.push(`> 速度统计已扣除静默思考 Token，并排除 ${total.speed_e2e_excluded} 次端到端/短尾请求${detail}。`);
+    lines.push(`> 速度统计已扣除静默思考 Token，并排除 ${total.speed_e2e_excluded} 次端到端/短尾/异常请求${detail}。`);
   }
   return lines.join("\n");
 }
@@ -1272,7 +1285,7 @@ async function handle(message) {
     send(result(message.id, {
       protocolVersion: "2025-06-18",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: SERVER_NAME, version: "1.1.6" },
+      serverInfo: { name: SERVER_NAME, version: PLUGIN_VERSION },
     }));
     return;
   }

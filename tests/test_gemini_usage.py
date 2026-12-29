@@ -6145,9 +6145,9 @@ try {
         css_src = (ROOT / "ui" / "dashboard.css").read_text(encoding="utf-8")
         self.assertIn("cleanQuota.local_message", mcp_src)
         self.assertIn("while (settingsWritesInFlight > 0)", mcp_src)
-        self.assertIn('version: "1.1.6"', mcp_src)
+        self.assertIn("PLUGIN_VERSION", mcp_src)
         self.assertIn("while (settingsWritesInFlight > 0)", svc_src)
-        self.assertIn('version: "1.1.6"', entry_src)
+        self.assertIn("__APP_VERSION__", entry_src)
         self.assertIn("ignoreAutoOff: true", entry_src)
         self.assertIn("isResetStepPt", dash_src)
         self.assertIn("hasOpenDevDropdown", dash_src)
@@ -6680,6 +6680,152 @@ try {
             self.assertFalse(e2e_ok)
             self.assertEqual(spo_ok, 180)
             self.assertAlmostEqual(sp_ok, 90.0, places=1)
+
+    def test_v1111_round8_audit_regressions(self) -> None:
+        """Verify all v1.1.11 Round 8 fixes across error_e2e duration/TTFT exclusion, weighted bucket series, step_slots monotonic keys, quota ts bounds, v1 sync revalidation, volatile cache dedup, MCP/UI invariants, and logo IDs."""
+        import sqlite3
+        base_ts = 1_798_350_000.0
+        at0 = datetime.fromtimestamp(base_ts, tz=timezone.utc).astimezone()
+
+        # 1) error_e2e excludes ttft_ms & duration_ms from avg_ttft_ms, avg_duration_ms, and series.tf/dur (even when out==0), while preserving them on requests
+        r_ok = {
+            "time": at0, "ts": base_ts, "day": at0.date().isoformat(),
+            "agent": "Antigravity", "kind": "app", "conversation": "c-r8", "step": 1,
+            "model": "gemini-4-helium", "raw_model": "gemini-4-helium", "effort": "",
+            "input": 1000, "output": 800, "thinking_tokens": 200, "answer_tokens": 600,
+            "cache_read": 5000, "cache_write": 0, "cost": 0.01,
+            "ttft_ms": 5000, "duration_ms": 9000, "speed": 200.0, "speed_output": 800,
+            "speed_kind": "decode", "speed_e2e": False,
+        }
+        r_err_hung = {
+            **r_ok, "time": at0 + timedelta(seconds=60), "ts": base_ts + 60, "step": 2,
+            "output": 248, "thinking_tokens": 248, "answer_tokens": 0,
+            "ttft_ms": 22000, "duration_ms": 220000, "speed": 248 / 220.0, "speed_output": 0,
+            "speed_kind": "error_e2e", "speed_e2e": True,
+        }
+        r_err_zero = {
+            **r_ok, "time": at0 + timedelta(seconds=120), "ts": base_ts + 120, "step": 3,
+            "output": 0, "thinking_tokens": 0, "answer_tokens": 0,
+            "ttft_ms": 11000, "duration_ms": 11000, "speed": 0.0, "speed_output": 0,
+            "speed_kind": "error_e2e", "speed_e2e": False,
+        }
+        agg = module.aggregate([r_ok, r_err_hung, r_err_zero], "all", "all")
+        self.assertEqual(agg["totals"]["avg_ttft_ms"], 5000)
+        self.assertEqual(agg["totals"]["ttft_count"], 1)
+        self.assertEqual(agg["totals"]["avg_duration_ms"], 9000)
+        self.assertEqual(agg["totals"]["duration_count"], 1)
+        self.assertEqual(agg["series"]["tf"], [5000, 0, 0])
+        self.assertEqual(agg["series"]["dur"], [9000, 0, 0])
+        self.assertEqual(agg["requests"][0]["duration_ms"], 11000)  # preserved in Requests table!
+
+        now_dt = datetime.fromtimestamp(base_ts + 300, tz=timezone.utc).astimezone()
+        agg_idx = module.aggregate_indexed([r_ok, r_err_hung, r_err_zero], [r_ok["ts"], r_err_hung["ts"], r_err_zero["ts"]], None, {}, now_dt, "all", "all")
+        self.assertEqual(agg_idx["totals"]["avg_ttft_ms"], 5000)
+        self.assertEqual(agg_idx["totals"]["avg_duration_ms"], 9000)
+
+        # Drive v2 roundtrip preserves error_e2e even when output==0
+        raw_v2 = module._encode_usage_shard_v2([r_ok, r_err_hung, r_err_zero], "dev-r8", "Dev R8")
+        dec_v2 = module._decode_usage_shard_v2(json.loads(raw_v2.decode("utf-8")), "dev-r8", "Dev R8")
+        dec_v2.sort(key=lambda r: r["step"])
+        self.assertEqual([r["speed_kind"] for r in dec_v2], ["decode", "error_e2e", "error_e2e"])
+        agg_v2 = module.aggregate(dec_v2, "all", "all")
+        self.assertEqual(agg_v2["totals"]["avg_duration_ms"], 9000)
+
+        # 2) Bucketed series.sp uses decode-duration weighted speed, NOT unweighted arithmetic mean
+        # Build > SERIES_BUCKET_THRESHOLD records in one bucket: 4000 fast short (300 tok / 1s = 300 tok/s) + 10 slow long (2000 tok / 40s = 50 tok/s)
+        # Unweighted mean ~299 tok/s; decode-duration weighted = (4000*300 + 10*2000)/(4000*1 + 10*40) = 1220000/4400 = 277.3 -> 277!
+        # Even sharper: 4001 records where 2000 are 300 tok / 1s (300 tok/s) and 2001 are 4000 tok / 40s (100 tok/s)
+        # Unweighted = 200, weighted = (600000 + 8004000) / (2000 + 80040) = 8604000 / 82040 = 104.9 -> 105!
+        b_recs = []
+        for i in range(4001):
+            is_fast = i < 2000
+            out_v = 300 if is_fast else 4000
+            dec_v = 1000 if is_fast else 40000
+            ts_i = base_ts + (i % 30)  # all inside first 60s bucket, plus 1 tail at +120s
+            if i == 4000:
+                ts_i = base_ts + 120
+            b_recs.append({
+                "time": datetime.fromtimestamp(ts_i, tz=timezone.utc).astimezone(),
+                "ts": ts_i, "day": at0.date().isoformat(), "agent": "Antigravity", "kind": "app",
+                "conversation": "c-bkt", "step": i, "model": "gemini-4-neon", "raw_model": "gemini-4-neon", "effort": "",
+                "input": 100, "output": out_v, "thinking_tokens": 0, "answer_tokens": out_v,
+                "cache_read": 0, "cache_write": 0, "cost": 0.001,
+                "ttft_ms": 1000, "duration_ms": 1000 + dec_v,
+                "speed": out_v / (dec_v / 1000.0), "speed_output": out_v, "speed_kind": "decode", "speed_e2e": False,
+            })
+        ser_b = module._build_series(b_recs, ["gemini-4-neon"])
+        self.assertTrue(ser_b["bucketed"])
+        self.assertLess(ser_b["sp"][0], 115, f"Bucket speed must be duration-weighted (~105), got unweighted {ser_b['sp'][0]}")
+
+        # 3) step_slots monotonic keys never overwrite distinct calls on same step_index, and ERROR/DONE within 5s don't evict each other
+        cands_slot = [
+            ("gemini-4-neon", 100, 50, 0, 0, False, False, True, at0, 10, False, False),
+            ("gemini-4-neon", 100, 80, 0, 0, False, False, True, at0 + timedelta(seconds=20), 10, False, False),
+            ("gemini-4-neon", 100, 50, 0, 0, False, False, True, at0, 10, False, False),  # DB-matched for t0
+            ("gemini-4-neon", 100, 90, 0, 0, False, False, True, at0 + timedelta(seconds=40), 10, False, False),
+            # ERROR then DONE within 2s on step 11 -> both kept!
+            ("gemini-4-neon", 100, 60, 0, 0, False, False, True, at0 + timedelta(seconds=60), 11, False, True),
+            ("gemini-4-neon", 100, 200, 0, 0, False, False, True, at0 + timedelta(seconds=62), 11, False, False),
+        ]
+        db_slot = {
+            10: {"time": at0, "input": 100, "output": 50, "cache_read": 0, "response": "resp-t0", "model": "gemini-4-neon"},
+        }
+        built_slot = module._build_records_from_candidates(cands_slot, db_slot, "conv-slot", "Antigravity", "app")
+        s10_outs = sorted(r["output"] for r in built_slot if r["step"] == 10)
+        self.assertEqual(s10_outs, [50, 80, 90], "Monotonic step_slots must preserve all 3 distinct calls")
+        s11_recs = sorted([r for r in built_slot if r["step"] == 11], key=lambda r: r["output"])
+        self.assertEqual([(r["output"], r["speed_kind"]) for r in s11_recs], [(60, "error_e2e"), (200, "")])
+
+        # 4) _parse_quota_history_lines survives out-of-range ms timestamp without crashing
+        q_parsed = module._parse_quota_history_lines([
+            json.dumps({"ts": 1_798_556_800_000, "buckets": {"gemini:5h": {"r": 0.9}}}),  # invalid ms ts
+            json.dumps({"ts": base_ts, "buckets": {"gemini:5h": {"r": 0.85}}}),
+        ], fallback_device_id="dev-a")
+        self.assertEqual(len(q_parsed), 1)
+        self.assertAlmostEqual(q_parsed[0]["ts"], base_ts, places=1)
+
+        # 5) Legacy v1 peer row with sp=420 on short 40-tok output revalidates to short_e2e (<150 tok)
+        v1_rec = module._sync_row_to_record({
+            "ts": base_ts, "m": "gemini-4-neon", "in": 100, "out": 40, "th": 0, "an": 40,
+            "ttft": 2000, "dur": 3100, "sp": 420.0, "e2e": False, "spk": "decode",
+        }, "peer-1", "Peer 1")
+        self.assertIsNotNone(v1_rec)
+        self.assertEqual(v1_rec["speed_kind"], "short_e2e")
+        self.assertTrue(v1_rec["speed_e2e"])
+
+        # 6) _parse_file_incremental detects truncation of newline-less trailing record
+        with tempfile.TemporaryDirectory() as tmp:
+            jf = Path(tmp) / "transcript_full.jsonl"
+            line1 = json.dumps({"source": "MODEL", "step_index": 1, "created_at": at0.isoformat(), "model": "gemini-4-neon", "input_tokens": 10, "output_tokens": 200}) + "\n"
+            line2 = json.dumps({"source": "MODEL", "step_index": 2, "created_at": (at0 + timedelta(seconds=10)).isoformat(), "model": "gemini-4-neon", "input_tokens": 10, "output_tokens": 300})
+            jf.write_text(line1, encoding="utf-8")
+            r1, _, _, tail1 = module._parse_file_incremental(jf, "c-tr", "Antigravity", "app", None, (0, 0, 0, 0))
+            self.assertEqual(len(r1), 1)
+            jf.write_text(line1 + line2, encoding="utf-8")
+            r2, _, _, tail2 = module._parse_file_incremental(jf, "c-tr", "Antigravity", "app", tail1, (0, 0, 0, 0))
+            self.assertEqual(len(r2), 2)
+            # Truncate back to line1 (removing newline-less line2)
+            with jf.open("r+b") as fh:
+                fh.truncate(len(line1.encode("utf-8")))
+            r3, _, _, _ = module._parse_file_incremental(jf, "c-tr", "Antigravity", "app", tail2, (0, 0, 0, 0))
+            self.assertEqual(len(r3), 1, "Truncating newline-less tail must drop deleted record")
+
+        # 7) MCP, Service, Build, Logo, and UI structural checks
+        mcp_src = (ROOT / "scripts" / "gemini_usage_mcp.mjs").read_text(encoding="utf-8")
+        svc_src = (ROOT / "magpie" / "service.mjs").read_text(encoding="utf-8")
+        bld_src = (ROOT / "scripts" / "build_ui.mjs").read_text(encoding="utf-8")
+        dash_src = (ROOT / "ui" / "dashboard.js").read_text(encoding="utf-8")
+        logo_src = (ROOT / "assets" / "logo.svg").read_text(encoding="utf-8")
+        self.assertIn("speed_error_excluded", mcp_src)
+        self.assertIn("if (tailOut.trim() && code === 0)", mcp_src)
+        self.assertIn("if (tailOut.trim() && code === 0)", svc_src)
+        self.assertIn("<!--", bld_src)
+        self.assertIn('path.join(magpieStatic, "icon.svg")', bld_src)
+        self.assertIn("agu-logo-star", logo_src)
+        self.assertNotIn('id="gemini-star"', logo_src)
+        self.assertIn('state.activeTab === "requests" && pgCheck.needsPageFetch', dash_src)
+        self.assertIn("if (ceiling < maxVal)", dash_src)
+        self.assertIn("yClippedR && item.valR > yMaxR", dash_src)
 
 
 if __name__ == "__main__":
