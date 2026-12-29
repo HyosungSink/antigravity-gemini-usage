@@ -1,7 +1,39 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#f4f6ff"/>
-  <path d="M23 88l30-37c10-12 21-18 34-18h18" stroke="#4563ef" stroke-width="11" fill="none" stroke-linecap="round"/>
-  <path d="M95 88 65 51" stroke="#f59553" stroke-width="11" fill="none" stroke-linecap="round"/>
-  <circle cx="33" cy="88" r="10" fill="#4563ef"/>
-  <circle cx="95" cy="88" r="10" fill="#f59553"/>
+  <defs>
+    <clipPath id="gemini-star">
+      <path d="M64 4 C65.4 4 66.6 5 67 6.5 C73.2 34.5 93.5 54.8 121.5 61 C123 61.4 124 62.6 124 64 C124 65.4 123 66.6 121.5 67 C93.5 73.2 73.2 93.5 67 121.5 C66.6 123 65.4 124 64 124 C62.6 124 61.4 123 61 121.5 C54.8 93.5 34.5 73.2 6.5 67 C5 66.6 4 65.4 4 64 C4 62.6 5 61.4 6.5 61 C34.5 54.8 54.8 34.5 61 6.5 C61.4 5 62.6 4 64 4 Z"/>
+    </clipPath>
+    <linearGradient id="gemini-base" x1="15%" y1="15%" x2="92%" y2="85%">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="55%" stop-color="#3186FF"/>
+      <stop offset="100%" stop-color="#1A73E8"/>
+    </linearGradient>
+    <radialGradient id="gemini-red" cx="44%" cy="14%" r="44%">
+      <stop offset="0%" stop-color="#EA4335"/>
+      <stop offset="55%" stop-color="#EA4335" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#EA4335" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gemini-green" cx="44%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#34A853"/>
+      <stop offset="52%" stop-color="#34A853" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#34A853" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gemini-yellow" cx="14%" cy="50%" r="46%">
+      <stop offset="0%" stop-color="#FBBC04"/>
+      <stop offset="52%" stop-color="#FBBC04" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gemini-blue-hi" cx="84%" cy="50%" r="52%">
+      <stop offset="0%" stop-color="#3186FF"/>
+      <stop offset="58%" stop-color="#3186FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#3186FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#gemini-star)">
+    <rect width="128" height="128" fill="url(#gemini-base)"/>
+    <rect width="128" height="128" fill="url(#gemini-red)"/>
+    <rect width="128" height="128" fill="url(#gemini-green)"/>
+    <rect width="128" height="128" fill="url(#gemini-yellow)"/>
+    <rect width="128" height="128" fill="url(#gemini-blue-hi)"/>
+  </g>
 </svg>

@@ -4,6 +4,13 @@
 
 ---
 
+## [1.1.9] - 2026-12-29
+
+### 视觉更新
+- **替换插件与侧栏 Logo 为 Gemini 四色星芒图标**：同步更新 Antigravity 插件 Logo（`assets/logo.svg`）、Magpie 侧栏/页签图标（`magpie/page/icon.svg`）以及面板顶部品牌图标（`ui/dashboard.js`），在浅色与深色主题下均可清晰呈现。
+
+---
+
 ## [1.1.8] - 2026-12-29
 
 ### 排除异常/中断请求的测速污染（`error_e2e`）
